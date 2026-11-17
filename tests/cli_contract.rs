@@ -48,3 +48,11 @@ fn unimplemented_subcommand_is_not_silently_accepted() {
         assert!(stderr(&output).contains("unrecognized argument"));
     }
 }
+
+#[test]
+fn usage_error_exit_code_comes_from_typed_classification() {
+    let output = rui(&["--wat"]);
+    let expected = rui::output::RuiError::usage("x").exit_code();
+    assert_eq!(output.status.code(), Some(i32::from(expected)));
+    assert_eq!(expected, 2);
+}

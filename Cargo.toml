@@ -7,3 +7,5 @@ publish = false
 description = "Local CLI for searching past findings, repair attempts, and verification evidence"
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

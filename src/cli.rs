@@ -2,6 +2,8 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
+use crate::output::RuiError;
+
 const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -14,8 +16,6 @@ Options:
   -h, --help       Print help
   -V, --version    Print version
 ";
-
-const USAGE_ERROR: u8 = 2;
 
 pub fn run<I, S>(args: I, stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode
 where
@@ -38,10 +38,11 @@ where
             }
             other => {
                 let shown = other.unwrap_or("<non-UTF-8 argument>");
-                let _ = writeln!(stderr, "error: unrecognized argument `{shown}`");
+                let err = RuiError::usage(format!("unrecognized argument `{shown}`"));
+                let _ = writeln!(stderr, "error: {err}");
                 let _ = writeln!(stderr, "Usage: {NAME} [OPTIONS]");
                 let _ = writeln!(stderr, "For more information, try '--help'.");
-                return ExitCode::from(USAGE_ERROR);
+                return ExitCode::from(err.exit_code());
             }
         }
     }
