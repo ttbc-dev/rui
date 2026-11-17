@@ -79,8 +79,9 @@ pub struct OutputEnvelope {
     pub schema_version: SchemaVersion,
     /// JSON object echoing the query parameters that produced this answer.
     pub query: serde_json::Map<String, serde_json::Value>,
-    /// Identifier of the source the answer is scoped to.
-    pub source: String,
+    /// Identifier of the source the answer is scoped to, if any. Commands
+    /// that do not operate on a registered source (e.g. `init`) emit null.
+    pub source: Option<String>,
     /// Opaque identifier of the last completed sync point, if any.
     pub last_sync: Option<String>,
     /// Per-scope coverage object; its concrete shape is fixed by the sync work.
@@ -101,13 +102,13 @@ impl OutputEnvelope {
     /// counters; callers fill in the populated fields afterwards.
     pub fn new(
         query: serde_json::Map<String, serde_json::Value>,
-        source: impl Into<String>,
+        source: Option<String>,
         status: AnswerStatus,
     ) -> Self {
         Self {
             schema_version: SchemaVersion,
             query,
-            source: source.into(),
+            source,
             last_sync: None,
             coverage: serde_json::Map::new(),
             warnings: Vec::new(),

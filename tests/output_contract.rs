@@ -5,7 +5,7 @@ use std::time::Duration;
 fn sample_envelope() -> OutputEnvelope {
     let mut envelope = OutputEnvelope::new(
         serde_json::from_value(json!({"category": "contract-mismatch", "limit": 5})).unwrap(),
-        "local",
+        Some("local".to_string()),
         AnswerStatus::Answered,
     );
     envelope.last_sync = Some("2026-11-18T00:00:00Z".to_string());
@@ -99,7 +99,11 @@ fn every_answer_status_exits_zero() {
         AnswerStatus::Abstained,
         AnswerStatus::Unanswerable,
     ] {
-        let outcome = Outcome::Answer(OutputEnvelope::new(serde_json::Map::new(), "local", status));
+        let outcome = Outcome::Answer(OutputEnvelope::new(
+            serde_json::Map::new(),
+            Some("local".to_string()),
+            status,
+        ));
         assert_eq!(outcome.exit_code(), 0, "{status:?}");
     }
 }
@@ -119,12 +123,12 @@ fn answer_status_serializes_to_contract_strings() {
 
 #[test]
 fn envelope_new_defaults_serialize_in_contract_shape() {
-    let envelope = OutputEnvelope::new(serde_json::Map::new(), "local", AnswerStatus::Abstained);
+    let envelope = OutputEnvelope::new(serde_json::Map::new(), None, AnswerStatus::Abstained);
     let json = serde_json::to_string(&envelope).expect("envelope serializes");
     let expected = concat!(
         r#"{"schema_version":"rui-output/1","#,
         r#""query":{},"#,
-        r#""source":"local","#,
+        r#""source":null,"#,
         r#""last_sync":null,"#,
         r#""coverage":{},"#,
         r#""warnings":[],"#,

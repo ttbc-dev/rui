@@ -1,6 +1,6 @@
 # rui
 
-**Status: scaffold.** This repository currently contains only the project skeleton and CI — no sync, search, or other features are implemented yet.
+**Status: scaffold.** This repository contains the R0 foundations — home resolution, `init`, single-source registration and the versioned output contract. No sync, search, or other features are implemented yet.
 
 rui is a planned local CLI that pulls execution history from taisan and lets you search past findings, repair attempts, and verification results with provenance. See `docs/` for the design.
 
@@ -9,9 +9,11 @@ rui is a planned local CLI that pulls execution history from taisan and lets you
 ```sh
 rui --help
 rui --version
+rui init [--home PATH]
+rui source add taisan --id ID --bin PATH --config PATH [--home PATH]
 ```
 
-Any other argument or subcommand is a usage error (exit 2).
+`init` creates the home layout (`config.toml`, `graph/`, `objects/sha256/`, `staging/`, `lock`) under `--home`, `$RUI_HOME`, or `rui/` in the XDG data directory, in that precedence order. `source add` registers the single taisan evidence source into `config.toml`. Successful commands emit the versioned JSON envelope on stdout. Unimplemented subcommands (`sync`, `recall`, `history`, `explain`, `status`) and unknown arguments are usage errors (exit 2).
 
 ## Development
 
