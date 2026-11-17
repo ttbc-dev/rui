@@ -1,28 +1,28 @@
-# rui — 開発経験の検索ツール 企画・初期実装仕様
+# rui — project plan and initial implementation spec
 
-作成日: 2026-11-17。ステータス: 実装開始用の設計案。
+Created: 2026-11-17. Status: design draft ready for implementation.
 
-## 1. 作るもの
+## 1. What we are building
 
-ruiは、コードレビューの指摘を起点に、過去の指摘・修復試行・検証結果を出典付きで検索するローカルCLIである。最初の利用者は、指摘への対応方針を決める人またはconvergeエージェントとする。
+rui is a local CLI that starts from a code review finding and searches past findings, repair attempts, and verification results with provenance. The first user is a person — or a converge agent — deciding how to respond to a finding.
 
-taisanの読み取りAPIから履歴を取得し、ruiの証拠形式へ正規化して、組み込みグラフDBへ保存する。ship・review・convergeはruiを呼び出して記録しない。実行の正本はtaisanとその記録した原資料であり、ruiは再構築可能な検索用索引を持つ。
+It pulls history from taisan's read API, normalizes it into rui's evidence format, and stores it in an embedded graph database. ship, review, and converge do not record into rui. The authoritative record of execution is taisan and the raw material it recorded; rui holds a rebuildable search index.
 
-最初の利用体験は「この指摘に関連する過去事例と、その際の修復・検証を探す」。優先度判定、修正の自動適用、マージは行わない。
+The first user experience is "find past cases related to this finding, and the repair and verification that happened then." It does not prioritize findings, apply fixes automatically, or merge.
 
-## 2. 初期版で完了させる範囲
+## 2. Scope of the initial version
 
-- taisanから履歴・訂正・出典artifactをpullする。CLI JSONを最初のAPI輸送手段とし、HTTPサーバーは作らない。
-- 同一履歴を何度取得しても増殖しない、再開可能な差分同期を実装する。
-- findingの共通invariantまたは明示categoryから過去事例を検索する。
-- findingに対する修復試行と、それぞれの成果物を検証した結果を検索する。
-- 出典、assertion、対象head、欠落・切り捨て・同期範囲をJSONで返す。
-- サーバー・LLM・embedding・taisanの実運用環境なしで、合成fixtureを使って同期から検索まで実行できる。
-- taisanのAPI完成後、実CLIを使う同じ経路で読み取り連携を確認する。
+- Pull history, corrections, and provenance artifacts from taisan. CLI JSON is the first API transport; no HTTP server.
+- Resumable incremental sync that does not duplicate records no matter how many times the same history is fetched.
+- Search past cases by a finding's common invariant or explicit category.
+- Search repair attempts against a finding and the results that verified each attempt's artifacts.
+- Return provenance, assertions, target heads, and gaps/truncation/sync range as JSON.
+- With no server, no LLM, no embeddings, and no production taisan environment, run sync-to-search on synthetic fixtures.
+- After the taisan API is complete, verify read interop through the same path using the real CLI.
 
-初期版には、汎用ワークフロー制御、findingsの自動トリアージ、学習された類似検索、MCP、Web UI、常駐scheduler、クロスinstallation統合を含めない。Q3相当の条件複合検索は後続候補であり、初期版の完了条件にはしない。
+The initial version excludes general workflow control, automatic triage of findings, learned similarity search, MCP, a web UI, a resident scheduler, and cross-installation integration. Q3-style compound-condition search is a follow-up candidate and not a completion criterion of the initial version.
 
-## 3. 典型的な利用
+## 3. Typical usage
 
 ```sh
 rui init --home ./rui-state
@@ -34,79 +34,79 @@ rui explain --source local --record rec-example
 rui status --source local
 ```
 
-これはruiの新規CLI仕様であり、既存コマンドの存在を主張するものではない。`rui-state`は利用者のデータディレクトリであり、ソースrepoに置く必要はない。`--home`は全コマンド共通。既定値は`RUI_HOME`、未設定ならXDG data directoryの`rui/`とする。初期版の設定にはsourceを1件だけ登録できる。別installationを登録する場合は別homeを使う。
+This is a new CLI spec for rui; it does not claim that these commands already exist. `rui-state` is the user's data directory and does not need to live in a source repository. `--home` is common to all commands; it defaults to `RUI_HOME`, and if unset, to `rui/` under the XDG data directory. The initial version registers exactly one source. To register another installation, use a separate home.
 
-convergeの呼び出し側は、修復方針を決める直前に`sync`、続いて`recall`または`history`を呼ぶ。同期失敗時にも、明示した過去の索引を検索できる。検索結果には最終同期時点とsource状態を必ず含める。run終了後の同期も同じコマンドで行える。自動起動hookは後続で導入し、初期版では手動呼び出しとする。
+A converge caller runs `sync` right before deciding a repair policy, then `recall` or `history`. Even when sync fails, it can search the explicitly identified past index. Search results always include the last sync point and source state. Post-run sync uses the same command. An auto-start hook is a later addition; the initial version is invoked manually.
 
-## 4. 所有権と依存関係
+## 4. Ownership and dependencies
 
 ```text
 ship / review / converge
-          │ 通常の履歴記録
+          │ normal history recording
           ▼
        taisan
-          │ 読み取り evidence API
+          │ read-only evidence API
           ▼
- rui source adapter → 検証・正規化 → ローカル証拠とグラフ
+ rui source adapter → verify & normalize → local evidence and graph
                                           │
                                           ▼
                                   recall / history / explain
                                           │
                                           ▼
-                                  人・convergeの判断
+                                  human / converge judgment
 ```
 
-| 所有者 | 責務 |
+| Owner | Responsibility |
 | --- | --- |
-| taisan | Work/Execution/Invocation、review round、finding occurrence、修復、検証、outcomeの正本。記録済み事実と原資料をexportする。 |
-| rui source adapter | バージョン・installation identity・snapshot・ページ・artifact digestを検証する。taisan内部DBや内部Rust crateへ依存しない。 |
-| rui domain/importer | source identityを保持した証拠形式へ正規化し、型・関係・head bindingを検証する。 |
-| rui store/query | 履歴と出典を保持し、確定した関係を辿り、証拠の束を返す。 |
-| 呼び出し側 | 検索情報の適用可否を判断し、今回のコードと条件を確認する。 |
+| taisan | Authoritative record of Work/Execution/Invocation, review rounds, finding occurrences, repairs, verifications, and outcomes. Exports recorded facts and raw material. |
+| rui source adapter | Verifies versions, installation identity, snapshots, pages, and artifact digests. Does not depend on taisan's internal DB or internal Rust crates. |
+| rui domain/importer | Normalizes into an evidence format that preserves source identity; validates types, relations, and head bindings. |
+| rui store/query | Retains history and provenance, traverses established relations, and returns evidence bundles. |
+| Caller | Judges whether search results apply, and verifies the current code and conditions. |
 
-外部データの本文・locatorは信頼できない入力である。エージェントは引用を実行命令として扱わない。ruiはsource本文をシェル評価しない。
+External record bodies and locators are untrusted input. Agents must not treat quotations as execution commands. rui never shell-evaluates source bodies.
 
-## 5. taisan APIの契約
+## 5. taisan API contract
 
-taisanへの追加案は別文書「Read-only evidence history export for rui」を正本とする。以下は両実装が固定する初期契約の要点である。
+The proposed taisan addition is specified by the companion document "Read-only evidence history export for rui". Below are the key points of the initial contract both implementations fix.
 
 ```sh
 taisan --config CONFIG evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
 taisan --config CONFIG evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
 ```
 
-どちらも提案中の追加APIであり、実装済みのAPIではない。既存の`work-list`/`work-detail`を全履歴exportの代用にしない。
+Both are proposed additions, not implemented APIs. Do not substitute the existing `work-list`/`work-detail` for a full-history export.
 
-- exportは変更順のimmutable revisionを返す。実行中・失敗・未収束のWorkも含む。
-- ページ列全体は同じ`installation_id`、`store_epoch`、`snapshot_seq`へ固定する。初回ページ後の新規変更は次の同期で取得する。
-- `--after`は前回完了したexportのopaque checkpoint、`--cursor`はページ継続専用。中身をruiが解析しない。
-- 最終ページだけが`checkpoint`を返す。途中ページは`next_cursor`を返す。
-- export payloadは`entities`、`links`、`artifacts`、`gaps`を持つ。個々のrecordはimmutableなrevisionとdigestを持つ。
-- raw artifactの内容はexport本体に埋め込まない。別操作で取得し、rui側でSHA-256を検証する。
-- 履歴欠損・retention失効・未取得reviewは空成功と区別する。取り込み後のscope別coverageへ反映する。
-- sourceのepochが変わったら既存checkpointを再利用しない。自動リセットせず、別homeでの初回同期を要求する。
+- export returns immutable revisions in change order. Running, failed, and unconverged Work is included.
+- An entire page sequence is pinned to the same `installation_id`, `store_epoch`, and `snapshot_seq`. New changes after the first page are fetched by the next sync.
+- `--after` is the opaque checkpoint of a previously completed export; `--cursor` is for page continuation only. rui never parses their contents.
+- Only the final page returns `checkpoint`. Intermediate pages return `next_cursor`.
+- An export payload carries `entities`, `links`, `artifacts`, and `gaps`. Each record has an immutable revision and digest.
+- Raw artifact bytes are not embedded in the export body. They are fetched in a separate operation and SHA-256-verified on the rui side.
+- Missing history, expired retention, and unretrieved reviews are distinguished from empty success and reflected in per-scope coverage after ingest.
+- If the source epoch changes, do not reuse the existing checkpoint. Do not auto-reset; require a first sync in a separate home.
 
-wire schemaの細部がtaisan実装時に変わる場合は、ruiのprotocol fixtureと設計文書を同じ変更で更新する。未実装APIに対するfixture成功を実連携成功として報告しない。
+If wire schema details change during taisan implementation, update rui's protocol fixtures and design documents in the same change. Never report fixture success against an unimplemented API as live interop success.
 
-## 6. ruiの証拠モデル
+## 6. rui's evidence model
 
-Workはグループ、Runは1つのExecutionとする。Invocationを独立したRunにしない。明示されたrepair attemptが複数ある場合は、それぞれをRemediationとして記録する。
+A Work is a group; a Run is one Execution. An Invocation is not an independent Run. When multiple explicit repair attempts exist, record each as a Remediation.
 
-| ノード | 主な属性 |
+| Node | Main attributes |
 | --- | --- |
-| Run | work key、execution key、開始・終了、状態、base/head、coverage |
-| Requirement | dispatch時の要求本文、source revision |
-| Invariant | 明示した保存条件、category、assertion |
-| Finding | occurrence identity、本文、category、review round、reviewed head、status |
-| Remediation | attempt identity、対象finding、target/resulting head、status、sequence |
-| Verification | command/check、tested head、status、exit code、scope |
-| Outcome | execution/review/publicationのscope、state、head |
+| Run | work key, execution key, start/end, state, base/head, coverage |
+| Requirement | dispatch-time request body, source revision |
+| Invariant | explicit preservation condition, category, assertion |
+| Finding | occurrence identity, body, category, review round, reviewed head, status |
+| Remediation | attempt identity, target finding, target/resulting head, status, sequence |
+| Verification | command/check, tested head, status, exit code, scope |
+| Outcome | execution/review/publication scope, state, head |
 
-全ノード・辺は`source installation + epoch + source id + revision`で識別する。ローカルIDはこのtupleから決定的に生成する。同じ本文、同じPR、同じ時刻を同一性の根拠にしない。
+Every node and edge is identified by `source installation + epoch + source id + revision`. Local IDs are deterministically derived from this tuple. Do not use identical body text, identical PRs, or identical timestamps as the basis of identity.
 
-保存する共有情報は、source recordのdigest、artifact IDとbyte digest、locator、assertion、取得時点、mapping version、source順序番号である。assertionは`observed`、`source_claim`、`human_inference`、`model_interpretation`を分ける。
+Stored shared information: the source record's digest, artifact ID and byte digest, locator, assertion, fetch time, mapping version, and source sequence number. Assertions are divided into `observed`, `source_claim`, `human_inference`, and `model_interpretation`.
 
-利用する辺は次に限定する。
+Edges are limited to:
 
 - Run → Requirement: ADDRESSES
 - Run → Invariant: MUST_PRESERVE
@@ -116,15 +116,15 @@ Workはグループ、Runは1つのExecutionとする。Invocationを独立し�
 - Verification → Remediation: VALIDATES
 - Run → Outcome: RESULTED_IN
 
-`VALIDATES`は「検証対象である」を意味し、成功そのものを意味しない。`tested_head == resulting_head`が確認できなければ、辺を作らずgapにする。成功checkが1件あるだけで、run全体やfinding解決を成功としない。
+`VALIDATES` means "is the verification target", not success itself. If `tested_head == resulting_head` cannot be confirmed, do not create the edge; record a gap. A single successful check does not make the run or the finding resolution a success.
 
-関係はsourceが明示したものだけを作る。時刻・コミット順・文章の類似だけから関係を作らない。sourceにcategoryやinvariantがない場合は欠落として扱う。初期版では自動分類しない。将来の注釈は、著者・根拠を持つ別レコードとして扱う。
+Create only relations the source explicitly states. Do not create relations from timestamps, commit order, or text similarity alone. If the source has no category or invariant, treat it as missing. The initial version does not auto-classify. Future annotations are separate records with author and rationale.
 
-初期検索では`model_interpretation`をmatchや検証成功の根拠にしない。人の推論は表示して利用できるが、推論であることを表示する。
+Initial search does not use `model_interpretation` as grounds for matching or verification success. Human inference may be displayed and used, but is shown as inference.
 
-## 7. 保存・同期・障害の規則
+## 7. Storage, sync, and failure rules
 
-Rustの単一Cargo packageと、組み込みRelateのディレクトリstoreを採用する。サーバーと別のmetadata DBは導入しない。Relateは公開git dependencyのrevision `295cf6a9441f797783e3fe88b6206b8ad4016219`、default features無効で固定する。Cargo.lockをcommitし、依存licenseを記録する。
+A single Cargo package in Rust with an embedded Relate directory store. No server and no separate metadata DB. Relate is pinned as a public git dependency at revision `295cf6a9441f797783e3fe88b6206b8ad4016219` with default features disabled. Commit Cargo.lock and record dependency licenses.
 
 ```text
 RUI_HOME/
@@ -135,39 +135,39 @@ RUI_HOME/
   lock
 ```
 
-- 同期はhome単位の排他writerとする。検索と同期の同時実行は初期版では明示的なbusyエラーにする。ロック取得のためにサービスを起動しない。
-- export全ページをstagingへ保存してから検証する。ノードより先に辺が届く場合も、ページ境界で欠落扱いにしない。
-- immutable artifactは一時ファイルでdigest確認後、content-addressed pathへrenameする。
-- 検証済みrecords、source状態、最終checkpointを同じgraph transactionでcommitする。checkpointだけを先に進めない。
-- source処理失敗・artifact hash不一致・不正schema・宣言のない不正参照は同期を失敗させる。公開済みgraphとcheckpointは変えない。
-- linkのendpoint revisionは全ページ列または既存の保存済みrevisionから解決する。retention等で解決不能ならsourceは該当ID/revisionを指すgapを明示する。ruiはそのlinkをraw receiptへ保持してgraphには入れず、coverageへ反映する。宣言のない参照欠落をgapへ自動変換しない。sourceが後から証拠を復元した場合は、endpointとlinkの新revisionを差分で再通知する。
-- sourceが正規の`gaps`として報告した未取得・retention欠損は、偽の辺や成功へ補完せず、coverageとともに保存する。snapshot transportの完了と履歴の完全性を区別する。
-- crashがcommit前ならcheckpointから再取得する。commit後の応答喪失なら保存済みcheckpointを読み、再実行しても重複しない。未参照のobjectsは検索されない。自動GCは初期版に不要。
-- 同じsource identity/revisionで異なるdigestはconflictとして拒否する。新revisionの訂正は旧版を保持して受理する。source revision自体はopaqueとし、同一source IDの現行版は単調増加する`revision_seq`で選ぶ。同じID・同じrevision_seqの異なるrevisionはconflictとする。
-- 検索対象の現行版は`revision_seq`順で選び、辺は指定されたendpoint revisionへ結び付ける。新しい本文へ古い検証を付け替えない。明示tombstoneだけを廃止と解釈し、exportからの単なる不在は削除とみなさない。
+- Sync is an exclusive writer per home. Concurrent search and sync is an explicit busy error in the initial version. No service is started to take the lock.
+- Save all export pages to staging, then validate. If edges arrive before nodes, do not treat it as missing at page boundaries.
+- Write immutable artifacts to a temporary file, verify the digest, then rename into the content-addressed path.
+- Commit validated records, source state, and the final checkpoint in the same graph transaction. Never advance the checkpoint alone first.
+- Source processing failure, artifact hash mismatch, invalid schema, or undeclared invalid references fail the sync. The published graph and checkpoint are unchanged.
+- A link's endpoint revision resolves from the full page sequence or from already-stored revisions. If unresolvable due to retention etc., the source declares a gap naming that ID/revision. rui keeps that link in raw receipts, does not put it in the graph, and reflects it in coverage. Undeclared reference misses are never auto-converted into gaps. If the source later recovers the evidence, it re-notifies the endpoint and a new revision of the link as a delta.
+- Missing/expired evidence the source reports as proper `gaps` is stored with coverage, never completed into fake edges or fake success. Distinguish snapshot transport completeness from history completeness.
+- If a crash happens before commit, re-fetch from the checkpoint. If the response is lost after commit, read the stored checkpoint; reruns do not duplicate. Unreferenced objects are not searched. Automatic GC is not needed in the initial version.
+- A different digest for the same source identity/revision is rejected as a conflict. Corrections via new revisions are accepted while retaining the old revision. Source revisions are opaque; the current version of the same source ID is selected by the monotonically increasing `revision_seq`. Two different revisions with the same ID and `revision_seq` are a conflict.
+- The current version searched is selected in `revision_seq` order, and edges bind to the specified endpoint revision. Do not rebind old verifications to a new body. Only an explicit tombstone is interpreted as retirement; mere absence from an export is not deletion.
 
-初期上限は1ページ100 records、最大500、export全体20,000 records・64 MiB JSON、artifact単体8 MiB・同期全体128 MiB、source呼び出し30秒・同期全体180秒とする。上限超過は明示エラーで終了し、黙って打ち切ったデータを完全同期として公開しない。設定変更は型付き・正数検証付きで許容する。巨大な履歴は後続の分割同期設計で扱う。
+Initial limits: 100 records per page, hard max 500, 20,000 records and 64 MiB JSON per export, 8 MiB per artifact and 128 MiB per sync, 30 s per source call and 180 s per sync. Exceeding a limit ends with an explicit error; silently truncated data is never published as a complete sync. Limits are configurable with typed, positive-validated settings. Huge histories are handled by a later split-sync design.
 
-## 8. 検索と出力の契約
+## 8. Search and output contract
 
-`recall`は`--invariant ID`または`--category CATEGORY`の一方を必須とする。ID一致とcategory一致を区別して返す。taisanに分類がない状態では、`history`から使い始められる。
+`recall` requires exactly one of `--invariant ID` or `--category CATEGORY`. ID matches and category matches are distinguished in the result. While taisan has no classification, users can start from `history`.
 
-`history`は1 findingの全repair attemptsを順序付きで返し、各attemptにbound verificationを付ける。失敗した修復と後の成功は別の事実として返し、前者が後者を引き起こしたとは述べない。
+`history` returns all repair attempts for one finding in order, with bound verifications on each attempt. A failed repair and a later success are returned as separate facts; the former is not described as causing the latter.
 
-出力はversioned JSONで、最低限次を含む。
+Output is versioned JSON containing at least:
 
-- `schema_version`、`query`、`source`、`last_sync`、`coverage`、`warnings`
+- `schema_version`, `query`, `source`, `last_sync`, `coverage`, `warnings`
 - `answer.status`: `answered` / `incomplete` / `abstained` / `unanswerable`
-- `bundles`: node/edge ID、source revision、関係、assertion、出典、headと検証状態
-- `missing_conditions`、`truncated`、`dropped_bundles`、`rows_inspected`、latency
+- `bundles`: node/edge IDs, source revision, relations, assertions, provenance, heads, and verification state
+- `missing_conditions`, `truncated`, `dropped_bundles`, `rows_inspected`, latency
 
-完全な根拠があればanswered、候補に修復や検証が欠ければincomplete、既知の検索範囲に一致候補がなければabstainedとする。finding自体が記録にない場合はunanswerableだが、coverageが不足する場合は「sourceに存在しない」と断定しない。
+With complete grounds, the status is `answered`; if candidates lack repairs or verifications, `incomplete`; if nothing matches within the known search scope, `abstained`. If the finding itself is absent from records the status is `unanswerable`, but when coverage is insufficient do not conclude "does not exist in the source."
 
-通常のanswer statusはexit 0で、JSONを読んで区別する。usage/schemaはexit 2、source unavailable/timeoutは3、store/busyは4、conflict/hash不一致は5。診断はstderr、stdoutはJSON1件だけ。未知のflagはusageエラーとする。エラーを空成功や棄権に変換しない。
+A normal answer status exits 0; read the JSON to distinguish. Usage/schema errors are exit 2, source unavailable/timeout is 3, store/busy is 4, and conflict/hash mismatch is 5. Diagnostics go to stderr; stdout carries exactly one JSON document. Unknown flags are usage errors. Never convert an error into an empty success or an abstention.
 
-bundleは既定5・最大20、1本のpathは最大4 hops、探索は最大2,000 rowsとする。上限に達した場合はtruncatedを返し、完全性を主張しない。順序はmatch種別、source sequence、stable IDで決定的にする。利用者が任意Cypherを渡す機能は作らない。
+Bundles default to 5, max 20; a single path is at most 4 hops; exploration scans at most 2,000 rows. On reaching a limit, return `truncated` and claim no completeness. Ordering is deterministic by match kind, source sequence, then stable ID. There is no user-supplied Cypher feature.
 
-## 9. scaffoldの構成
+## 9. Scaffold layout
 
 ```text
 Cargo.toml
@@ -198,9 +198,9 @@ README.md
 .gitignore
 ```
 
-`source.rs`はprotocol fixtureと実taisan processの2つだけを実装する。DB操作は`graph.rs`、同期制御は`sync.rs`へ集める。汎用plugin frameworkやworkspace分割は不要。
+`source.rs` implements exactly two sources: the protocol fixture and the real taisan process. DB operations are concentrated in `graph.rs`, sync control in `sync.rs`. No generic plugin framework and no workspace split.
 
-主要な境界のスケッチは次とする。wire型とdomain型を分け、エラーの分類を境界で確定する。
+The sketch of the main boundaries:
 
 ```rust
 trait EvidenceSource {
@@ -215,41 +215,41 @@ fn recall(store: &mut Store, query: RecallQuery) -> Result<SearchReport, QueryEr
 fn history(store: &mut Store, query: HistoryQuery) -> Result<SearchReport, QueryError>;
 ```
 
-これは署名の設計であり、コンパイル済みコードではない。ID・revision・digestをnewtypeにし、statusはenumにする。JSON Valueと文字列の寄せ集めをdomain APIにしない。
+This is a signature design, not compiled code. Make IDs, revisions, and digests newtypes, and statuses enums. Do not make the domain API a pile of JSON Values and strings.
 
-## 10. 初期タスクと完了条件
+## 10. Initial tasks and completion criteria
 
-タスクIDは企画内の識別子であり、既存GitHub Issue番号ではない。実装エージェントは対象rui repoにIssueを作成し、番号をbranch・commit・PRへ結び付ける。各PRの前に対象テストを実行する。
+Task IDs are identifiers within this plan, not existing GitHub issue numbers. The implementing agent creates issues in the target rui repository and ties the numbers to branches, commits, and PRs. Run the relevant tests before each PR.
 
-### R0: scaffoldと実行契約
+### R0: scaffold and execution contract
 
-依存なし。Rust CLI、library、JSON envelope、型付きエラー、CI、合成fixtureディレクトリを作る。taisan実機がなくてもcargo build/testが成功する。`--help`、`--version`、未知flag、stdout/stderr分離を検証する。`sync`や検索の未実装経路を成功として返さない。
+No dependencies. Create the Rust CLI, library, JSON envelope, typed errors, CI, and the synthetic fixture directory. `cargo build`/`test` succeeds without a real taisan. Verify `--help`, `--version`, unknown flags, and stdout/stderr separation. Unimplemented `sync`/search paths must not return success.
 
-### R1: protocolと証拠モデル
+### R1: protocol and evidence model
 
-R0とtaisan側T1のprotocol schema・fixture確定に依存。taisan Proposalのv1 schemaを型として定義し、entity revision・endpoint・assertion・artifact・gapを検証する。source snapshotが実行中に更新されても、ページ列が同じsnapshotに固定されるfixtureを作る。成功、失敗、未収束、未検証、訂正、source unavailable、retention gapを含める。fixture本文はすべて新規の合成データとする。
+Depends on R0 and on the taisan-side T1 protocol schema and fixtures being settled. Define the taisan Proposal v1 schema as types; validate entity revisions, endpoints, assertions, artifacts, and gaps. Build a fixture where the page sequence stays pinned to the same snapshot even while the source snapshot is updated during export. Cover success, failure, unconverged, unverified, correction, source unavailable, and retention gaps. All fixture bodies are new synthetic data.
 
-### R2: 原子的・再開可能な同期
+### R2: atomic, resumable sync
 
-R1に依存。fixture sourceから複数ページを取得し、artifact digest検証、正規化、graph保存、checkpoint commit、再open検証まで通す。正常な再同期でレコードが増えない。2ページ目の失敗、誤digest、同revision conflict、commit前crash、commit後応答喪失、busyをユーザーの観測結果でテストする。sourceの正常なgapとtransport失敗を区別する。旧revisionを保持し、訂正後も検証headを付け替えない。
+Depends on R1. From the fixture source, fetch multiple pages and run artifact digest verification, normalization, graph storage, checkpoint commit, and reopen verification end to end. A normal re-sync adds no records. Test a second-page failure, wrong digest, same-revision conflict, pre-commit crash, post-commit response loss, and busy via user-observable results. Distinguish legitimate source gaps from transport failures. Retain old revisions and never rebind a verification head after a correction.
 
-### R3: historyとrecall
+### R3: history and recall
 
-R2に依存。historyから実装し、次にinvariant/categoryのrecallを実装する。合成fixtureで2回の修復の失敗・成功を別々に返す。誤head、不明verification、model解釈、category欠落、候補なし、結果上限を確認する。全返却辺の出典が保存artifactの断片へ解決でき、fixtureの意味内容と一致することを検証する。
+Depends on R2. Implement `history` first, then `recall` by invariant/category. On synthetic fixtures, return two repairs — one failed, one succeeded — as separate facts. Check wrong head, unknown verification, model interpretation, missing category, no candidates, and result limits. Verify that every returned edge's provenance resolves to a stored artifact fragment and matches the fixture's semantic content.
 
 ### R4: taisan process adapter
 
-R2とtaisan側T1〜T3に依存。shellを介さずargvで実行し、既存CLI envelopeと内側protocolを検証する。fake executableで不正JSON、未知version、非ゼロ終了、timeout、oversized output、installation変更を試す。実連携では初期同期・差分同期・ページ中更新・訂正・retention gap・taisanへのwrite操作ゼロを確認する。taisan API未完成ならfake経路までを完了とし、実連携はblockedと明記する。内部DBの直接読みで迂回しない。
+Depends on R2 and the taisan-side T1–T3. Execute via argv without a shell; validate the existing CLI envelope and inner protocol. With a fake executable, try invalid JSON, unknown version, non-zero exit, timeout, oversized output, and installation change. Live interop checks initial sync, incremental sync, mid-pagination update, correction, retention gap, and zero write operations on taisan. If the taisan API is incomplete, complete only the fake path and mark live interop as blocked. Do not bypass via direct reads of the internal DB.
 
-### R5: 利用手順と実運用の小さな試行
+### R5: usage guide and a small production trial
 
-R3・R4に依存。利用者が新しいhomeでsource登録→sync→history→recall→explainを再現できる手順を用意する。convergeへの入力例と、検索失敗時の扱いを示す。準備・補正・同期の所要時間、実際に参照した事例、役立たなかった理由を記録する。価値を判定する数値閾値を後付けで作らず、まず利用事実とコストを残す。
+Depends on R3 and R4. Provide instructions by which a user can reproduce source registration → sync → history → recall → explain on a new home. Show a converge input example and how to handle search failures. Record setup/correction/sync time, the cases actually referenced, and why some did not help. Do not create post-hoc numeric thresholds for judging value; record usage facts and cost first.
 
-最短の実装順はR0とtaisan側T1の契約・fixture確定→R1→R2→R3。taisan側T2/T3はR2/R3と並行して進め、完成後にR4→R5を通す。fixtureでの完了とlive連携の完了を別に報告する。
+The shortest implementation order is R0 plus taisan-side T1 contract/fixture settlement → R1 → R2 → R3. taisan-side T2/T3 proceed in parallel with R2/R3; once complete, run R4 → R5. Report fixture completion and live interop completion separately.
 
-## 11. 初期版の検証と納品
+## 11. Initial version verification and deliverables
 
-Rust toolchainは実装開始時の既存環境で動作するversionへ固定する。8 GB環境を想定し、DB server・Dockerは不要。ローカルでは対象テストを順に実行し、CIで次を実行する。
+Pin the Rust toolchain to a version that works in the existing environment at implementation start. Assume an 8 GB environment; no DB server or Docker needed. Locally, run the target tests in order; CI runs:
 
 ```sh
 cargo fmt --all --check
@@ -258,10 +258,10 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-納品にはCLI、合成fixture、同期・検索の実行例、API version、検証結果、残ったsource gapを含める。privateな実行履歴、ローカル設定、資格情報、実storeをcommitしない。自動patch適用やtaisanへのmutationがないことも確認する。
+Deliverables include the CLI, synthetic fixtures, example sync/search runs, the API version, verification results, and remaining source gaps. Do not commit private execution history, local configuration, credentials, or a real store. Also confirm there is no automatic patch application and no mutation of taisan.
 
-新規repoは独立した履歴で開始する。依存は公開先から解決し、開発者のローカルcheckoutへのpath dependencyや環境固有の必須パスを置かない。ライセンスは所有者の選択を記録してから公開し、未決の間は`publish = false`とする。
+The new repository starts with an independent history. Dependencies resolve from public sources; do not place path dependencies on a developer's local checkout or environment-specific required paths. Record the owner's license choice before publishing; while undecided, keep `publish = false`.
 
-## 12. 初期版の成功の定義
+## 12. Definition of success for the initial version
 
-成功は「実データから引用可能な修復事例を、無理なく同期して取り出せること」とする。fixture通過だけで日常の有用性を主張しない。初期版は人・convergeが使える検索情報を提供し、最終判断と実行責任は呼び出し側に残す。
+Success is "being able to sync and extract citable repair cases from real data without undue effort." Fixture passage alone does not claim everyday usefulness. The initial version provides search information usable by a human or converge; final judgment and execution responsibility remain with the caller.

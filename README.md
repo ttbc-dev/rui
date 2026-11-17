@@ -1,19 +1,19 @@
 # rui
 
-**Status: scaffold。** リポジトリの骨格と CI のみがあり、同期・検索などの機能はまだ一切実装されていません。
+**Status: scaffold.** This repository currently contains only the project skeleton and CI — no sync, search, or other features are implemented yet.
 
-rui は、taisan の実行履歴から過去の指摘・修復試行・検証結果を pull し、出典付きで検索するローカル CLI です(企画段階)。設計は `docs/` を参照してください。
+rui is a planned local CLI that pulls execution history from taisan and lets you search past findings, repair attempts, and verification results with provenance. See `docs/` for the design.
 
-## 現在できること
+## What works today
 
 ```sh
 rui --help
 rui --version
 ```
 
-これ以外の引数・サブコマンドは usage エラー(exit 2)です。
+Any other argument or subcommand is a usage error (exit 2).
 
-## 開発
+## Development
 
 ```sh
 cargo fmt --all --check
@@ -22,13 +22,13 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-toolchain は `rust-toolchain.toml` で固定しています。
+The toolchain is pinned in `rust-toolchain.toml`.
 
-## 文書
+## Documents
 
-- `docs/project-plan.md` — rui の企画・初期実装仕様
-- `docs/taisan-evidence-export-proposal.md` — taisan 側の evidence export API proposal(提案中・未実装)
+- `docs/project-plan.md` — rui project plan and initial implementation spec
+- `docs/taisan-evidence-export-proposal.md` — proposal for the taisan-side evidence export API (proposed, not implemented)
 
-## ライセンス
+## License
 
-未決定です。決定まで `publish = false` としています。
+Undecided. `publish = false` until the owner chooses one.

@@ -1,12 +1,12 @@
 # AGENTS.md
 
-rui: taisan から実行履歴を pull し、過去の指摘・修復試行・検証結果を出典付きで検索するローカル CLI。単一 Cargo package の Rust プロジェクト。
+rui: a local CLI that pulls execution history from taisan and searches past findings, repair attempts, and verification results with provenance. A single Cargo package in Rust.
 
-現状は scaffold 段階。仕様の正本は `docs/project-plan.md`、taisan 側 API 契約の正本は `docs/taisan-evidence-export-proposal.md`。
+Current stage: scaffold. The authoritative spec is `docs/project-plan.md`; the authoritative contract for the taisan-side API is `docs/taisan-evidence-export-proposal.md`.
 
-## 検証コマンド
+## Verification commands
 
-PR・commit の前にすべて実行する。
+Run all of these before every commit and PR.
 
 ```sh
 cargo fmt --all --check
@@ -15,18 +15,18 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-## 実装ルール
+## Implementation rules
 
-- 未実装の経路を成功として返さない。`sync`・`recall`・`history`・`explain` などのコマンドは対応する Issue で実装されるまで追加しない。
-- wire 型(protocol)と domain 型を分け、エラー分類は境界で確定する(企画書 §9)。
-- fixture ベースの検証完了と、実 taisan CLI との連携完了は別の結果として報告する。未実装 API の成功を偽装しない。
-- `docs/taisan-evidence-export-proposal.md` は proposal であり、taisan 側に実装済みの API として扱わない。
-- 依存は公開先から解決する。ローカルの checkout への path dependency、環境固有の必須パス、非公開リポジトリ・内部ドキュメントへの参照をコード・文書・fixture・commit message に残さない。
-- private な実行履歴、ローカル設定、資格情報、実 store を commit しない。
-- ライセンスは未決。所有者が選択するまで `publish = false` を維持し、LICENSE ファイルを勝手に追加しない。
+- Never report an unimplemented path as success. Do not add `sync`, `recall`, `history`, `explain`, or other commands until the issue that implements them.
+- Keep wire types (protocol) and domain types separate; settle error classification at boundaries (see project plan §9).
+- Report fixture-based verification and live interop with a real taisan CLI as separate results. Never fake success against an unimplemented API.
+- Treat `docs/taisan-evidence-export-proposal.md` as a proposal, not as an API already implemented in taisan.
+- Resolve dependencies from public sources only. Do not leave path dependencies on local checkouts, environment-specific required paths, or references to non-public repositories/internal documents in code, docs, fixtures, or commit messages.
+- Do not commit private execution history, local configuration, credentials, or a real store.
+- License is undecided. Keep `publish = false` and do not add a LICENSE file until the owner chooses one.
 
-## プロジェクト運用
+## Project workflow
 
-- 実装タスクは GitHub Issue に紐付け、branch は `issue-<番号>-<slug>` とする。
-- commit message には Issue 番号を含める(例: `feat: ... (#12)`)。
-- 文書・Issue は日本語で書く。
+- Tie implementation work to GitHub issues; name branches `issue-<number>-<slug>`.
+- Reference the issue number in commit messages (e.g. `feat: ... (#12)`).
+- Write repository documents and issues in English.
