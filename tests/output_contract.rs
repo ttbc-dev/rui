@@ -4,12 +4,12 @@ use std::time::Duration;
 
 fn sample_envelope() -> OutputEnvelope {
     let mut envelope = OutputEnvelope::new(
-        json!({"category": "contract-mismatch", "limit": 5}),
+        serde_json::from_value(json!({"category": "contract-mismatch", "limit": 5})).unwrap(),
         "local",
         AnswerStatus::Answered,
     );
     envelope.last_sync = Some("2026-11-18T00:00:00Z".to_string());
-    envelope.coverage = json!({"runs": {"status": "complete"}});
+    envelope.coverage = serde_json::from_value(json!({"runs": {"status": "complete"}})).unwrap();
     envelope.warnings = vec!["fixture source".to_string()];
     envelope.bundles = vec![json!({"id": "b-1"})];
     envelope.rows_inspected = 42;
@@ -99,9 +99,44 @@ fn every_answer_status_exits_zero() {
         AnswerStatus::Abstained,
         AnswerStatus::Unanswerable,
     ] {
-        let outcome = Outcome::Answer(OutputEnvelope::new(json!({}), "local", status));
+        let outcome = Outcome::Answer(OutputEnvelope::new(serde_json::Map::new(), "local", status));
         assert_eq!(outcome.exit_code(), 0, "{status:?}");
     }
+}
+
+#[test]
+fn answer_status_serializes_to_contract_strings() {
+    let cases = [
+        (AnswerStatus::Answered, "answered"),
+        (AnswerStatus::Incomplete, "incomplete"),
+        (AnswerStatus::Abstained, "abstained"),
+        (AnswerStatus::Unanswerable, "unanswerable"),
+    ];
+    for (status, expected) in cases {
+        assert_eq!(serde_json::to_value(status).unwrap(), json!(expected));
+    }
+}
+
+#[test]
+fn envelope_new_defaults_serialize_in_contract_shape() {
+    let envelope = OutputEnvelope::new(serde_json::Map::new(), "local", AnswerStatus::Abstained);
+    let json = serde_json::to_string(&envelope).expect("envelope serializes");
+    let expected = concat!(
+        r#"{"schema_version":"rui-output/1","#,
+        r#""query":{},"#,
+        r#""source":"local","#,
+        r#""last_sync":null,"#,
+        r#""coverage":{},"#,
+        r#""warnings":[],"#,
+        r#""answer":{"status":"abstained"},"#,
+        r#""bundles":[],"#,
+        r#""missing_conditions":[],"#,
+        r#""truncated":false,"#,
+        r#""dropped_bundles":0,"#,
+        r#""rows_inspected":0,"#,
+        r#""latency":0}"#
+    );
+    assert_eq!(json, expected);
 }
 
 #[test]

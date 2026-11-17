@@ -78,13 +78,13 @@ impl From<Duration> for Latency {
 pub struct OutputEnvelope {
     pub schema_version: SchemaVersion,
     /// JSON object echoing the query parameters that produced this answer.
-    pub query: serde_json::Value,
+    pub query: serde_json::Map<String, serde_json::Value>,
     /// Identifier of the source the answer is scoped to.
     pub source: String,
     /// Opaque identifier of the last completed sync point, if any.
     pub last_sync: Option<String>,
     /// Per-scope coverage object; its concrete shape is fixed by the sync work.
-    pub coverage: serde_json::Value,
+    pub coverage: serde_json::Map<String, serde_json::Value>,
     pub warnings: Vec<String>,
     pub answer: Answer,
     /// Evidence bundles; the item shape is fixed by the retrieval work.
@@ -99,13 +99,17 @@ pub struct OutputEnvelope {
 impl OutputEnvelope {
     /// An envelope for a completed answer with empty result sets and zeroed
     /// counters; callers fill in the populated fields afterwards.
-    pub fn new(query: serde_json::Value, source: impl Into<String>, status: AnswerStatus) -> Self {
+    pub fn new(
+        query: serde_json::Map<String, serde_json::Value>,
+        source: impl Into<String>,
+        status: AnswerStatus,
+    ) -> Self {
         Self {
             schema_version: SchemaVersion,
             query,
             source: source.into(),
             last_sync: None,
-            coverage: serde_json::Value::Null,
+            coverage: serde_json::Map::new(),
             warnings: Vec::new(),
             answer: Answer { status },
             bundles: Vec::new(),
@@ -277,7 +281,9 @@ impl Outcome {
     }
 
     /// Write this outcome's stderr diagnostics. An error emits
-    /// `error: <message>`; an answer emits nothing.
+    /// `error: <message>`; an answer emits nothing. This covers diagnostics
+    /// from answering commands; CLI argument-parse errors are drawn by
+    /// `cli::run` itself with usage hints instead.
     pub fn write_stderr(&self, err: &mut impl Write) -> io::Result<()> {
         match self {
             Self::Answer(_) => Ok(()),

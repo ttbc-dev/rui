@@ -40,6 +40,49 @@ fn unknown_flag_is_a_usage_error() {
 }
 
 #[test]
+fn usage_error_stderr_is_byte_identical() {
+    let output = rui(&["--wat"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(
+        stderr(&output),
+        "error: unrecognized argument `--wat`\nUsage: rui [OPTIONS]\nFor more information, try '--help'.\n"
+    );
+}
+
+#[test]
+fn usage_error_stderr_first_line_matches_outcome_format() {
+    let output = rui(&["--wat"]);
+    let cli_first_line = stderr(&output).lines().next().unwrap().to_string();
+
+    let mut buf = Vec::new();
+    rui::output::Outcome::Error(rui::output::RuiError::usage(
+        "unrecognized argument `--wat`",
+    ))
+    .write_stderr(&mut buf)
+    .unwrap();
+    let outcome_first_line = String::from_utf8(buf).unwrap().trim_end().to_string();
+
+    assert_eq!(cli_first_line, outcome_first_line);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_argument_is_a_usage_error() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let arg = OsStr::from_bytes(&[0xff, b'a']);
+    let output = Command::new(env!("CARGO_BIN_EXE_rui"))
+        .arg(arg)
+        .output()
+        .expect("failed to run rui binary");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).is_empty());
+    assert!(stderr(&output).contains("unrecognized argument `<non-UTF-8 argument>`"));
+}
+
+#[test]
 fn unimplemented_subcommand_is_not_silently_accepted() {
     for args in [&["sync"][..], &["recall"][..], &["history"][..]] {
         let output = rui(args);
