@@ -748,7 +748,9 @@ fn unplaceable_relations_become_coverage() {
         .iter()
         .filter(|c| c.code == CoverageCode::UnplaceableRelation)
         .collect();
-    assert_eq!(unplaceable.len(), 2, "coverage: {:?}", batch.coverage);
+    // Three: the invocation's gap-declared container, the run's unemitted
+    // work reference, and the work relation with no exported executions.
+    assert_eq!(unplaceable.len(), 3, "coverage: {:?}", batch.coverage);
     assert!(unplaceable.iter().any(|c| matches!(
         &c.scope,
         CoverageScope::Revision { source_id, .. } if source_id.as_str() == "invoke-x"
@@ -1809,6 +1811,135 @@ fn non_node_tombstones_retire_folded_attributes() {
                 )
         }),
         "orphan tombstone is coverage, not silently dropped"
+    );
+}
+
+#[test]
+fn folded_revisions_carry_revision_seq() {
+    // Corrected invocations and rounds fold in as separate revisions;
+    // consumers select the current one by revision_seq.
+    let mut page = synthetic_batch();
+    for (seq, revision) in [(1u64, "r1"), (2, "r2")] {
+        page.entities.push(record(
+            4 + seq,
+            "work-m",
+            "invoke-m",
+            revision,
+            seq,
+            RecordKind::Entity,
+            RecordData::Entity {
+                entity: EntityPayload::Invocation {
+                    invocation_id: "invoke-m".into(),
+                    execution: rev("exec-m", "r1"),
+                    process_attempt_id: "invoke-m".into(),
+                    state: State::Passed,
+                },
+            },
+        ));
+        page.entities.push(record(
+            6 + seq,
+            "work-m",
+            "round-m",
+            revision,
+            seq,
+            RecordKind::Entity,
+            RecordData::Entity {
+                entity: EntityPayload::ReviewRound {
+                    round_id: "round-m".into(),
+                    execution: rev("exec-m", "r1"),
+                    change_id: "chg-m".into(),
+                    reviewed_head: None,
+                    completeness: protocol::Completeness::Complete,
+                    observation_id: None,
+                },
+            },
+        ));
+    }
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    let run = nodes_of(&batch, "exec-m")
+        .into_iter()
+        .find_map(|n| match &n.data {
+            NodeData::Run(r) => Some(r),
+            _ => None,
+        })
+        .expect("run node");
+    assert_eq!(run.invocations.len(), 2);
+    assert_eq!(
+        run.invocations
+            .iter()
+            .map(|i| i.revision_seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        run.rounds
+            .iter()
+            .map(|r| r.revision_seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let current = run
+        .invocations
+        .iter()
+        .max_by_key(|i| i.revision_seq)
+        .unwrap();
+    assert_eq!(current.source.revision.as_str(), "r2");
+}
+
+#[test]
+fn dangling_embedded_refs_become_coverage() {
+    // An embedded payload reference that resolves to nothing is provenance
+    // coverage, not a hard error and not silently unchecked.
+    let batch = normalize(&WireBatch::new(&[synthetic_batch()])).unwrap();
+    let c = batch
+        .coverage
+        .iter()
+        .find(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "exec-m"
+                )
+        })
+        .expect("coverage for the run's unverifiable work reference");
+    assert!(c.reason.contains("execution.work"));
+    assert!(c.reason.contains("work-m/r1"));
+}
+
+#[test]
+fn declared_or_stored_embedded_ref_is_not_coverage() {
+    // A gap-declared work reference stays coverage-free on the embedded
+    // side: the declared gap is already recorded as coverage.
+    let mut page = synthetic_batch();
+    page.gaps.push(revision_gap("work-m", "r1"));
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    assert!(
+        !batch.coverage.iter().any(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "exec-m"
+                )
+        }),
+        "declared work ref must not double-report: {:?}",
+        batch.coverage
+    );
+
+    // A stored work revision is likewise not coverage.
+    let mut index = StoredIndex::default();
+    index.non_nodes.insert(("work-m".into(), "r1".into()));
+    let page = synthetic_batch();
+    let batch = normalize(&WireBatch::new(&[page]).stored(&index)).unwrap();
+    assert!(
+        !batch.coverage.iter().any(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "exec-m"
+                )
+        }),
+        "stored work ref must not be coverage: {:?}",
+        batch.coverage
     );
 }
 

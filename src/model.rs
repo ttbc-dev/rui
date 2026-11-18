@@ -285,6 +285,9 @@ impl NodeData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationData {
     pub source: SourceRevision,
+    /// Record ordering key — all revisions of an invocation fold in and
+    /// consumers select the current one by `revision_seq`.
+    pub revision_seq: u64,
     pub process_attempt_id: String,
     pub state: InvocationState,
     /// A later tombstone revision retracted this invocation record.
@@ -292,10 +295,12 @@ pub struct InvocationData {
 }
 
 /// A review round folded into its run. `retracted` is set when a later
-/// tombstone revision retired the round record.
+/// tombstone revision retired the round record; `revision_seq` lets
+/// consumers select the current revision among folded entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundRef {
     pub source: SourceRevision,
+    pub revision_seq: u64,
     pub retracted: bool,
 }
 

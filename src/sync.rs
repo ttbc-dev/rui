@@ -138,6 +138,67 @@ enum Resolution {
     NotANode,
 }
 
+/// References embedded in an entity payload that normalize keeps as
+/// provenance. Invocation/ReviewRound `execution` is excluded — it is the
+/// fold container and is checked strictly (hard error on failure).
+fn embedded_refs(entity: &protocol::EntityPayload) -> Vec<(&'static str, &protocol::RevisionRef)> {
+    use protocol::EntityPayload as E;
+    let mut out: Vec<(&'static str, &protocol::RevisionRef)> = Vec::new();
+    match entity {
+        E::Work {
+            requirements,
+            constraints,
+            dispatch_source,
+            ..
+        } => {
+            for r in requirements {
+                out.push(("work.requirements", r));
+            }
+            for r in constraints {
+                out.push(("work.constraints", r));
+            }
+            if let Some(r) = dispatch_source {
+                out.push(("work.dispatch_source", r));
+            }
+        }
+        E::Execution { work, outcome, .. } => {
+            out.push(("execution.work", work));
+            if let Some(o) = outcome {
+                out.push(("execution.outcome", o));
+            }
+        }
+        E::Invocation { .. } | E::ReviewRound { .. } | E::Verification { .. } => {}
+        E::FindingOccurrence {
+            round, invariants, ..
+        } => {
+            out.push(("finding.round", round));
+            for i in invariants {
+                out.push(("finding.invariants", i));
+            }
+        }
+        E::RepairAttempt {
+            execution, round, ..
+        } => {
+            out.push(("repair.execution", execution));
+            if let Some(r) = round {
+                out.push(("repair.round", r));
+            }
+        }
+        E::Outcome { execution, .. } => out.push(("outcome.execution", execution)),
+        E::Requirement {
+            source_revision, ..
+        }
+        | E::Invariant {
+            source_revision, ..
+        } => {
+            if let Some(r) = source_revision {
+                out.push(("source_revision", r));
+            }
+        }
+    }
+    out
+}
+
 /// Which domain node payload a wire entity maps to, if any.
 fn node_payload(body: &RecordBody) -> Option<NodeData> {
     let RecordData::Entity { entity } = &body.data else {
@@ -494,7 +555,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut node_ids: BTreeMap<RecordKey, NodeId> = BTreeMap::new();
     let mut invocations: Vec<(SourceRevision, protocol::RevisionRef, InvocationData)> = Vec::new();
-    let mut rounds: Vec<(SourceRevision, protocol::RevisionRef)> = Vec::new();
+    let mut rounds: Vec<(SourceRevision, protocol::RevisionRef, u64)> = Vec::new();
     // Tombstones of non-node records: they retire a folded attribute
     // (run.work / run.invocations / run.rounds), not a domain node.
     let mut container_retractions: Vec<(String, String, protocol::EntityType, String)> = Vec::new();
@@ -506,6 +567,32 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 source_id: SourceId(record.source_id.clone()),
                 revision: Revision(record.revision.clone()),
             };
+            // Embedded payload references are provenance, not edges —
+            // but a reference outside the batch, the store and declared
+            // gaps is recorded so an unverifiable attribute never goes
+            // silently unchecked.
+            if let RecordData::Entity { entity } = &body.data {
+                for (field, r) in embedded_refs(entity) {
+                    let key = (r.source_id.clone(), r.revision.clone());
+                    let stored = batch
+                        .stored
+                        .is_some_and(|s| s.nodes.contains_key(&key) || s.non_nodes.contains(&key));
+                    if !bodies.contains_key(&key) && !declared.contains(&key) && !stored {
+                        coverage.push(Coverage {
+                            class: EvidenceClass::Relation,
+                            code: CoverageCode::UnplaceableRelation,
+                            scope: CoverageScope::Revision {
+                                source_id: SourceId(record.source_id.clone()),
+                                revision: Revision(record.revision.clone()),
+                            },
+                            reason: format!(
+                                "{field} references {}/{} which is outside the exported history.",
+                                r.source_id, r.revision
+                            ),
+                        });
+                    }
+                }
+            }
             let data = match &body.data {
                 RecordData::Entity { entity } => match entity {
                     protocol::EntityPayload::Invocation {
@@ -519,6 +606,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                             execution.clone(),
                             InvocationData {
                                 source: self_rev(),
+                                revision_seq: record.revision_seq,
                                 process_attempt_id: process_attempt_id.clone(),
                                 state: InvocationState::from(*state),
                                 retracted: false,
@@ -527,7 +615,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         continue;
                     }
                     protocol::EntityPayload::ReviewRound { execution, .. } => {
-                        rounds.push((self_rev(), execution.clone()));
+                        rounds.push((self_rev(), execution.clone(), record.revision_seq));
                         continue;
                     }
                     protocol::EntityPayload::Work { .. } => continue,
@@ -681,7 +769,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             }
         }
     }
-    for (rref, exec_ref) in rounds {
+    for (rref, exec_ref, revision_seq) in rounds {
         let retracted = is_retracted(&rref.source_id, protocol::EntityType::ReviewRound);
         match resolve(&exec_ref) {
             Resolution::Node(run_id) => {
@@ -691,6 +779,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         ..
                     }) => run.rounds.push(RoundRef {
                         source: rref,
+                        revision_seq,
                         retracted,
                     }),
                     // Resolved to a node of a different kind (e.g. a
