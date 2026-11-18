@@ -268,10 +268,9 @@ fn main() {
         ("binding-repair-c", vec!["r1"]),
         ("binding-repair-d", vec!["r1"]),
         ("binding-outcome-b", vec!["r1"]),
-        ("stale-round-repair", vec!["r1"]),
         ("link-round-repair-a", vec!["r1"]),
         ("link-round-repair-b", vec!["r1"]),
-        ("link-round-repair-c", vec!["r1"]),
+        ("link-round-repair-c", vec!["r1", "r2"]),
         ("link-work-exec-a", vec!["r1"]),
         ("link-work-exec-b", vec!["r1"]),
         ("link-exec-invoke-a", vec!["r1"]),
@@ -852,7 +851,8 @@ fn main() {
             sha,
         ),
         // The source first attributed repair-c to round-b, then withdrew the
-        // relation: the tombstone below retires this asserted edge.
+        // relation: the tombstone is a successor revision of the link record
+        // itself, so selecting current revisions by revision_seq retires it.
         link(
             17,
             ("link-round-repair-c", "r1", 1),
@@ -862,8 +862,8 @@ fn main() {
             sha,
         ),
         make_record(
-            17,
-            ("stale-round-repair", "r1", 1),
+            18,
+            ("link-round-repair-c", "r2", 2),
             RecordKind::Link,
             Assertion::Observed,
             sha,

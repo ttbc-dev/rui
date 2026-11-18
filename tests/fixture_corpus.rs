@@ -501,15 +501,46 @@ fn populated_export_contains_declared_scenarios() {
             )
     }));
 
-    // tombstones: one entity and one link tombstone
-    assert_eq!(
-        bodies_of(&|b| matches!(b.data, RecordData::EntityTombstone { .. })).len(),
-        1
-    );
-    assert_eq!(
-        bodies_of(&|b| matches!(b.data, RecordData::LinkTombstone { .. })).len(),
-        1
-    );
+    // tombstones: one entity and one link tombstone, each a successor revision
+    // of the record it retracts — a retraction supersedes by sharing the
+    // retracted record's source_id at a higher revision_seq.
+    let entity_tombstones = bodies_of(&|b| matches!(b.data, RecordData::EntityTombstone { .. }));
+    assert_eq!(entity_tombstones.len(), 1);
+    for tombstone in &entity_tombstones {
+        assert!(
+            bodies.iter().any(|b| {
+                matches!(b.data, RecordData::Entity { .. })
+                    && b.source_id == tombstone.source_id
+                    && b.revision_seq < tombstone.revision_seq
+            }),
+            "entity tombstone {} does not supersede an emitted entity revision",
+            tombstone.source_id
+        );
+    }
+    let link_tombstones = bodies_of(&|b| matches!(b.data, RecordData::LinkTombstone { .. }));
+    assert_eq!(link_tombstones.len(), 1);
+    for tombstone in &link_tombstones {
+        let RecordData::LinkTombstone {
+            relation, from, to, ..
+        } = &tombstone.data
+        else {
+            continue;
+        };
+        assert!(
+            bodies.iter().any(|b| {
+                matches!(&b.data,
+                    RecordData::Link {
+                        relation: r,
+                        from: f,
+                        to: t
+                    } if r == relation && f == from && t == to
+                ) && b.source_id == tombstone.source_id
+                    && b.revision_seq < tombstone.revision_seq
+            }),
+            "link tombstone {} does not supersede the asserted link record",
+            tombstone.source_id
+        );
+    }
 
     // declared-absent evidence: missing record, unavailable artifact, retention
     assert!(gaps.iter().any(|g| {
