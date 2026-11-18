@@ -21,7 +21,9 @@ RUI_HOME/
   config.toml                  # typed settings, including the limits table
   graph/                       # Relate directory store — the published state
   objects/sha256/<digest>      # immutable artifact bytes, content-addressed
-  receipts/<sync-id>/pages/    # raw export page bytes, kept on success
+  receipts/<sync-id>/pages/    # raw export page bytes, durable once the
+                               # export completes; referenced via receipt_id
+                               # only for committed syncs
   staging/<sync-id>/           # per-sync scratch (see Sync phases)
   lock                         # advisory lock file (see Lock and busy)
 ```
@@ -29,9 +31,10 @@ RUI_HOME/
 `graph/` plus the source-state row it contains are the only published state.
 `objects/` is durable content addressed by digest; unreferenced objects are
 never searched and need no GC in the initial version. `receipts/` is the
-durable raw-receipt store: verbatim page bytes of committed exports, kept
+durable raw-receipt store: verbatim page bytes of completed exports, kept
 so that records the graph could not place (declared-gap links, additive
-v1 fields) remain inspectable and recoverable (plan §7). `staging/` is
+v1 fields) remain inspectable and recoverable (plan §7). Receipts from an
+uncommitted export are unreferenced and never searched. `staging/` is
 disposable scratch and is never authoritative.
 
 ## Sync phases
@@ -44,11 +47,11 @@ refer to them.
 | --- | --- | --- |
 | P0 | `acquire-lock` | Take the exclusive home lock. Busy fails fast (exit 4). |
 | P1 | `open-staging` | Create `staging/<sync-id>/`. Remove orphan `staging/*` left by dead syncs — only safe now, under the exclusive lock. |
-| P2 | `fetch-pages` | Pull export pages, write each page's raw bytes verbatim to `staging/<sync-id>/pages/NNNN.json`. Pages are parsed and wire-validated as they arrive; nothing enters `graph/`. |
+| P2 | `fetch-pages` | Pull export pages, write each page's raw bytes verbatim to `staging/<sync-id>/pages/NNNN.json`. Pages are parsed and wire-validated as they arrive; nothing enters `graph/`. When the final `checkpoint` is staged, the complete page set is renamed to `receipts/<sync-id>/pages/` — receipts become durable *before* any commit attempt, so a post-commit crash cannot lose them. |
 | P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. |
-| P4 | `normalize` | Run `normalize` over the full staged batch plus the store's retained-revision index (`StoredIndex`). Output is domain nodes/edges plus coverage, in memory only. |
+| P4 | `normalize` | Run `normalize` over the full batch (read from `receipts/<sync-id>/pages/`) plus the store's retained-revision index (`StoredIndex`). Output is domain nodes/edges plus coverage, in memory only. |
 | P5 | `commit` | One graph transaction (see Commit boundary). The only phase that mutates published state. |
-| P6 | `report` | Move the staged page files to `receipts/<sync-id>/pages/`, emit exactly one sync-report JSON document on stdout, remove the rest of `staging/<sync-id>/`. |
+| P6 | `report` | Emit exactly one sync-report JSON document on stdout, remove `staging/<sync-id>/`. |
 
 A `<sync-id>` is an opaque unique directory name
 (`<utc-timestamp>-<random>`), used only for staging naming and diagnostics.
@@ -59,7 +62,9 @@ Ordering rules:
   records on later pages; page order never decides whether a reference
   exists (proposal, endpoint-resolution rule).
 - P2 is the only phase that talks to the source for records. Once the final
-  page's `checkpoint` is staged, the export is complete.
+  page's `checkpoint` is staged, the export is complete and the page set is
+  promoted to `receipts/` — from that point on the raw receipts survive any
+  later failure, including a post-commit crash (RM-17).
 - P3 completes before P5, so the committed graph never asserts an artifact
   body that is not already on disk. Coverage rows may name an unfetched
   artifact — naming it as absent is not asserting its bytes.
@@ -117,7 +122,8 @@ Inside the transaction (atomic, all-or-nothing):
 2. all coverage rows produced by P4,
 3. the source-state row: `installation_id`, `store_epoch`,
    `protocol_version`, `mapping_version`, the opaque `checkpoint`,
-   `snapshot_seq`, `last_sync` timestamp, and record/artifact counts.
+   `snapshot_seq`, `last_sync` timestamp, the `receipt_id` naming
+   `receipts/<sync-id>/`, and record/artifact counts.
 
 Outside the transaction (durable but unpublished):
 
@@ -126,10 +132,13 @@ Outside the transaction (durable but unpublished):
   references; it stays unsearched (plan §7). On rerun, an object already
   present under the same digest is not re-fetched — content addressing
   makes the write idempotent.
-- staged page receipts under `staging/<sync-id>/` — on success they are
-  moved to `receipts/<sync-id>/pages/` in P6 (after the commit, so a lost
-  receipt never blocks a good commit); on failure the staging directory
-  is deleted wholesale.
+- page receipts under `receipts/<sync-id>/` — promoted at the end of P2,
+  before the transaction. A failed sync leaves an unreferenced receipt
+  directory: never searched, like orphan objects, and needing no GC in the
+  initial version. The committed source-state row's `receipt_id` is what
+  makes a receipt directory referenced.
+- staged scratch under `staging/<sync-id>/` — deleted wholesale on success
+  and on failure; orphan staging from a crash is removed at the next P1.
 
 The checkpoint is a field of this transaction. It is never written outside
 it, never advanced alone, and never persisted when the transaction aborts.
@@ -176,10 +185,10 @@ one JSON document, errors are never converted into empty success).
 | RM-11 | P3 | Descriptor declares `available` but fetch fails (`artifact_unavailable`, transport) | Exit 3 `source` | Nothing published; already-renamed objects stay unreferenced | Retry; refetch is idempotent |
 | RM-12 | P3 | Fetched artifact bytes fail SHA-256 verification | Exit 5 `conflict` | Nothing published | Source data is corrupt or hostile |
 | RM-13 | P2–P4 | Local limit exceeded: >20,000 records or >64 MiB JSON per export, >128 MiB artifacts per sync, >500 records/page, 180 s sync deadline | Exit 2 `schema` with reason `limit_exceeded` naming the limit | Nothing published | Raise the configured limit or wait for the split-sync design; a bare retry reproduces |
-| RM-14 | P1–P3 | Staging write failure or artifact rename failure (disk full, permissions) | Exit 4 `store` | Nothing published; partial staging/orphan objects stay unsearched | Fix the filesystem and retry |
+| RM-14 | P1–P3 | Staging write, receipt-promotion rename, or artifact rename failure (disk full, permissions) | Exit 4 `store` | Nothing published; partial staging/receipts/objects stay unsearched | Fix the filesystem and retry |
 | RM-15 | P5 | Store failure inside the commit transaction | Exit 4 `store`; transaction aborts | Nothing published | Retry after the store fault is fixed |
-| RM-16 | P2–P5 | Process killed before the transaction commits (crash, SIGKILL, power loss) | Command dies with no report; nothing visible to search | Nothing published; orphan `staging/` and orphan `objects/` may remain — both unsearched | Next sync's P1 removes orphan staging; export refetches from the stored checkpoint, or restarts the tokenless initial export when none exists |
-| RM-17 | P5–P6 | Commit succeeded but the report is lost (kill after commit, broken stdout) | Caller sees no report, but the checkpoint is stored | Sync committed | Re-running `sync` resumes from the stored checkpoint and is a no-op delta — no duplicates |
+| RM-16 | P2–P5 | Process killed before the transaction commits (crash, SIGKILL, power loss) | Command dies with no report; nothing visible to search | Nothing published; orphan `staging/`, `receipts/`, and `objects/` may remain — all unsearched | Next sync's P1 removes orphan staging; export refetches from the stored checkpoint, or restarts the tokenless initial export when none exists |
+| RM-17 | P5–P6 | Commit succeeded but the report or P6 cleanup is lost (kill after commit, broken stdout) | Caller sees no report, but the checkpoint and receipts are stored — receipts were already durable before the commit | Sync committed; receipts referenced via `receipt_id` | Re-running `sync` resumes from the stored checkpoint and is a no-op delta — no duplicates |
 | RM-18 | P2–P6 | Declared gaps present in a valid export | Exit 0; report carries the coverage rows | Committed with coverage | None; gaps stay visible in `coverage`/`last_sync` of later answers |
 | RM-19 | P2 | Source snapshot advances between page requests | Exit 0; pages stay pinned to the sequence's `snapshot_seq` — post-watermark records are not in this export | Committed normally | The next `sync` picks up the newer records as a delta |
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
@@ -212,21 +221,32 @@ returned a terminally-malformed sequence rather than losing a call.
 
 ## Limits
 
-From plan §7. All are typed, positive-validated config values; exceeding
-any of them is an explicit error (RM-10/RM-13), never silent truncation
-published as a complete sync.
+Two kinds of bound appear here. **rui-configured limits** (plan §7) are
+typed, positive-validated values in `config.toml`; exceeding one is an
+explicit error (RM-13), never silent truncation published as a complete
+sync. **Contractual bounds** (proposal) are fixed by the wire contract —
+they are not configurable, because raising them would accept what the
+source contract forbids; exceeding one is a contract violation (RM-10) or
+a producer signal (RM-3).
+
+rui-configured limits:
 
 | Limit | Value | Exceeded → |
 | --- | --- | --- |
 | Records per page (entity + link revisions) | 100 requested, 500 hard max | RM-13 |
-| Bytes per page (producer-side cap, proposal) | 4 MiB | RM-10 |
 | Records per export | 20,000 | RM-13 |
 | Export JSON bytes | 64 MiB | RM-13 |
-| Bytes per artifact | 8 MiB (contractual cap) | RM-10 |
 | Artifact bytes per sync | 128 MiB | RM-13 |
 | Source call deadline | 30 s | RM-2 |
 | Sync deadline | 180 s | RM-13 |
-| Snapshot TTL | ≥ 10 min (producer-side) | RM-3 |
+
+Contractual bounds (not configurable):
+
+| Bound | Value | Violation → |
+| --- | --- | --- |
+| Bytes per page (producer-side cap) | 4 MiB | RM-10 (`record_too_large`) |
+| Bytes per artifact | 8 MiB | RM-10 |
+| Snapshot TTL | ≥ 10 min (producer-side) | RM-3 (`snapshot_expired`) |
 
 Very large histories are handled by a later split-sync design, not by
 relaxing these limits silently.
