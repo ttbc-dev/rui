@@ -13,7 +13,7 @@ rui init [--home PATH]
 rui source add taisan --id ID --bin PATH --config PATH [--home PATH]
 ```
 
-`init` creates the home layout (`config.toml`, `graph/`, `objects/sha256/`, `staging/`, `lock`) under `--home`, `$RUI_HOME`, or `rui/` in the XDG data directory, in that precedence order. `source add` registers the single taisan evidence source into `config.toml`. Successful commands emit the versioned JSON envelope on stdout. Unimplemented subcommands (`sync`, `recall`, `history`, `explain`, `status`) and unknown arguments are usage errors (exit 2).
+`init` creates the home layout (`config.toml`, `graph/`, `objects/sha256/`, `receipts/`, `staging/`, `lock`) under `--home`, `$RUI_HOME`, or `rui/` in the XDG data directory, in that precedence order. `source add` registers the single taisan evidence source into `config.toml`. Successful commands emit the versioned JSON envelope on stdout. Unimplemented subcommands (`sync`, `recall`, `history`, `explain`, `status`) and unknown arguments are usage errors (exit 2).
 
 ## Development
 

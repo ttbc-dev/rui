@@ -5,6 +5,7 @@
 //! The whole parsed document is retained so unknown keys written by
 //! operators or future versions survive a load/store round-trip.
 
+use crate::limits::Limits;
 use crate::output::RuiError;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -34,6 +35,11 @@ pub struct Config {
     pub schema_version: String,
     /// The registered source, if any. At most one exists.
     pub source: Option<SourceConfig>,
+    /// Validated sync limits — section-7 defaults unless `[limits]`
+    /// overrides them. Read-only view of `doc`: `store()` serializes
+    /// `doc`, so writing limits back (no command does yet) must update
+    /// the table, not this field.
+    pub limits: Limits,
     doc: toml::Table,
 }
 
@@ -43,6 +49,7 @@ impl Config {
         Self {
             schema_version: SCHEMA_VERSION.to_string(),
             source: None,
+            limits: Limits::default(),
             doc: toml::Table::from_iter([(
                 "schema_version".to_string(),
                 toml::Value::String(SCHEMA_VERSION.to_string()),
@@ -90,9 +97,12 @@ impl Config {
                 ))
             })?),
         };
+        // Limits validate at load so a bad value fails before any sync work.
+        let limits = Limits::from_config(doc.get("limits"), path)?;
         Ok(Self {
             schema_version,
             source,
+            limits,
             doc,
         })
     }
@@ -253,6 +263,49 @@ mod tests {
         let err = Config::load(&path).unwrap_err();
         assert_eq!(err.exit_code(), 4);
         assert!(err.message().contains("unsupported schema_version"));
+    }
+
+    #[test]
+    fn limits_table_is_validated_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "schema_version = \"rui-config/1\"\n\n[limits]\nrecords_per_page = 0\n",
+        )
+        .unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.message().contains("records_per_page"));
+    }
+
+    #[test]
+    fn limits_defaults_apply_when_table_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "schema_version = \"rui-config/1\"\n").unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.limits, Limits::default());
+    }
+
+    #[test]
+    fn limits_round_trip_preserves_explicit_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "schema_version = \"rui-config/1\"\n\n[limits]\nrecords_per_page = 250\nsync_deadline_secs = 90\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.limits.records_per_page, 250);
+        assert_eq!(
+            config.limits.sync_deadline,
+            std::time::Duration::from_secs(90)
+        );
+        config.store(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("records_per_page = 250"), "{text}");
     }
 
     #[test]

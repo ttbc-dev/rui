@@ -353,6 +353,7 @@ fn source_add_command(
         ))
     })?;
 
+    home.validate()?;
     let config_file = home.config_path();
     let mut config = Config::load(&config_file)?;
     config.register_source(SourceConfig {

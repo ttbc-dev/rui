@@ -131,6 +131,7 @@ RUI_HOME/
   config.toml
   graph/
   objects/sha256/<digest>
+  receipts/<sync-id>/pages/
   staging/<sync-id>/
   lock
 ```

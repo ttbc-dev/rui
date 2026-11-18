@@ -134,6 +134,7 @@ fn assert_init_layout(home: &Path) {
     assert!(home.join("config.toml").is_file(), "config.toml");
     assert!(home.join("graph").is_dir(), "graph/");
     assert!(home.join("objects/sha256").is_dir(), "objects/sha256/");
+    assert!(home.join("receipts").is_dir(), "receipts/");
     assert!(home.join("staging").is_dir(), "staging/");
     assert!(home.join("lock").is_file(), "lock");
     assert!(
@@ -453,6 +454,42 @@ fn source_add_on_uninitialized_home_reports_resolved_path() {
     let diag = stderr(&output);
     assert!(diag.contains("not initialized"), "{diag}");
     assert!(diag.contains("uninit-home"), "{diag}");
+}
+
+#[test]
+fn source_add_on_malformed_home_fails_without_writes() {
+    let (dir, home) = initialized_home();
+    std::fs::remove_dir_all(home.join("receipts")).unwrap();
+    let taisan_config = dir.path().join("taisan.toml");
+    std::fs::write(&taisan_config, "kind = \"taisan\"\n").unwrap();
+    let config_before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+
+    let output = rui_home(
+        &home,
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "a",
+            "--bin",
+            "b",
+            "--config",
+            taisan_config.to_str().expect("UTF-8 path"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(stdout(&output), "");
+    let diag = stderr(&output);
+    assert!(diag.contains("malformed"), "{diag}");
+    assert!(diag.contains("receipts"), "{diag}");
+    // The malformed open wrote nothing: config is byte-identical and
+    // receipts/ was not recreated.
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        config_before
+    );
+    assert!(!home.join("receipts").exists());
 }
 
 fn source_add_args(cfg: &Path) -> Vec<&str> {

@@ -37,6 +37,13 @@ v1 fields) remain inspectable and recoverable (plan §7). Receipts from an
 uncommitted export are unreferenced and never searched. `staging/` is
 disposable scratch and is never authoritative.
 
+Opening a home is validation only — it never creates or modifies
+anything. A missing home and a malformed one (no `config.toml`, a missing
+required subdirectory, a `lock` entry that is not a regular file) are
+store errors (exit 4), surfaced before any sync work. `init` is the only
+command that creates the layout, and it is idempotent: re-running it heals
+a partially provisioned home.
+
 ## Sync phases
 
 Sync is a linear pipeline. Phase names are stable identifiers — the
@@ -247,6 +254,14 @@ Contractual bounds (not configurable):
 | Bytes per page (producer-side cap) | 4 MiB | RM-10 (`record_too_large`) |
 | Bytes per artifact | 8 MiB | RM-10 |
 | Snapshot TTL | ≥ 10 min (producer-side) | RM-3 (`snapshot_expired`) |
+
+The `[limits]` table of `config.toml` carries the configurable values as
+`records_per_page`, `records_per_export`, `export_json_bytes`,
+`artifact_bytes_per_sync`, `source_call_timeout_secs` and
+`sync_deadline_secs`; absent keys take the defaults above. An invalid
+value — zero, negative or non-integer — fails config validation with a
+store error (exit 4) before any sync work, and `records_per_page` may not
+exceed the contractual hard max 500.
 
 Very large histories are handled by a later split-sync design, not by
 relaxing these limits silently.
