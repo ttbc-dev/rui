@@ -172,13 +172,24 @@ fn run_export_doc(
 fn run_case(manifest_dir: &Path, case: &Case) {
     match (&case.expect, &case.shape) {
         (Expect::Accept, &Shape::RequestEnvelope) if case.kind == Kind::Export => {
-            let mut pages = Vec::new();
+            let mut pages: Vec<ExportPage> = Vec::new();
             let mut request = None;
-            for entry in &case.files {
+            for (index, entry) in case.files.iter().enumerate() {
                 let bytes = fs::read(manifest_dir.join(&entry.path)).unwrap();
                 let (req, result) = run_export_doc(&bytes);
                 let envelope = result.unwrap_or_else(|e| panic!("{}: {e:?}", case.id));
                 assert_eq!(envelope.status, QueryStatus::Accepted, "{}", case.id);
+                if index > 0 {
+                    // A continuation request must chain to the preceding
+                    // page's next_cursor, not just reuse the first request.
+                    assert_eq!(
+                        req.cursor.as_deref(),
+                        pages[index - 1].next_cursor.as_deref(),
+                        "{}: page {} request cursor does not chain",
+                        case.id,
+                        index + 1
+                    );
+                }
                 request.get_or_insert(req);
                 pages.push(envelope.result.unwrap());
             }
@@ -282,6 +293,19 @@ fn source_ref_locators_resolve_into_payload() {
     assert!(resolved > 0, "no source_refs were resolved");
 }
 
+/// The delta retry must resume from the populated export's checkpoint, not
+/// from an unrelated token: its request `after` equals the final page's
+/// checkpoint value.
+#[test]
+fn delta_retry_chains_to_populated_checkpoint() {
+    let (_, checkpoint_doc) =
+        decode_doc(&fs::read(dir().join("populated/export-page-02.json")).unwrap());
+    let checkpoint = checkpoint_doc["result"]["checkpoint"].as_str().unwrap();
+    let (request, _) =
+        decode_doc(&fs::read(dir().join("retry/delta-after-checkpoint.json")).unwrap());
+    assert_eq!(request["after"].as_str(), Some(checkpoint));
+}
+
 #[test]
 fn manifest_declares_required_coverage() {
     let bytes = fs::read(dir().join("manifest.json")).unwrap();
@@ -360,19 +384,6 @@ fn populated_export_contains_declared_scenarios() {
     let bodies_of = |pred: &dyn Fn(&RecordBody) -> bool| -> Vec<&RecordBody> {
         bodies.iter().filter(|b| pred(b)).collect()
     };
-    // Revisions a verification_tests_repair link points at.
-    let verified_repairs: BTreeSet<(String, String)> = bodies
-        .iter()
-        .filter_map(|b| match &b.data {
-            RecordData::Link {
-                relation: Relation::VerificationTestsRepair,
-                to,
-                ..
-            } => Some((to.source_id.clone(), to.revision.clone())),
-            _ => None,
-        })
-        .collect();
-
     // failure: a verification that failed
     assert!(bodies.iter().any(|b| matches!(
         &b.data,
@@ -385,6 +396,38 @@ fn populated_export_contains_declared_scenarios() {
     )));
 
     // success: a passed repair targeted by a verification_tests_repair link
+    // whose source verification itself passed — a failed check pointing at a
+    // passed repair does not count as verified.
+    let passing_verifications: BTreeSet<(String, String)> = bodies
+        .iter()
+        .filter(|b| {
+            matches!(
+                &b.data,
+                RecordData::Entity {
+                    entity: EntityPayload::Verification {
+                        state: State::Passed,
+                        ..
+                    }
+                }
+            )
+        })
+        .map(|b| (b.source_id.clone(), b.revision.clone()))
+        .collect();
+    let verified_repairs: BTreeSet<(String, String)> = bodies
+        .iter()
+        .filter_map(|b| match &b.data {
+            RecordData::Link {
+                relation: Relation::VerificationTestsRepair,
+                from,
+                to,
+            } if passing_verifications
+                .contains(&(from.source_id.clone(), from.revision.clone())) =>
+            {
+                Some((to.source_id.clone(), to.revision.clone()))
+            }
+            _ => None,
+        })
+        .collect();
     assert!(bodies.iter().any(|b| {
         matches!(
             &b.data,

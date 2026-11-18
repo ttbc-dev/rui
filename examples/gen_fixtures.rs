@@ -337,7 +337,6 @@ fn main() {
     };
 
     let sha = payload_sha.as_str();
-    let observed = Assertion::Observed;
 
     // --- populated export, page 1: earlier work and the failed repair ---
     let entities_1 = vec![
@@ -736,7 +735,7 @@ fn main() {
             16,
             ("finding-b", "r2", 2),
             RecordKind::Entity,
-            observed.clone(),
+            Assertion::Observed,
             sha,
             RecordData::EntityTombstone {
                 entity_type: EntityType::FindingOccurrence,
