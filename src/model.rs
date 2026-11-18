@@ -8,7 +8,7 @@ use crate::protocol;
 
 macro_rules! newtype {
     ($name:ident) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub String);
         impl $name {
             pub fn as_str(&self) -> &str {
@@ -43,7 +43,7 @@ fn derive_id(parts: &[&str]) -> String {
 }
 
 /// Identity of one immutable source revision, seen from this installation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct SourceIdentity {
     pub installation: InstallationId,
     pub epoch: StoreEpoch,
@@ -80,14 +80,14 @@ impl SourceIdentity {
 }
 
 /// Reference to a source revision without local identity resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct SourceRevision {
     pub source_id: SourceId,
     pub revision: Revision,
 }
 
 /// Assertion kinds (plan §6): how this record entered the source ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub enum Assertion {
     Observed,
     SourceClaim,
@@ -116,7 +116,7 @@ impl Assertion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum AssertionKind {
     Observed,
     SourceClaim,
@@ -124,14 +124,14 @@ pub enum AssertionKind {
     ModelInterpretation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub enum Locator {
     JsonPointer(String),
     ByteRange { start: u64, end: u64 },
 }
 
 /// Where a record's raw material lives in a fetched artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct SourceReference {
     pub artifact_id: String,
     pub sha256: Digest,
@@ -139,7 +139,7 @@ pub struct SourceReference {
 }
 
 /// Shared stored information for every node and edge revision (plan §6).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct Provenance {
     pub identity: SourceIdentity,
     pub body_sha256: Digest,
@@ -157,7 +157,7 @@ pub const MAPPING_VERSION: u32 = 1;
 
 macro_rules! status {
     ($name:ident { $($variant:ident),+ }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
         pub enum $name { $($variant),+ }
         impl From<protocol::State> for $name {
             fn from(s: protocol::State) -> Self {
@@ -210,7 +210,7 @@ status!(OutcomeStatus {
     Unknown
 });
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum FindingStatus {
     Open,
     Accepted,
@@ -220,20 +220,20 @@ pub enum FindingStatus {
 }
 
 /// How a requirement or invariant entered the ledger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum Attribution {
     Dispatch,
     Annotation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeScope {
     Execution,
     Review,
     Publication,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationScope {
     Targeted,
     Workspace,
@@ -245,7 +245,7 @@ pub enum VerificationScope {
 /// are not independent nodes: Work collapses to `Run.work`, Invocation folds
 /// into `Run.invocations`, ReviewRound folds into `Run.rounds` and each
 /// finding/remediation's `round` attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub enum NodeData {
     Run(RunData),
     Requirement(RequirementData),
@@ -282,7 +282,7 @@ impl NodeData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct InvocationData {
     pub source: SourceRevision,
     /// Record ordering key — all revisions of an invocation fold in and
@@ -297,14 +297,14 @@ pub struct InvocationData {
 /// A review round folded into its run. `retracted` is set when a later
 /// tombstone revision retired the round record; `revision_seq` lets
 /// consumers select the current revision among folded entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct RoundRef {
     pub source: SourceRevision,
     pub revision_seq: u64,
     pub retracted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct RunData {
     pub work: SourceRevision,
     /// A later tombstone revision retracted the work record this run
@@ -321,7 +321,7 @@ pub struct RunData {
     pub rounds: Vec<RoundRef>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct RequirementData {
     pub requirement_id: String,
     pub text: Option<String>,
@@ -330,7 +330,7 @@ pub struct RequirementData {
     pub source_revision: Option<SourceRevision>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct InvariantData {
     pub invariant_id: String,
     pub text: Option<String>,
@@ -339,7 +339,7 @@ pub struct InvariantData {
     pub source_revision: Option<SourceRevision>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct FindingData {
     pub occurrence_id: String,
     pub source_finding_key: String,
@@ -351,7 +351,7 @@ pub struct FindingData {
     pub invariants: Vec<SourceRevision>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct RemediationData {
     pub attempt_id: String,
     pub execution: SourceRevision,
@@ -362,7 +362,7 @@ pub struct RemediationData {
     pub sequence: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct VerificationData {
     pub check_id: String,
     pub name: String,
@@ -372,7 +372,7 @@ pub struct VerificationData {
     pub exit_code: Option<i32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct OutcomeData {
     pub outcome_id: String,
     pub execution: SourceRevision,
@@ -383,7 +383,7 @@ pub struct OutcomeData {
 
 /// One immutable node revision. Prior revisions of the same `source_id` stay
 /// in the batch; consumers select the current revision by `revision_seq`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct Node {
     pub id: NodeId,
     pub provenance: Provenance,
@@ -393,7 +393,7 @@ pub struct Node {
 /// Kind of a domain node for edge-endpoint type checking. Only nodes
 /// resolved from stored history lack a local kind; retracted nodes carry
 /// their entity's original kind from the tombstone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     Run,
     Requirement,
@@ -405,7 +405,9 @@ pub enum NodeKind {
 }
 
 /// The closed edge set (plan §6). No relation outside this list is created.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord,
+)]
 pub enum EdgeKind {
     /// Run → Requirement or Remediation → Finding
     Addresses,
@@ -461,7 +463,7 @@ impl EdgeKind {
 
 /// One immutable edge revision. A `LinkTombstone` revision arrives as an edge
 /// with `state: Retracted` sharing the asserted edge's `source_id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct Edge {
     pub id: EdgeId,
     pub provenance: Provenance,
@@ -471,7 +473,7 @@ pub struct Edge {
     pub state: EdgeState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub enum EdgeState {
     Asserted,
     Retracted { reason: String },
@@ -479,7 +481,7 @@ pub enum EdgeState {
 
 /// Evidence coverage: what the source declared absent plus relations the
 /// mapping could not place. A gap is never completed into an edge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct Coverage {
     pub class: EvidenceClass,
     pub code: CoverageCode,
@@ -487,7 +489,7 @@ pub struct Coverage {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceClass {
     Body,
     Relation,
@@ -497,7 +499,7 @@ pub enum EvidenceClass {
 }
 
 /// Source-declared gap codes plus mapping-derived coverage reasons.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageCode {
     NotRecorded,
     NotYetObserved,
@@ -511,7 +513,7 @@ pub enum CoverageCode {
     UnplaceableRelation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub enum CoverageScope {
     Revision {
         source_id: SourceId,
@@ -527,7 +529,7 @@ pub enum CoverageScope {
 }
 
 /// One normalized export: all node/edge revisions plus coverage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct EvidenceBatch {
     pub installation: InstallationId,
     pub epoch: StoreEpoch,

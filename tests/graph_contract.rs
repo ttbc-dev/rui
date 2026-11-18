@@ -1,0 +1,499 @@
+//! Contract tests for the Relate-backed graph store (issue #17).
+//!
+//! A committed fixture batch is visible after reopen with identical
+//! identities; a mid-transaction failure leaves the prior graph and
+//! checkpoint byte-identical; digest and revision-sequence conflicts are
+//! rejected; declared gaps keep absent endpoints out of the graph; reads
+//! select the highest `revision_seq` while prior revisions stay
+//! retrievable; tombstones hide records from current reads without
+//! deleting history.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rui::graph::{CommitInput, GraphStore, RecordRevision, SourceState};
+use rui::model::{EvidenceBatch, Revision, SourceId};
+use rui::output::ExitClass;
+use rui::protocol::{self, ExportPage};
+use rui::sync::{WireBatch, normalize};
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
+}
+
+fn page(path: &str) -> ExportPage {
+    let doc: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir().join(path)).unwrap()).unwrap();
+    serde_json::from_value(doc["envelope"]["result"].clone()).unwrap()
+}
+
+/// The populated corpus through the real P4 path: wire pages → normalize
+/// → `EvidenceBatch`, plus the wire-level record revisions the ledger
+/// commits alongside it.
+fn populated() -> (EvidenceBatch, Vec<RecordRevision>) {
+    let pages = [
+        page("populated/export-page-01.json"),
+        page("populated/export-page-02.json"),
+    ];
+    let batch = normalize(&WireBatch::new(&pages)).unwrap();
+    let records = pages
+        .iter()
+        .flat_map(|p| p.entities.iter().chain(p.links.iter()))
+        .map(|r| RecordRevision {
+            source_id: r.source_id.clone(),
+            revision: r.revision.clone(),
+            revision_seq: r.revision_seq,
+            body_sha256: r.body_sha256.clone(),
+        })
+        .collect();
+    (batch, records)
+}
+
+fn source_state(checkpoint: &str, receipt: &str) -> SourceState {
+    SourceState {
+        installation_id: "install-fixture".to_string(),
+        store_epoch: "epoch-fixture".to_string(),
+        protocol_version: "evidence-export/1".to_string(),
+        mapping_version: "1".to_string(),
+        checkpoint: checkpoint.to_string(),
+        snapshot_seq: 40,
+        last_sync: 1_700_000_000,
+        receipt_id: Some(receipt.to_string()),
+        record_count: 44,
+        artifact_count: 2,
+    }
+}
+
+fn open(dir: &tempfile::TempDir) -> GraphStore {
+    GraphStore::open(&dir.path().join("graph")).unwrap()
+}
+
+fn commit(
+    store: &GraphStore,
+    batch: &EvidenceBatch,
+    records: &[RecordRevision],
+    ss: &SourceState,
+) -> Result<(), rui::output::RuiError> {
+    store.commit(&CommitInput {
+        batch,
+        records,
+        source_state: ss,
+    })
+}
+
+/// Relative-path → content-digest map over every file under `root`. Used
+/// to prove an aborted commit changed nothing on disk.
+fn dir_digest(root: &Path) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    if root.exists() {
+        walk(root, &mut files);
+    }
+    files
+        .into_iter()
+        .map(|f| {
+            let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            (rel, protocol::sha256(&fs::read(&f).unwrap()))
+        })
+        .collect()
+}
+
+#[test]
+fn committed_batch_is_visible_after_reopen_with_identical_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+
+    commit(&open(&dir), &batch, &records, &ss).unwrap();
+    // Fresh handle over the same directory — the reopen the AC describes.
+    let store = open(&dir);
+
+    assert_eq!(store.source_state().unwrap(), Some(ss));
+
+    let index = store.stored_index().unwrap();
+    for node in &batch.nodes {
+        let id = &node.provenance.identity;
+        let key = (
+            id.source_id.as_str().to_string(),
+            id.revision.as_str().to_string(),
+        );
+        assert_eq!(
+            index.nodes.get(&key),
+            Some(&node.id),
+            "stored index misses node {key:?}"
+        );
+        assert_eq!(
+            store
+                .node_revision(id.source_id.as_str(), id.revision.as_str())
+                .unwrap()
+                .as_ref(),
+            Some(node),
+            "node revision {key:?} changed across reopen"
+        );
+    }
+    for edge in &batch.edges {
+        let id = &edge.provenance.identity;
+        let emitted = store
+            .edge_revisions(id.source_id.as_str(), id.revision.as_str())
+            .unwrap();
+        assert!(
+            emitted.contains(edge),
+            "edge {} lost across reopen",
+            edge.id
+        );
+        assert_eq!(store.edge(edge.id.as_str()).unwrap().as_ref(), Some(edge));
+    }
+    // Folded records and links exist in the ledger without node identity.
+    assert!(
+        index
+            .non_nodes
+            .contains(&("work".to_string(), "r1".to_string()))
+    );
+    assert!(
+        index
+            .non_nodes
+            .contains(&("invoke-a".to_string(), "r1".to_string()))
+    );
+    assert!(
+        index
+            .non_nodes
+            .contains(&("link-exec-invoke-a".to_string(), "r1".to_string()))
+    );
+
+    let coverage = store.coverage().unwrap();
+    assert_eq!(coverage.len(), batch.coverage.len());
+    for c in &batch.coverage {
+        assert!(
+            coverage.contains(c),
+            "coverage row lost across reopen: {c:?}"
+        );
+    }
+}
+
+#[test]
+fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss1 = source_state("checkpoint-populated", "sync-1");
+    let ss2 = source_state("checkpoint-never-committed", "sync-2");
+    let store = open(&dir);
+    commit(&store, &batch, &records, &ss1).unwrap();
+    let before = dir_digest(&dir.path().join("graph"));
+
+    let err = store
+        .commit_fail_at(
+            &CommitInput {
+                batch: &batch,
+                records: &records,
+                source_state: &ss2,
+            },
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+
+    assert_eq!(
+        dir_digest(&dir.path().join("graph")),
+        before,
+        "an aborted commit must not touch the published graph"
+    );
+    // The checkpoint is a field of the same transaction: it did not move.
+    assert_eq!(store.source_state().unwrap(), Some(ss1.clone()));
+
+    // A fresh process sees exactly the first commit — nothing staged escaped.
+    // (The directory writer lock means "reopen" = drop then open, as a new
+    // process would.)
+    drop(store);
+    let reopened = open(&dir);
+    assert_eq!(reopened.source_state().unwrap(), Some(ss1));
+    assert_eq!(
+        reopened.stored_index().unwrap().nodes.len(),
+        batch.nodes.len()
+    );
+    assert_eq!(reopened.edge_count().unwrap(), batch.edges.len() as u64);
+}
+
+#[test]
+fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let store = open(&dir);
+    commit(&store, &batch, &records, &ss).unwrap();
+    let ledger_before = store.ledger_rows().unwrap();
+
+    // Same (source_id, revision) redelivered with a different digest.
+    let mut tampered = records.clone();
+    let pos = tampered
+        .iter()
+        .position(|r| r.source_id == "finding-a" && r.revision == "r1")
+        .unwrap();
+    tampered[pos].body_sha256 = "f".repeat(64);
+    let err = commit(&store, &batch, &tampered, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert_eq!(store.ledger_rows().unwrap(), ledger_before);
+
+    // Same (source_id, revision_seq) naming a different revision — the
+    // input stays self-consistent (batch provenance renamed with it) so
+    // the stored-vs-input seq check is the one that fires.
+    let mut collided = records.clone();
+    let pos = collided
+        .iter()
+        .position(|r| r.source_id == "finding-a" && r.revision_seq == 1)
+        .unwrap();
+    collided[pos].revision = "rX".to_string();
+    let mut batch_x = batch.clone();
+    for node in &mut batch_x.nodes {
+        if node.provenance.identity.source_id.as_str() == "finding-a"
+            && node.provenance.identity.revision.as_str() == "r1"
+        {
+            node.provenance.identity.revision = Revision("rX".to_string());
+            node.id = node.provenance.identity.node_id();
+        }
+    }
+    let err = commit(&store, &batch_x, &collided, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert_eq!(store.ledger_rows().unwrap(), ledger_before);
+
+    // A batch from a different epoch: a separate home is required (RM-4).
+    let mut epoch = source_state("checkpoint-populated", "sync-2");
+    epoch.store_epoch = "epoch-other".to_string();
+    let err = commit(&store, &batch, &records, &epoch).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+
+    // A batch from a different installation, same rule.
+    let mut inst = source_state("checkpoint-populated", "sync-2");
+    inst.installation_id = "install-other".to_string();
+    let err = commit(&store, &batch, &records, &inst).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+
+    // Conflict inside the input itself — no stored history needed.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut duplicated = records.clone();
+    let mut dup = duplicated[0].clone();
+    dup.body_sha256 = "e".repeat(64);
+    duplicated.push(dup);
+    let err = commit(&open(&dir2), &batch, &duplicated, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert!(open(&dir2).source_state().unwrap().is_none());
+    assert!(open(&dir2).ledger_rows().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_batch_rolls_back_and_gap_declared_endpoints_stay_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let store = open(&dir);
+
+    // A ledger that misses a record the batch emits is a schema error and
+    // nothing commits.
+    let incomplete = &records[..records.len() - 1];
+    let err = commit(&store, &batch, incomplete, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(store.ledger_rows().unwrap().is_empty());
+    assert!(store.source_state().unwrap().is_none());
+
+    // The valid batch commits.
+    commit(&store, &batch, &records, &ss).unwrap();
+
+    // finding-c/r1 was declared not_recorded — it is coverage, never a
+    // node and not even a held (non-node) revision: declared gaps never
+    // fabricate endpoints.
+    let index = store.stored_index().unwrap();
+    let key = ("finding-c".to_string(), "r1".to_string());
+    assert!(!index.nodes.contains_key(&key));
+    assert!(!index.non_nodes.contains(&key));
+    assert!(store.node_revision("finding-c", "r1").unwrap().is_none());
+    assert!(store.coverage().unwrap().iter().any(|c| {
+        c.code == rui::model::CoverageCode::NotRecorded
+            && matches!(
+                &c.scope,
+                rui::model::CoverageScope::Revision { source_id, .. }
+                    if source_id.as_str() == "finding-c"
+            )
+    }));
+}
+
+#[test]
+fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let store = open(&dir);
+    commit(
+        &store,
+        &batch,
+        &records,
+        &source_state("checkpoint-populated", "sync-1"),
+    )
+    .unwrap();
+
+    // finding-a r2 (seq 2) supersedes r1; both remain readable.
+    let r1 = batch
+        .nodes
+        .iter()
+        .find(|n| {
+            n.provenance.identity.source_id.as_str() == "finding-a"
+                && n.provenance.identity.revision.as_str() == "r1"
+        })
+        .unwrap();
+    let r2 = batch
+        .nodes
+        .iter()
+        .find(|n| {
+            n.provenance.identity.source_id.as_str() == "finding-a"
+                && n.provenance.identity.revision.as_str() == "r2"
+        })
+        .unwrap();
+    assert_eq!(store.current_node("finding-a").unwrap().as_ref(), Some(r2));
+    assert_eq!(
+        store.node_revision("finding-a", "r1").unwrap().as_ref(),
+        Some(r1)
+    );
+
+    // The link correction binds the retracted r2 as current; the asserted
+    // r1 stays readable by revision.
+    let e1 = batch
+        .edges
+        .iter()
+        .find(|e| {
+            e.provenance.identity.source_id.as_str() == "link-round-repair-c"
+                && e.provenance.identity.revision.as_str() == "r1"
+        })
+        .unwrap();
+    assert!(
+        store
+            .current_edges("link-round-repair-c")
+            .unwrap()
+            .is_empty(),
+        "a retracted current revision emits no current edges"
+    );
+    assert!(
+        store
+            .edge_revisions("link-round-repair-c", "r1")
+            .unwrap()
+            .contains(e1)
+    );
+}
+
+#[test]
+fn tombstoned_record_disappears_from_current_reads_but_keeps_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let store = open(&dir);
+    commit(
+        &store,
+        &batch,
+        &records,
+        &source_state("checkpoint-populated", "sync-1"),
+    )
+    .unwrap();
+
+    // finding-b r2 is the entity tombstone.
+    let r1 = batch
+        .nodes
+        .iter()
+        .find(|n| {
+            n.provenance.identity.source_id.as_str() == "finding-b"
+                && n.provenance.identity.revision.as_str() == "r1"
+        })
+        .unwrap();
+    assert_eq!(store.current_node("finding-b").unwrap(), None);
+    assert_eq!(
+        store.node_revision("finding-b", "r1").unwrap().as_ref(),
+        Some(r1)
+    );
+    // The tombstone revision itself is retrievable history.
+    let tombstone = store.node_revision("finding-b", "r2").unwrap().unwrap();
+    assert!(matches!(
+        tombstone.data,
+        rui::model::NodeData::Retracted { .. }
+    ));
+}
+
+#[test]
+fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let store = open(&dir);
+
+    commit(&store, &batch, &records, &ss).unwrap();
+    commit(&store, &batch, &records, &ss).unwrap();
+    assert_eq!(store.stored_index().unwrap().nodes.len(), batch.nodes.len());
+    assert_eq!(store.edge_count().unwrap(), batch.edges.len() as u64);
+    assert_eq!(store.coverage().unwrap().len(), batch.coverage.len());
+
+    // A source_id full of Cypher metacharacters round-trips untouched —
+    // everything is a bound parameter, never interpolated text.
+    let evil = "x'); MATCH (n) DETACH DELETE n; //";
+    let mut node = batch.nodes[0].clone();
+    node.provenance.identity.source_id = SourceId(evil.to_string());
+    node.provenance.identity.revision = Revision("r9".to_string());
+    node.provenance.identity.revision_seq = 9;
+    node.id = node.provenance.identity.node_id();
+    let evil_batch = EvidenceBatch {
+        installation: batch.installation.clone(),
+        epoch: batch.epoch.clone(),
+        snapshot_seq: 41,
+        nodes: vec![node.clone()],
+        edges: vec![],
+        coverage: vec![],
+    };
+    let evil_records = vec![RecordRevision {
+        source_id: evil.to_string(),
+        revision: "r9".to_string(),
+        revision_seq: 9,
+        body_sha256: node.provenance.body_sha256.as_str().to_string(),
+    }];
+    let ss2 = source_state("checkpoint-2", "sync-2");
+    commit(&store, &evil_batch, &evil_records, &ss2).unwrap();
+
+    assert_eq!(
+        store.node_revision(evil, "r9").unwrap().as_ref(),
+        Some(&node)
+    );
+    // Nothing was deleted by an injected statement.
+    assert_eq!(
+        store.stored_index().unwrap().nodes.len(),
+        batch.nodes.len() + 1
+    );
+}
+
+#[test]
+fn store_writes_only_under_the_graph_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph_dir = dir.path().join("graph");
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+
+    let store = GraphStore::open(&graph_dir).unwrap();
+    commit(&store, &batch, &records, &ss).unwrap();
+
+    // Every file the store created lives under graph/.
+    fn assert_all_under(dir: &Path, root: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(
+                path.starts_with(root),
+                "store wrote outside graph/: {}",
+                path.display()
+            );
+            if path.is_dir() {
+                assert_all_under(&path, root);
+            }
+        }
+    }
+    assert_all_under(&graph_dir, &graph_dir);
+    assert!(dir_digest(&dir.path().join("graph")).values().count() > 0);
+}

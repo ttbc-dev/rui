@@ -8,6 +8,7 @@ description = "Local CLI for searching past findings, repair attempts, and verif
 
 [dependencies]
 fd-lock = "4.0.4"
+relate = { git = "https://github.com/relatedb/relate", rev = "295cf6a9441f797783e3fe88b6206b8ad4016219", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.10"

@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod graph;
 pub mod home;
 pub mod limits;
 pub mod lock;
