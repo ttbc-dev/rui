@@ -7,6 +7,7 @@ publish = false
 description = "Local CLI for searching past findings, repair attempts, and verification evidence"
 
 [dependencies]
+fd-lock = "4.0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.10"
