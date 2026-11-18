@@ -145,7 +145,8 @@ impl Home {
         }
         let malformed = |what: String| {
             RuiError::store(format!(
-                "rui home at {} is malformed: {what}",
+                "rui home at {} is malformed: {what} — re-run `rui init` to provision \
+                 missing entries",
                 self.0.display()
             ))
         };

@@ -54,7 +54,7 @@ impl std::fmt::Debug for HomeLockGuard<'_> {
 
 impl HomeLock {
     /// Open the home `lock` file without acquiring it. A missing or
-    /// unreadable file is a store error — `Home::open` validates the
+    /// unreadable file is a store error — `Home::validate` checks the
     /// home layout before this is used.
     pub fn open(path: &Path) -> Result<Self, RuiError> {
         let file = fs::OpenOptions::new()
