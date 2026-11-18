@@ -269,6 +269,9 @@ fn main() {
         ("binding-repair-d", vec!["r1"]),
         ("binding-outcome-b", vec!["r1"]),
         ("stale-round-repair", vec!["r1"]),
+        ("link-round-repair-a", vec!["r1"]),
+        ("link-round-repair-b", vec!["r1"]),
+        ("link-round-repair-c", vec!["r1"]),
         ("link-work-exec-a", vec!["r1"]),
         ("link-work-exec-b", vec!["r1"]),
         ("link-exec-invoke-a", vec!["r1"]),
@@ -579,6 +582,14 @@ fn main() {
             sha,
         ),
         link(
+            7,
+            ("link-round-repair-a", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-a", "r1"),
+            ("repair-a", "r1"),
+            sha,
+        ),
+        link(
             8,
             ("binding-check-a", "r1", 1),
             Relation::VerificationTestsRepair,
@@ -631,6 +642,14 @@ fn main() {
             ("link-exec-repair-b", "r1", 1),
             Relation::ExecutionHasRepair,
             ("exec-b", "r1"),
+            ("repair-b", "r1"),
+            sha,
+        ),
+        link(
+            11,
+            ("link-round-repair-b", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-b", "r1"),
             ("repair-b", "r1"),
             sha,
         ),
@@ -830,6 +849,16 @@ fn main() {
             Relation::RepairAddressesFinding,
             ("repair-c", "r1"),
             ("finding-c", "r1"),
+            sha,
+        ),
+        // The source first attributed repair-c to round-b, then withdrew the
+        // relation: the tombstone below retires this asserted edge.
+        link(
+            17,
+            ("link-round-repair-c", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-b", "r1"),
+            ("repair-c", "r1"),
             sha,
         ),
         make_record(

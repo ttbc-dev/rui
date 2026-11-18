@@ -16,7 +16,7 @@
         {
           "artifact_id": "observations",
           "availability": "available",
-          "byte_length": 3824,
+          "byte_length": 4133,
           "identity": {
             "installation_id": "install-fixture",
             "revision": "r1",
@@ -25,118 +25,118 @@
             "store_epoch": "epoch-fixture"
           },
           "media_type": "application/json",
-          "sha256": "08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2"
+          "sha256": "83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9"
         }
       ],
       "checkpoint": null,
       "entities": [
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"inv-1\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/inv-1/r1\"}}],\"operation\":\"entity\",\"type\":\"invariant\",\"payload\":{\"invariant_id\":\"inv-1\",\"text\":\"One entry per ledger event.\",\"category\":\"ledger\",\"provenance\":\"annotation\",\"source_revision\":null}}\n",
-          "body_sha256": "160dd7eb37bc8c9e4ac34bf2a0f39f6879e881ada5d60cf59914798bc88173c4",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"inv-1\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/inv-1/r1\"}}],\"operation\":\"entity\",\"type\":\"invariant\",\"payload\":{\"invariant_id\":\"inv-1\",\"text\":\"One entry per ledger event.\",\"category\":\"ledger\",\"provenance\":\"annotation\",\"source_revision\":null}}\n",
+          "body_sha256": "f209386b501a86fb097360a588d371fb070efc29794d9748dac107422a55da6c",
           "change_seq": 3,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "inv-1"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"req-1\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/req-1/r1\"}}],\"operation\":\"entity\",\"type\":\"requirement\",\"payload\":{\"requirement_id\":\"req-1\",\"text\":\"Keep the ledger consistent.\",\"category\":null,\"provenance\":\"dispatch\",\"source_revision\":null}}\n",
-          "body_sha256": "94d02cc042d2933f3d0c442e7cff93096f9d723a348f7ac5c66241932031e160",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"req-1\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/req-1/r1\"}}],\"operation\":\"entity\",\"type\":\"requirement\",\"payload\":{\"requirement_id\":\"req-1\",\"text\":\"Keep the ledger consistent.\",\"category\":null,\"provenance\":\"dispatch\",\"source_revision\":null}}\n",
+          "body_sha256": "fe6f635e0f9bf78c4fb9f29c1af72a1ff766307cf7b93cdcf4158e7a6162ddb7",
           "change_seq": 3,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "req-1"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"work\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/work/r1\"}}],\"operation\":\"entity\",\"type\":\"work\",\"payload\":{\"work_id\":\"work-ledger-check\",\"version\":1,\"intent\":\"Reconcile the synthetic ledger.\",\"requirements\":[{\"source_id\":\"req-1\",\"revision\":\"r1\"}],\"constraints\":[{\"source_id\":\"inv-1\",\"revision\":\"r1\"}],\"dispatch_source\":null}}\n",
-          "body_sha256": "847dad2999e18fa1f1f91e99d352edd0762a8144fc7239f3bf171faf1ee71647",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"work\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/work/r1\"}}],\"operation\":\"entity\",\"type\":\"work\",\"payload\":{\"work_id\":\"work-ledger-check\",\"version\":1,\"intent\":\"Reconcile the synthetic ledger.\",\"requirements\":[{\"source_id\":\"req-1\",\"revision\":\"r1\"}],\"constraints\":[{\"source_id\":\"inv-1\",\"revision\":\"r1\"}],\"dispatch_source\":null}}\n",
+          "body_sha256": "054cfb40d50ee85b0d7b994d0c712bbe142c9a55dbc96bd619ac9240c0e10f9a",
           "change_seq": 3,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "work"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"exec-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/exec-a/r1\"}}],\"operation\":\"entity\",\"type\":\"execution\",\"payload\":{\"execution_id\":\"exec-a\",\"work\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"state\":\"failed\",\"outcome\":null,\"base_head\":\"head-a0\",\"result_head\":\"head-a1\",\"started_at\":null,\"finished_at\":null}}\n",
-          "body_sha256": "1b696b03a3daf8bb70a051271f74a7a528b94435d924b62387f22dd9cc875cb2",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"exec-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/exec-a/r1\"}}],\"operation\":\"entity\",\"type\":\"execution\",\"payload\":{\"execution_id\":\"exec-a\",\"work\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"state\":\"failed\",\"outcome\":null,\"base_head\":\"head-a0\",\"result_head\":\"head-a1\",\"started_at\":null,\"finished_at\":null}}\n",
+          "body_sha256": "fa24776692401f646c61961304796f029d09e45feca43c53241c976b5ff5dbb8",
           "change_seq": 4,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "exec-a"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"invoke-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/invoke-a/r1\"}}],\"operation\":\"entity\",\"type\":\"invocation\",\"payload\":{\"invocation_id\":\"invoke-a\",\"execution\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"process_attempt_id\":\"process-a-1\",\"state\":\"failed\"}}\n",
-          "body_sha256": "63dd87d40784704f81e0266c5e26b914c03adfce05d8fe84f35c3b8e796d71e8",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"invoke-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/invoke-a/r1\"}}],\"operation\":\"entity\",\"type\":\"invocation\",\"payload\":{\"invocation_id\":\"invoke-a\",\"execution\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"process_attempt_id\":\"process-a-1\",\"state\":\"failed\"}}\n",
+          "body_sha256": "09937e79548570401f426d77b806d183a53fdae74673bdd7d865eb17b961cc9c",
           "change_seq": 4,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "invoke-a"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"round-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/round-a/r1\"}}],\"operation\":\"entity\",\"type\":\"review_round\",\"payload\":{\"round_id\":\"round-a\",\"execution\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"change_id\":\"change-a\",\"reviewed_head\":\"head-a0\",\"completeness\":\"complete\",\"observation_id\":\"observation-a\"}}\n",
-          "body_sha256": "1c90c57122ae2be670d240b4d98999a87bf0f704d7f9b4e2a44d189fa70c6dab",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"round-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/round-a/r1\"}}],\"operation\":\"entity\",\"type\":\"review_round\",\"payload\":{\"round_id\":\"round-a\",\"execution\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"change_id\":\"change-a\",\"reviewed_head\":\"head-a0\",\"completeness\":\"complete\",\"observation_id\":\"observation-a\"}}\n",
+          "body_sha256": "77d63c865e374748abe96ebf6f44ab9effabffa8c93754237d4a618592a86583",
           "change_seq": 5,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "round-a"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"finding-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/finding-a/r1\"}}],\"operation\":\"entity\",\"type\":\"finding_occurrence\",\"payload\":{\"occurrence_id\":\"finding-a\",\"source_finding_key\":\"rule-ledger-dup\",\"round\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"reviewed_head\":\"head-a0\",\"body\":\"Possible duplicate ledger entry.\",\"disposition\":\"open\",\"category\":null,\"invariants\":[{\"source_id\":\"inv-1\",\"revision\":\"r1\"}]}}\n",
-          "body_sha256": "8ee2bad8000e1901cdbc7f298540c9d4229ff2b18813f79561cf25b1b7a37391",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"finding-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/finding-a/r1\"}}],\"operation\":\"entity\",\"type\":\"finding_occurrence\",\"payload\":{\"occurrence_id\":\"finding-a\",\"source_finding_key\":\"rule-ledger-dup\",\"round\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"reviewed_head\":\"head-a0\",\"body\":\"Possible duplicate ledger entry.\",\"disposition\":\"open\",\"category\":null,\"invariants\":[{\"source_id\":\"inv-1\",\"revision\":\"r1\"}]}}\n",
+          "body_sha256": "fa0b6accf3629d3d85339a673351a27bb185a24ed12f0a125d417df7a5d8695e",
           "change_seq": 6,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "finding-a"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"repair-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/repair-a/r1\"}}],\"operation\":\"entity\",\"type\":\"repair_attempt\",\"payload\":{\"attempt_id\":\"repair-a\",\"execution\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"round\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"target_head\":\"head-a0\",\"result_head\":\"head-a1\",\"state\":\"failed\",\"sequence\":1}}\n",
-          "body_sha256": "39e4ad711414ee88f86f73ad585354e6d1acd34915686ce24c9585908888c833",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"repair-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/repair-a/r1\"}}],\"operation\":\"entity\",\"type\":\"repair_attempt\",\"payload\":{\"attempt_id\":\"repair-a\",\"execution\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"round\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"target_head\":\"head-a0\",\"result_head\":\"head-a1\",\"state\":\"failed\",\"sequence\":1}}\n",
+          "body_sha256": "a14e86677d4bcc8468223cbdd3661383cb1bebc1c5c9577fc7b869e73bd97a4e",
           "change_seq": 7,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "repair-a"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"check-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/check-a/r1\"}}],\"operation\":\"entity\",\"type\":\"verification\",\"payload\":{\"check_id\":\"check-a\",\"name\":\"ledger check\",\"tested_head\":\"head-a1\",\"state\":\"failed\",\"scope\":\"targeted\",\"exit_code\":1}}\n",
-          "body_sha256": "09035f1f4b22bcf4bb20edee8161c0deca37f062b19c118b40264427c5bb02b9",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"check-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/check-a/r1\"}}],\"operation\":\"entity\",\"type\":\"verification\",\"payload\":{\"check_id\":\"check-a\",\"name\":\"ledger check\",\"tested_head\":\"head-a1\",\"state\":\"failed\",\"scope\":\"targeted\",\"exit_code\":1}}\n",
+          "body_sha256": "4576f57593c16574e8514d1c6e571de50f8a4e63e08ba6fe8477859e5ecf77de",
           "change_seq": 8,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "check-a"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"exec-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/exec-b/r1\"}}],\"operation\":\"entity\",\"type\":\"execution\",\"payload\":{\"execution_id\":\"exec-b\",\"work\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"state\":\"passed\",\"outcome\":{\"source_id\":\"outcome-b\",\"revision\":\"r1\"},\"base_head\":\"head-b0\",\"result_head\":\"head-b1\",\"started_at\":null,\"finished_at\":null}}\n",
-          "body_sha256": "0382c82af3327712c676748b7d59ee5e8909683cc28a5034dbbeeb4264fbc2bb",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"exec-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/exec-b/r1\"}}],\"operation\":\"entity\",\"type\":\"execution\",\"payload\":{\"execution_id\":\"exec-b\",\"work\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"state\":\"passed\",\"outcome\":{\"source_id\":\"outcome-b\",\"revision\":\"r1\"},\"base_head\":\"head-b0\",\"result_head\":\"head-b1\",\"started_at\":null,\"finished_at\":null}}\n",
+          "body_sha256": "70acda93ad22f21fc264fbab4b0a24919bbb76933156909fa6b3956b03b72cac",
           "change_seq": 9,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "exec-b"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"invoke-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/invoke-b/r1\"}}],\"operation\":\"entity\",\"type\":\"invocation\",\"payload\":{\"invocation_id\":\"invoke-b\",\"execution\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"process_attempt_id\":\"process-b-1\",\"state\":\"passed\"}}\n",
-          "body_sha256": "665f01f38d13c23232750a575badb79bed03235a3e2da175318a179633887270",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"invoke-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/invoke-b/r1\"}}],\"operation\":\"entity\",\"type\":\"invocation\",\"payload\":{\"invocation_id\":\"invoke-b\",\"execution\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"process_attempt_id\":\"process-b-1\",\"state\":\"passed\"}}\n",
+          "body_sha256": "8a6546d68962b64c505c200e15b595511c4d4fa4cd8022e018d9558c0f8313c7",
           "change_seq": 9,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "invoke-b"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"finding-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"source_claim\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/finding-b/r1\"}}],\"operation\":\"entity\",\"type\":\"finding_occurrence\",\"payload\":{\"occurrence_id\":\"finding-b\",\"source_finding_key\":\"rule-ledger-gap\",\"round\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"reviewed_head\":\"head-b0\",\"body\":null,\"disposition\":\"unknown\",\"category\":null,\"invariants\":[]}}\n",
-          "body_sha256": "f3a96af286641f406eff90e1fad7d2171fec1e2a5310235b4ddab1989b8d93a0",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"finding-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"source_claim\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/finding-b/r1\"}}],\"operation\":\"entity\",\"type\":\"finding_occurrence\",\"payload\":{\"occurrence_id\":\"finding-b\",\"source_finding_key\":\"rule-ledger-gap\",\"round\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"reviewed_head\":\"head-b0\",\"body\":null,\"disposition\":\"unknown\",\"category\":null,\"invariants\":[]}}\n",
+          "body_sha256": "3798786567141e7da3c4a0962374b41610d370b59dc3d70b625047bcbcc25c2f",
           "change_seq": 10,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "finding-b"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"round-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/round-b/r1\"}}],\"operation\":\"entity\",\"type\":\"review_round\",\"payload\":{\"round_id\":\"round-b\",\"execution\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"change_id\":\"change-b\",\"reviewed_head\":\"head-b0\",\"completeness\":\"partial\",\"observation_id\":null}}\n",
-          "body_sha256": "0efcec66cf43919e5b3bc3ade0f3d15b3b287b7274f8ecd59bbd1d34dc5244fe",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"round-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/round-b/r1\"}}],\"operation\":\"entity\",\"type\":\"review_round\",\"payload\":{\"round_id\":\"round-b\",\"execution\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"change_id\":\"change-b\",\"reviewed_head\":\"head-b0\",\"completeness\":\"partial\",\"observation_id\":null}}\n",
+          "body_sha256": "2966a450f523930d4cca25a94c3cd318e4090be1e787e843b37c5250961446be",
           "change_seq": 10,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "round-b"
         },
         {
-          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"repair-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/repair-b/r1\"}}],\"operation\":\"entity\",\"type\":\"repair_attempt\",\"payload\":{\"attempt_id\":\"repair-b\",\"execution\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"round\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"target_head\":\"head-b0\",\"result_head\":\"head-b1\",\"state\":\"passed\",\"sequence\":1}}\n",
-          "body_sha256": "9e6c86ad86561f87df23c0551b6ea73ec581bc374b1a3196fc90c974fbd17cd0",
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"repair-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/repair-b/r1\"}}],\"operation\":\"entity\",\"type\":\"repair_attempt\",\"payload\":{\"attempt_id\":\"repair-b\",\"execution\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"round\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"target_head\":\"head-b0\",\"result_head\":\"head-b1\",\"state\":\"passed\",\"sequence\":1}}\n",
+          "body_sha256": "61f0b6d6c42b1f7cedb2381ce8298df0a5795ca1e18e89cd89d2d099c343b8ab",
           "change_seq": 11,
           "revision": "r1",
           "revision_seq": 1,
@@ -157,112 +157,128 @@
       "installation_id": "install-fixture",
       "links": [
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-invoke-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-invoke-a/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_invocation\",\"from\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"invoke-a\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "53ab83735feb4dafd81ec7df03fbe2b4d6d53c3b6644dd79f042faf453b9a708",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-invoke-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-invoke-a/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_invocation\",\"from\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"invoke-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "b6f9f73734e04befbefdfa38395e3f6b220883d210d3e718dd747d76f2e28ce8",
           "change_seq": 4,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-exec-invoke-a"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-round-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-round-a/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_round\",\"from\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"round-a\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "990ae9689b9155fb27ea53c605f1880a49964e65b49197312cb81e449a596d03",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-round-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-round-a/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_round\",\"from\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"round-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "e7385a9a75b101dd0ed0409f777e2a21d13a6d5371ab0dbd35014792de6aa81b",
           "change_seq": 5,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-exec-round-a"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-finding-inv\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-finding-inv/r1\"}}],\"operation\":\"link\",\"relation\":\"finding_violates_invariant\",\"from\":{\"source_id\":\"finding-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"inv-1\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "a539780302e952e35f60f1faed40429b2df19447ecf299b63de7aa76da4ef32e",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-finding-inv\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-finding-inv/r1\"}}],\"operation\":\"link\",\"relation\":\"finding_violates_invariant\",\"from\":{\"source_id\":\"finding-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"inv-1\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "ec909178c6fe48cb769a9b4b580c5cf6fcaeadf61a27b40a7745f3750e6daa27",
           "change_seq": 6,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "binding-finding-inv"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-round-finding-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-round-finding-a/r1\"}}],\"operation\":\"link\",\"relation\":\"round_has_finding\",\"from\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-a\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "b9258df8e969e31d628d52fe053cc775f478fd71ea2c31ab2405b54dadc42d96",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-round-finding-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-round-finding-a/r1\"}}],\"operation\":\"link\",\"relation\":\"round_has_finding\",\"from\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "f86adfe23d991c6c379f8a9fbf9fe49c3ab4bb86c5713d40fca37c8ff038f660",
           "change_seq": 6,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-round-finding-a"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-repair-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-repair-a/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_repair\",\"from\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-a\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "fe80b97108eeedd4458093b3fe6986ea1c2bc40f48f6d318b9c157ee6b8364fc",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-repair-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-repair-a/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_repair\",\"from\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "e86695665a08c05eb42cb453ca39a5d5b10b0e5465bad63197dcab7d03889b46",
           "change_seq": 7,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-exec-repair-a"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-check-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-check-a/r1\"}}],\"operation\":\"link\",\"relation\":\"verification_tests_repair\",\"from\":{\"source_id\":\"check-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-a\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "fae0e4151da58bf53830991bdaa3fc1426316582f0c8e90fd539f765109a1c68",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-round-repair-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-round-repair-a/r1\"}}],\"operation\":\"link\",\"relation\":\"round_has_repair\",\"from\":{\"source_id\":\"round-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "34a398cf422d5354edae509a8d8467b377e9fbfcb29d08f67c5b0c26f6618e90",
+          "change_seq": 7,
+          "revision": "r1",
+          "revision_seq": 1,
+          "source_id": "link-round-repair-a"
+        },
+        {
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-check-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-check-a/r1\"}}],\"operation\":\"link\",\"relation\":\"verification_tests_repair\",\"from\":{\"source_id\":\"check-a\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "c4103386e02848e76f9cc93c916ccda782483e7b11142f3740cd5b0d80eb2d6d",
           "change_seq": 8,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "binding-check-a"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-invoke-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-invoke-b/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_invocation\",\"from\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"invoke-b\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "39ca40bc421fd5e850f493a151fae2537b9907268e7106a6684caa660c590b1c",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-invoke-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-invoke-b/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_invocation\",\"from\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"invoke-b\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "59c2e20b4a478bf3be9dfbe57f3b79e9d6afc6959339a8b27329b0df7d835de7",
           "change_seq": 9,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-exec-invoke-b"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-exec-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-exec-a/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_execution\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "5810f7e2c55f9808c9ee98acd0a216cef11c82f306aaac8f4ff94d6c1851a2bd",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-exec-a\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-exec-a/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_execution\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"exec-a\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "2405c97528a4b3c15a5b3c39fb73d1384ec82a8c99eaf4a2ace19f13b6840b02",
           "change_seq": 9,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-work-exec-a"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-exec-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-exec-b/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_execution\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "2a61bc41df6c2bd1c790a71d80b9b229ff68dc374c946bfab4ef575fc6e20935",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-exec-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-exec-b/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_execution\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "423db0ec7b36f3c14da2e80a5a8b0e7fe33f3e319dae97302c94de380fa9a57f",
           "change_seq": 9,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-work-exec-b"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-round-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-round-b/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_round\",\"from\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"round-b\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "99b4e301f8ef328a4174833e4f544408edd730a73738153c998dd26603a0d394",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-round-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-round-b/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_round\",\"from\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"round-b\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "f761d7b7dcb4d8610a8ba1b33ecb8bed8941a2df35b05b4c19936c6480181d4b",
           "change_seq": 10,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-exec-round-b"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-round-finding-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-round-finding-b/r1\"}}],\"operation\":\"link\",\"relation\":\"round_has_finding\",\"from\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-b\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "43f3aa240c3b2d25d61b89f2946689f702518f52f7e51a9a86d5dc0ec777cce5",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-round-finding-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-round-finding-b/r1\"}}],\"operation\":\"link\",\"relation\":\"round_has_finding\",\"from\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-b\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "af35fc17657c91c008b6daf78c6e425031c8cd9e2b4fac3c6e6026dc03e8acdb",
           "change_seq": 10,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-round-finding-b"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-repair-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-repair-b/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_repair\",\"from\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-b\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "20667589258ffbb1901176291c7347c0de80bb31187cd670d622720669e1b294",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-exec-repair-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-exec-repair-b/r1\"}}],\"operation\":\"link\",\"relation\":\"execution_has_repair\",\"from\":{\"source_id\":\"exec-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-b\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "1484f734ad99faf62f3560771887a9f7a3d94fb6b4f042dcabb72e71dadb0be0",
           "change_seq": 11,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-exec-repair-b"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-inv\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-inv/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_invariant\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"inv-1\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "38a5696da0dc331d46941a3148d9e505acdf73a6136b92ab072b68d7702c7347",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-round-repair-b\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-round-repair-b/r1\"}}],\"operation\":\"link\",\"relation\":\"round_has_repair\",\"from\":{\"source_id\":\"round-b\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-b\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "5a44e4fdb360da251d3db9b0b68ee181083453d1dbf238a7ceb7a740bbb9e5ac",
+          "change_seq": 11,
+          "revision": "r1",
+          "revision_seq": 1,
+          "source_id": "link-round-repair-b"
+        },
+        {
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-inv\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-inv/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_invariant\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"inv-1\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "826615a741b15f8e7b630f94b00b665500a2e476efc80b37c0f6fe3bbd7f7f57",
           "change_seq": 11,
           "revision": "r1",
           "revision_seq": 1,
           "source_id": "link-work-inv"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-req\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"08d0f5527a5125c30690105c0fb6e8030018102caf0cc8ef03b00ea967db11f2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-req/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_requirement\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"req-1\",\"revision\":\"r1\"}}\n",
-          "body_sha256": "1536a97f599c57cdf79b46cac23dc13d33a48a949ae664e9a81a3724e2a3fead",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"link-work-req\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"83475afae8aa135424ed5dfd9c478fa42d454f65d23cc1f763ab54f2aa1802f9\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/link-work-req/r1\"}}],\"operation\":\"link\",\"relation\":\"work_has_requirement\",\"from\":{\"source_id\":\"work\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"req-1\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "998c5feb971a3e74286664bdcbd4fbf7ad9213f3823a4bf6a518604c91e37611",
           "change_seq": 11,
           "revision": "r1",
           "revision_seq": 1,

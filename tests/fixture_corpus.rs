@@ -6,7 +6,7 @@
 
 use rui::protocol::*;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -396,22 +396,37 @@ fn populated_export_contains_declared_scenarios() {
     )));
 
     // success: a passed repair targeted by a verification_tests_repair link
-    // whose source verification itself passed — a failed check pointing at a
-    // passed repair does not count as verified.
-    let passing_verifications: BTreeSet<(String, String)> = bodies
+    // whose source verification itself passed and whose tested_head binds to
+    // the repair's result_head — the project plan only permits the VALIDATES
+    // edge when tested_head == resulting_head can be confirmed.
+    let passing_verifications: BTreeMap<(String, String), Option<String>> = bodies
         .iter()
-        .filter(|b| {
-            matches!(
-                &b.data,
-                RecordData::Entity {
-                    entity: EntityPayload::Verification {
+        .filter_map(|b| match &b.data {
+            RecordData::Entity {
+                entity:
+                    EntityPayload::Verification {
                         state: State::Passed,
+                        tested_head,
                         ..
-                    }
-                }
-            )
+                    },
+            } => Some((
+                (b.source_id.clone(), b.revision.clone()),
+                tested_head.clone(),
+            )),
+            _ => None,
         })
-        .map(|b| (b.source_id.clone(), b.revision.clone()))
+        .collect();
+    let repair_result_heads: BTreeMap<(String, String), Option<String>> = bodies
+        .iter()
+        .filter_map(|b| match &b.data {
+            RecordData::Entity {
+                entity: EntityPayload::RepairAttempt { result_head, .. },
+            } => Some((
+                (b.source_id.clone(), b.revision.clone()),
+                result_head.clone(),
+            )),
+            _ => None,
+        })
         .collect();
     let verified_repairs: BTreeSet<(String, String)> = bodies
         .iter()
@@ -420,10 +435,19 @@ fn populated_export_contains_declared_scenarios() {
                 relation: Relation::VerificationTestsRepair,
                 from,
                 to,
-            } if passing_verifications
-                .contains(&(from.source_id.clone(), from.revision.clone())) =>
-            {
-                Some((to.source_id.clone(), to.revision.clone()))
+            } => {
+                let from_key = (from.source_id.clone(), from.revision.clone());
+                let to_key = (to.source_id.clone(), to.revision.clone());
+                let tested = passing_verifications.get(&from_key);
+                let result = repair_result_heads.get(&to_key);
+                match (tested, result) {
+                    (Some(Some(tested_head)), Some(Some(result_head)))
+                        if tested_head == result_head =>
+                    {
+                        Some(to_key)
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         })

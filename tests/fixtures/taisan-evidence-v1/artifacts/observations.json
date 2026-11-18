@@ -82,6 +82,15 @@
   "link-round-finding-b": {
     "r1": "Synthetic retained observation for link-round-finding-b r1."
   },
+  "link-round-repair-a": {
+    "r1": "Synthetic retained observation for link-round-repair-a r1."
+  },
+  "link-round-repair-b": {
+    "r1": "Synthetic retained observation for link-round-repair-b r1."
+  },
+  "link-round-repair-c": {
+    "r1": "Synthetic retained observation for link-round-repair-c r1."
+  },
   "link-work-exec-a": {
     "r1": "Synthetic retained observation for link-work-exec-a r1."
   },
