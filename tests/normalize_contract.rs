@@ -936,6 +936,74 @@ fn round_container_dangling_reports_the_execution() {
 }
 
 #[test]
+fn round_link_from_unemitted_round_reports_the_round() {
+    let mut page = synthetic_batch();
+    // The round itself is neither emitted nor declared: the error names
+    // the round ref (there is no execution field to resolve through).
+    page.links.push(record(
+        5,
+        "work-m",
+        "round-link",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RoundHasFinding,
+            from: rev("round-x", "r1"),
+            to: rev("repair-m", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "round-x");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn round_link_from_non_node_is_rejected() {
+    let mut page = synthetic_batch();
+    // An emitted invocation used as a round-scoped `from` resolves to a
+    // non-node: invalid, not silently covered.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "invoke-m",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-m".into(),
+                execution: rev("exec-m", "r1"),
+                process_attempt_id: "p-1".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "round-link",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RoundHasFinding,
+            from: rev("invoke-m", "r1"),
+            to: rev("repair-m", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::NonNodeEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "invoke-m");
+        }
+        other => panic!("expected NonNodeEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
 fn snapshot_id_mismatch_is_rejected() {
     let a = synthetic_batch();
     let mut b = synthetic_batch();

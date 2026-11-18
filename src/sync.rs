@@ -429,7 +429,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
 
     // Entity types that map to domain nodes; a tombstone of any other kind
     // is not a node (work, invocations and rounds fold into runs). Kept
-    // exhaustive so a new EntityPayload variant is a compile error here.
+    // exhaustive so a new EntityType variant is a compile error here.
     let maps_to_node = |t: &protocol::EntityType| match t {
         protocol::EntityType::Execution
         | protocol::EntityType::FindingOccurrence
@@ -527,7 +527,8 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     };
 
     // Fold invocations and rounds into their run. A container outside the
-    // exported history is coverage, never a fabricated edge.
+    // exported history is coverage, never a fabricated edge; a container
+    // that resolves to a non-node is invalid, same as for link endpoints.
     for (iref, exec_ref, invocation) in invocations {
         match resolve(&exec_ref) {
             Resolution::Node(run_id) => {
@@ -539,7 +540,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     }
                 }
             }
-            Resolution::CoveredByGap | Resolution::NotANode => coverage.push(Coverage {
+            Resolution::CoveredByGap => coverage.push(Coverage {
                 class: EvidenceClass::Relation,
                 code: CoverageCode::UnplaceableRelation,
                 scope: CoverageScope::Revision {
@@ -548,6 +549,12 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 },
                 reason: "Invocation's execution is outside the exported history.".into(),
             }),
+            Resolution::NotANode => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    link: iref,
+                    endpoint: source_revision(&exec_ref),
+                });
+            }
             Resolution::Dangling => {
                 return Err(NormalizeError::DanglingEndpoint {
                     link: iref,
@@ -567,7 +574,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     }
                 }
             }
-            Resolution::CoveredByGap | Resolution::NotANode => coverage.push(Coverage {
+            Resolution::CoveredByGap => coverage.push(Coverage {
                 class: EvidenceClass::Relation,
                 code: CoverageCode::UnplaceableRelation,
                 scope: CoverageScope::Revision {
@@ -576,6 +583,12 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 },
                 reason: "Review round's execution is outside the exported history.".into(),
             }),
+            Resolution::NotANode => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    link: rref,
+                    endpoint: source_revision(&exec_ref),
+                });
+            }
             Resolution::Dangling => {
                 return Err(NormalizeError::DanglingEndpoint {
                     link: rref,
@@ -694,33 +707,21 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 ),
                 _ => continue, // links array never carries entity data
             };
-            // Resolve the containing run for round-scoped relations: round →
-            // its execution field → run node. An unemitted container resolves
-            // like any endpoint (declared gap → covered, else dangling).
-            let container_run = |r: &protocol::RevisionRef| -> Resolution {
-                match entity_at(r) {
+            // Resolve the containing run for round-scoped relations: a
+            // round resolves through its execution field, anything else
+            // resolves directly. Returns the resolution plus the ref that
+            // was actually resolved, so errors name the real endpoint.
+            let container_run = |r: &protocol::RevisionRef| -> (Resolution, protocol::RevisionRef) {
+                let resolved = match entity_at(r) {
                     Some(b) => match &b.data {
                         RecordData::Entity {
                             entity: protocol::EntityPayload::ReviewRound { execution, .. },
-                        } => resolve(execution),
-                        _ => resolve(r),
+                        } => execution,
+                        _ => r,
                     },
-                    None => resolve(r),
-                }
-            };
-            // The ref container_run() actually resolved: a round resolves
-            // through its execution field, anything else resolves directly.
-            // Error paths only, so an owned ref is fine.
-            let failed_container_ref = |r: &protocol::RevisionRef| -> protocol::RevisionRef {
-                match entity_at(r) {
-                    Some(b) => match &b.data {
-                        RecordData::Entity {
-                            entity: protocol::EntityPayload::ReviewRound { execution, .. },
-                        } => execution.clone(),
-                        _ => r.clone(),
-                    },
-                    None => r.clone(),
-                }
+                    None => r,
+                };
+                (resolve(resolved), resolved.clone())
             };
             // Containment/grouping relations emit no edge, but their
             // endpoints still must exist in the batch or be declared absent.
@@ -790,15 +791,33 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     }
                     // A work revision only declared absent keeps the relation
                     // out of the graph; an emitted work with no exported
-                    // executions is coverage.
+                    // executions is coverage. An emitted `from` that is not
+                    // a work revision at all cannot place the relation.
                     if bodies.contains_key(&work_key) {
-                        let runs = runs_by_work.get(&work_key).cloned().unwrap_or_default();
+                        let is_work = matches!(
+                            entity_at(from).map(|b| &b.data),
+                            Some(RecordData::Entity {
+                                entity: protocol::EntityPayload::Work { .. }
+                            }) | Some(RecordData::EntityTombstone {
+                                entity_type: protocol::EntityType::Work,
+                                ..
+                            })
+                        );
+                        let runs = if is_work {
+                            runs_by_work.get(&work_key).cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         if runs.is_empty() {
                             unplaceable(
                                 &mut coverage,
                                 &prov,
                                 CoverageCode::UnplaceableRelation,
-                                "The relation's work has no execution in the exported history.",
+                                if is_work {
+                                    "The relation's work has no execution in the exported history."
+                                } else {
+                                    "The relation's from is not a work revision."
+                                },
                             );
                         }
                         for run in runs {
@@ -819,7 +838,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     // When the container resolution fails, report the ref
                     // that actually failed (the round's execution), not the
                     // round itself.
-                    let run = container_run(from);
+                    let (run, resolved_ref) = container_run(from);
                     let kind = if relation == Relation::RoundHasFinding {
                         EdgeKind::HasFinding
                     } else {
@@ -832,7 +851,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
-                                endpoint: source_revision(&failed_container_ref(from)),
+                                endpoint: source_revision(&resolved_ref),
                             });
                         }
                         Resolution::NotANode => {
@@ -841,7 +860,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
-                                endpoint: source_revision(&failed_container_ref(from)),
+                                endpoint: source_revision(&resolved_ref),
                             });
                         }
                         _ => {}
