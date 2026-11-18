@@ -2,6 +2,7 @@
 //! artifact object store exercised the way the sync engine will drive
 //! them (issue #16 acceptance criteria).
 
+use rui::home::Home;
 use rui::objects::store_artifact;
 use rui::protocol::{ArtifactRequest, ExportRequest, ProtocolVersion, sha256};
 use rui::source::{EvidenceSource, FixtureSource, SourceError};
@@ -35,13 +36,14 @@ fn request(limit: u16, cursor: Option<String>) -> ExportRequest {
 
 #[test]
 fn fetch_then_stage_then_promote_reproduces_the_p2_pipeline() {
+    // Drive the pipeline against a real home layout — `Home::init`
+    // owns the staging/receipts/objects roots this code assumes.
     let dir = tempfile::tempdir().unwrap();
-    let staging_root = dir.path().join("staging");
-    let receipts_root = dir.path().join("receipts");
-    let objects_root = dir.path().join("objects/sha256");
-    for d in [&staging_root, &receipts_root, &objects_root] {
-        fs::create_dir_all(d).unwrap();
-    }
+    let home = Home::resolve(Some(dir.path().join("home")), None, None, None).unwrap();
+    home.init().unwrap();
+    let staging_root = home.path().join("staging");
+    let receipts_root = home.path().join("receipts");
+    let objects_root = home.path().join("objects/sha256");
     let sync_id = SyncId::generate();
     let staging = StagingDir::create(&staging_root, &sync_id).unwrap();
 
@@ -152,6 +154,34 @@ fn absent_descriptor_is_distinct_from_valid_and_tampered() {
     assert_eq!(err.exit_code(), 5);
     assert_eq!(fs::read_dir(&objects).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+#[test]
+fn failed_validation_preserves_staged_pages_for_diagnosis() {
+    // AC: validation failure preserves staging/<sync-id>/ with all
+    // staged pages. Deletion is the caller's explicit choice (cleanup
+    // or the next P1 sweep) — never implicit.
+    let dir = tempfile::tempdir().unwrap();
+    let staging_root = dir.path().join("staging");
+    fs::create_dir_all(&staging_root).unwrap();
+    let sync_id = SyncId::generate();
+    let staging = StagingDir::create(&staging_root, &sync_id).unwrap();
+    staging.write_page(0, b"page-a").unwrap();
+    staging.write_page(1, b"page-b").unwrap();
+    // Validation fails: the handle is dropped without cleanup.
+    let staging_dir = staging.path().to_path_buf();
+    drop(staging);
+    assert_eq!(
+        fs::read(staging_dir.join("pages/0000.json")).unwrap(),
+        b"page-a"
+    );
+    assert_eq!(
+        fs::read(staging_dir.join("pages/0001.json")).unwrap(),
+        b"page-b"
+    );
+    // ...and it stays until an explicit cleanup or the next P1 sweep.
+    StagingDir::sweep_orphans(&staging_root, None).unwrap();
+    assert!(!staging_dir.exists());
 }
 
 #[test]

@@ -14,16 +14,19 @@
 
 use crate::output::RuiError;
 use crate::protocol::{
-    ArtifactRequest, ExportPage, ExportRequest, ProtocolError, decode_and_validate_export,
-    decode_artifact_envelope,
+    ArtifactRequest, ErrorCode, ExportPage, ExportRequest, ProtocolError,
+    decode_and_validate_export, decode_artifact_envelope,
 };
 use std::collections::{HashMap, VecDeque};
 
 /// One export page plus the raw response bytes receipts store verbatim.
 #[derive(Debug)]
 pub struct FetchedPage {
-    /// The verbatim response envelope bytes — what P2 writes to
-    /// `staging/<sync-id>/pages/` and later promotes to `receipts/`.
+    /// The serialized response envelope — what P2 writes to
+    /// `staging/<sync-id>/pages/` and later promotes to `receipts/`. A
+    /// process adapter yields the transport bytes verbatim; the fixture
+    /// replays a bare doc's input bytes verbatim and re-serializes the
+    /// `envelope` member of a `{request, envelope}` doc (canonical JSON).
     pub raw: Vec<u8>,
     /// The decoded, wire-validated page.
     pub page: ExportPage,
@@ -45,22 +48,43 @@ pub enum SourceError {
 }
 
 impl SourceError {
-    /// Map to the process-level error taxonomy. Structured reason codes
-    /// carry no fixed class — `digest_mismatch` is a conflict while
-    /// `artifact_unavailable` is a source failure — so only the
-    /// non-protocol variants classify here; protocol reasons default to
-    /// the conflict class and the sync engine refines by code.
+    /// Map to the process-level error taxonomy, applying the
+    /// reason-code → exit-class table in `docs/source-contract.md`:
+    /// source faults → 3, contract/bound violations → 2, identity and
+    /// integrity conflicts → 5, local store/config → 4.
+    ///
+    /// `snapshot_expired` classifies as `source`: the transparent
+    /// single-restart is the engine's decision, made on `reason.code`
+    /// before it classifies the terminal failure.
     pub fn to_rui_error(&self) -> RuiError {
         match self {
-            Self::Protocol(reason) => RuiError::conflict(format!(
-                "source returned {}: {}",
-                code_name(reason),
-                reason.message
-            )),
+            Self::Protocol(reason) => classify_reason(reason),
             Self::Malformed(msg) => RuiError::schema(format!("malformed source response: {msg}")),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
             Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
         }
+    }
+}
+
+/// Reason-code → `RuiError`, per the class-A table in
+/// `docs/source-contract.md`.
+fn classify_reason(reason: &ProtocolError) -> RuiError {
+    let detail = format!("source returned {}: {}", code_name(reason), reason.message);
+    match reason.code {
+        ErrorCode::InvalidCursor
+        | ErrorCode::SnapshotExpired
+        | ErrorCode::ArtifactUnavailable
+        | ErrorCode::StoreUnavailable => RuiError::source_unavailable(detail),
+        ErrorCode::UnsupportedProtocol
+        | ErrorCode::InvalidRequest
+        | ErrorCode::RecordTooLarge
+        | ErrorCode::ArtifactTooLarge => RuiError::schema(detail),
+        ErrorCode::CheckpointExpired
+        | ErrorCode::InstallationMismatch
+        | ErrorCode::EpochMismatch => RuiError::conflict(detail),
+        ErrorCode::DigestMismatch => RuiError::hash_mismatch(detail),
+        ErrorCode::Usage | ErrorCode::Forbidden => RuiError::usage(detail),
+        ErrorCode::Config | ErrorCode::Store => RuiError::store(detail),
     }
 }
 
@@ -121,9 +145,10 @@ impl FixtureSource {
     /// Queue one export doc in replay order. `doc` is the raw fixture
     /// document (`{"request":…,"envelope":…}` or a bare error envelope).
     pub fn push_export_doc(&mut self, doc: impl Into<Vec<u8>>) {
+        let doc_bytes = doc.into();
         let doc: serde_json::Value =
-            serde_json::from_slice(&doc.into()).expect("export doc is not JSON");
-        let (request, envelope) = split_doc(&doc);
+            serde_json::from_slice(&doc_bytes).expect("export doc is not JSON");
+        let (request, envelope) = split_doc(&doc_bytes, &doc);
         let request = request
             .map(|v| serde_json::from_value::<ExportRequest>(v).expect("doc request is malformed"));
         self.export_docs.push_back(ExportDoc { request, envelope });
@@ -131,20 +156,27 @@ impl FixtureSource {
 
     /// Register one artifact: `envelope` is the fixture doc (either
     /// shape), `payload` the artifact bytes the source would send.
+    /// Re-pushing an `artifact_id` is a fixture-authoring error.
     pub fn push_artifact(
         &mut self,
         artifact_id: impl Into<String>,
         envelope: impl Into<Vec<u8>>,
         payload: impl Into<Vec<u8>>,
     ) {
+        let doc_bytes = envelope.into();
         let doc: serde_json::Value =
-            serde_json::from_slice(&envelope.into()).expect("artifact doc is not JSON");
-        let (request, envelope) = split_doc(&doc);
+            serde_json::from_slice(&doc_bytes).expect("artifact doc is not JSON");
+        let (request, envelope) = split_doc(&doc_bytes, &doc);
         let request = request.map(|v| {
             serde_json::from_value::<ArtifactRequest>(v).expect("doc request is malformed")
         });
+        let artifact_id = artifact_id.into();
+        assert!(
+            !self.artifacts.contains_key(&artifact_id),
+            "fixture artifact {artifact_id:?} pushed twice"
+        );
         self.artifacts.insert(
-            artifact_id.into(),
+            artifact_id,
             ArtifactDoc {
                 request,
                 envelope,
@@ -154,19 +186,25 @@ impl FixtureSource {
     }
 }
 
-/// Split a fixture doc into its optional recorded request and the raw
-/// response envelope bytes. Accept cases carry `{request,envelope}`;
-/// error cases are bare envelopes.
-fn split_doc(doc: &serde_json::Value) -> (Option<serde_json::Value>, Vec<u8>) {
+/// Split a fixture doc into its optional recorded request and the
+/// response bytes to replay. Accept docs carry `{request, envelope}` —
+/// the replayed bytes are the re-serialized `envelope` member. Error
+/// docs are bare envelopes and replay byte-verbatim; a bare doc
+/// carrying `request` is a fixture-authoring error because the request
+/// would leak into the receipt.
+fn split_doc(doc_bytes: &[u8], doc: &serde_json::Value) -> (Option<serde_json::Value>, Vec<u8>) {
     match doc.get("envelope") {
         Some(envelope) => (
             doc.get("request").cloned(),
             serde_json::to_vec(envelope).expect("envelope reserializes"),
         ),
-        None => (
-            doc.get("request").cloned(),
-            serde_json::to_vec(doc).expect("doc reserializes"),
-        ),
+        None => {
+            assert!(
+                doc.get("request").is_none(),
+                "bare fixture doc must not carry a request field"
+            );
+            (None, doc_bytes.to_vec())
+        }
     }
 }
 
@@ -383,5 +421,81 @@ mod tests {
                 other => panic!("{rel}: expected protocol error, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn to_rui_error_maps_reason_codes_per_source_contract() {
+        // The class-A table in docs/source-contract.md.
+        for (code, exit) in [
+            (ErrorCode::InvalidCursor, 3),
+            (ErrorCode::SnapshotExpired, 3),
+            (ErrorCode::ArtifactUnavailable, 3),
+            (ErrorCode::StoreUnavailable, 3),
+            (ErrorCode::UnsupportedProtocol, 2),
+            (ErrorCode::InvalidRequest, 2),
+            (ErrorCode::RecordTooLarge, 2),
+            (ErrorCode::ArtifactTooLarge, 2),
+            (ErrorCode::CheckpointExpired, 5),
+            (ErrorCode::InstallationMismatch, 5),
+            (ErrorCode::EpochMismatch, 5),
+            (ErrorCode::DigestMismatch, 5),
+            (ErrorCode::Usage, 2),
+            (ErrorCode::Forbidden, 2),
+            (ErrorCode::Config, 4),
+            (ErrorCode::Store, 4),
+        ] {
+            let err = SourceError::Protocol(ProtocolError {
+                code,
+                message: "m".to_string(),
+            });
+            assert_eq!(err.to_rui_error().exit_code(), exit, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn to_rui_error_maps_non_protocol_variants() {
+        for (err, exit) in [
+            (SourceError::Malformed("x".to_string()), 2),
+            (SourceError::Unavailable("x".to_string()), 3),
+            (SourceError::Timeout("x".to_string()), 3),
+        ] {
+            assert_eq!(err.to_rui_error().exit_code(), exit, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn bare_accepted_doc_replays_verbatim_bytes() {
+        // A bare envelope doc replays its input bytes untouched —
+        // receipts keep the response byte-for-byte.
+        let doc_value: serde_json::Value =
+            serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+        let bare = serde_json::to_string_pretty(&doc_value["envelope"]).unwrap();
+        assert!(bare.contains('\n'), "pretty bytes differ from canonical");
+
+        let mut source = FixtureSource::new();
+        source.push_export_doc(bare.clone().into_bytes());
+        let request = ExportRequest {
+            protocol_version: ProtocolVersion::V1,
+            after: None,
+            cursor: None,
+            limit: 100,
+        };
+        let fetched = source.export_page(&request).unwrap();
+        assert_eq!(fetched.raw, bare.into_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "must not carry a request field")]
+    fn bare_doc_with_request_panics() {
+        let mut source = FixtureSource::new();
+        source.push_export_doc(br#"{"request": {"limit": 1}, "status": "error"}"#.to_vec());
+    }
+
+    #[test]
+    #[should_panic(expected = "pushed twice")]
+    fn duplicate_artifact_push_panics() {
+        let mut source = FixtureSource::new();
+        source.push_artifact("a", doc("errors/artifact-unavailable.json"), Vec::new());
+        source.push_artifact("a", doc("errors/artifact-unavailable.json"), Vec::new());
     }
 }

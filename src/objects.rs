@@ -11,24 +11,32 @@ use crate::protocol::{ArtifactDescriptor, sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Store `bytes` as the artifact named by `descriptor`.
 ///
 /// Byte-count mismatches are producer contract violations (schema,
 /// exit 2); digest mismatches are conflicts (exit 5). Both remove the
 /// temp file and publish nothing. Re-storing an existing digest is a
-/// no-op — the name is the digest, so an existing entry is by
-/// definition the same content.
+/// no-op once the stored bytes are re-verified — an object that does
+/// not match its digest name is store corruption (conflict, exit 5),
+/// never reported as stored.
 pub fn store_artifact(
     objects_root: &Path,
     tmp_dir: &Path,
     descriptor: &ArtifactDescriptor,
     bytes: &[u8],
 ) -> Result<PathBuf, RuiError> {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp = tmp_dir.join(format!(
-        "artifact-{}-{}.tmp",
+        "artifact-{}-{}-{}.tmp",
         std::process::id(),
-        sha256(bytes).get(..12).unwrap_or_default()
+        nanos,
+        SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let write_tmp = |bytes: &[u8]| -> Result<PathBuf, RuiError> {
         let mut file = fs::OpenOptions::new()
@@ -73,8 +81,20 @@ pub fn store_artifact(
 
     let target = objects_root.join(&digest);
     if target.exists() {
-        // Same digest name ⇒ same content; the object is already stored.
+        // Same digest name should mean same content — verify instead
+        // of trusting the path so a corrupt store is reported, not
+        // silently accepted.
+        let existing = fs::read(&target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            store_err("read", &target, e)
+        })?;
         let _ = fs::remove_file(&tmp);
+        if sha256(&existing) != digest {
+            return Err(RuiError::conflict(format!(
+                "{} exists but does not match its digest name — object store corruption",
+                target.display()
+            )));
+        }
         return Ok(target);
     }
     fs::rename(&tmp, &target).map_err(|e| {
@@ -164,5 +184,32 @@ mod tests {
         let second = store_artifact(&objects, &tmp, &descriptor, bytes).unwrap();
         assert_eq!(first, second);
         assert_eq!(fs::read_dir(&objects).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn corrupt_existing_object_is_a_conflict_not_a_store() {
+        let (_dir, objects, tmp) = dirs();
+        let bytes = b"real";
+        let descriptor = descriptor_for(bytes);
+        // A damaged store entry under the right digest name.
+        fs::write(objects.join(&descriptor.sha256), b"corrupted").unwrap();
+        let err = store_artifact(&objects, &tmp, &descriptor, bytes).unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        // The corrupt entry is left for diagnosis, not overwritten.
+        assert_eq!(
+            fs::read(objects.join(&descriptor.sha256)).unwrap(),
+            b"corrupted"
+        );
+    }
+
+    #[test]
+    fn leftover_tmp_does_not_block_a_store() {
+        let (_dir, objects, tmp) = dirs();
+        // A crash-orphaned temp file from an earlier attempt.
+        fs::write(tmp.join("artifact-0-0-0.tmp"), b"stale").unwrap();
+        let bytes = b"payload";
+        let descriptor = descriptor_for(bytes);
+        store_artifact(&objects, &tmp, &descriptor, bytes).unwrap();
+        assert_eq!(fs::read(objects.join(&descriptor.sha256)).unwrap(), bytes);
     }
 }

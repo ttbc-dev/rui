@@ -2,11 +2,15 @@
 //!
 //! Staging is disposable scratch: each fetched page lands verbatim in
 //! `pages/NNNN.json` before batch validation runs, artifacts write to
-//! `tmp/` before their digest-verified rename into `objects/`. The
-//! directory is deleted wholesale on success *and* on failure — the
-//! merged spec drops the keep-for-diagnosis behavior because a failed
-//! export can always be refetched, and committed exports already keep
-//! their raw pages durable under `receipts/<sync-id>/pages/`.
+//! `tmp/` before their digest-verified rename into `objects/`.
+//!
+//! The writer never deletes implicitly — `cleanup()` is the caller's
+//! explicit choice, so a failure path can equally well keep the
+//! directory for diagnosis. The merged s0 spec discards staging on
+//! success *and* failure (orphans are swept at the next P1); issue
+//! #16's acceptance criteria instead ask for preserve-on-failure. The
+//! divergence is flagged on the issue and PR for a human decision —
+//! the mechanism here supports either policy.
 
 use crate::output::RuiError;
 use std::fs;
@@ -112,8 +116,12 @@ impl StagingDir {
         );
         fs::create_dir(&receipt_dir).map_err(|e| store_err("create", &receipt_dir, e))?;
         let target = receipt_dir.join("pages");
-        fs::rename(self.dir.join("pages"), &target)
-            .map_err(|e| store_err("rename staged pages to", &target, e))?;
+        fs::rename(self.dir.join("pages"), &target).map_err(|e| {
+            // Remove the empty receipts/<id> we just created so a
+            // failed promote leaves no half-made receipt dir behind.
+            let _ = fs::remove_dir(&receipt_dir);
+            store_err("rename staged pages to", &target, e)
+        })?;
         for dir in [receipts_root, &receipt_dir] {
             if let Ok(d) = fs::File::open(dir) {
                 let _ = d.sync_all();
@@ -122,18 +130,20 @@ impl StagingDir {
         Ok(target)
     }
 
-    /// Delete the whole staging directory. Called on success *and* on
-    /// failure per the s0 spec — a failed export is refetched, not
-    /// resumed from staging.
+    /// Delete the whole staging directory. The caller decides when to
+    /// call this — see the module docs for the success-vs-failure
+    /// policy question (s0 spec discards; issue #16 AC asks to
+    /// preserve on failure).
     pub fn cleanup(self) -> Result<(), RuiError> {
         fs::remove_dir_all(&self.dir).map_err(|e| store_err("remove", &self.dir, e))
     }
 
-    /// P1 orphan sweep: remove every `staging/*` directory except the
-    /// current sync's. Runs under the exclusive lock, so "current" is
-    /// the only live owner.
+    /// P1 orphan sweep: remove every entry under `staging/` except the
+    /// current sync's directory — stale dirs and stray files alike.
+    /// Runs under the exclusive lock, so "current" is the only live
+    /// owner.
     pub fn sweep_orphans(staging_root: &Path, current: Option<&SyncId>) -> Result<(), RuiError> {
-        let current_name = current.map(|id| id.as_str());
+        let current_name = current.map(|id| std::ffi::OsStr::new(id.as_str()));
         let entries = match fs::read_dir(staging_root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -141,12 +151,14 @@ impl StagingDir {
         };
         for entry in entries {
             let entry = entry.map_err(|e| store_err("read", staging_root, e))?;
-            if entry.file_name().to_str() == current_name {
+            if current_name.is_some_and(|name| entry.file_name() == name) {
                 continue;
             }
             let path = entry.path();
             if path.is_dir() {
                 fs::remove_dir_all(&path).map_err(|e| store_err("remove orphan", &path, e))?;
+            } else {
+                fs::remove_file(&path).map_err(|e| store_err("remove orphan", &path, e))?;
             }
         }
         Ok(())
@@ -266,5 +278,74 @@ mod tests {
         StagingDir::sweep_orphans(&root, None).unwrap();
         assert!(!dead_path.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sweep_removes_stray_files() {
+        let (_dir, root) = staging_root();
+        let stray = root.join("stale-scratch");
+        fs::write(&stray, b"x").unwrap();
+        StagingDir::sweep_orphans(&root, None).unwrap();
+        assert!(!stray.exists());
+    }
+
+    // APFS rejects non-UTF-8 names at the filesystem level, so this
+    // regression only exists on filesystems that allow them (Linux CI).
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn sweep_removes_non_utf8_dirs() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, root) = staging_root();
+        let dir = root.join(std::ffi::OsStr::from_bytes(b"\xff\xfe"));
+        fs::create_dir(&dir).unwrap();
+        // A non-UTF-8 name must not be mistaken for the live sync's.
+        let live_id = SyncId::generate();
+        let _live = StagingDir::create(&root, &live_id).unwrap();
+        StagingDir::sweep_orphans(&root, Some(&live_id)).unwrap();
+        assert!(!dir.exists());
+        assert!(root.join(live_id.as_str()).exists());
+    }
+
+    #[test]
+    fn failed_promote_leaves_no_empty_receipt_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_root = dir.path().join("staging");
+        let receipts_root = dir.path().join("receipts");
+        fs::create_dir(&staging_root).unwrap();
+        fs::create_dir(&receipts_root).unwrap();
+        let id = SyncId::generate();
+        let staging = StagingDir::create(&staging_root, &id).unwrap();
+        // Make the rename fail: remove the source pages dir first.
+        fs::remove_dir(staging.path().join("pages")).unwrap();
+        assert!(staging.promote_pages(&receipts_root).is_err());
+        assert!(
+            !receipts_root.join(id.as_str()).exists(),
+            "no half-made receipt dir left behind"
+        );
+    }
+
+    #[test]
+    fn failure_path_preserves_staging_until_explicit_cleanup() {
+        // A validation failure can keep every staged page for
+        // diagnosis; deletion only happens on an explicit cleanup.
+        let (_dir, root) = staging_root();
+        let id = SyncId::generate();
+        let staging = StagingDir::create(&root, &id).unwrap();
+        staging.write_page(0, b"before-failure").unwrap();
+        // Simulated validation failure: no cleanup — pages readable.
+        let pages_dir = staging.path().join("pages");
+        assert_eq!(
+            fs::read(pages_dir.join("0000.json")).unwrap(),
+            b"before-failure"
+        );
+        let dir_path = staging.path().to_path_buf();
+        drop(staging);
+        assert!(dir_path.exists());
+        // ...and an explicit cleanup still removes it afterwards.
+        let reopened = StagingDir {
+            dir: dir_path.clone(),
+        };
+        reopened.cleanup().unwrap();
+        assert!(!dir_path.exists());
     }
 }
