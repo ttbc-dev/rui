@@ -761,3 +761,38 @@ fn page_rejects_duplicate_revision_in_one_page() {
         Err(ValidationError::DuplicateRevision)
     );
 }
+
+#[test]
+fn page_rejects_revision_seq_rebinding() {
+    let mut p = page();
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
+    // Same source_id and revision_seq, different revision -> binding conflict.
+    p.entities.push(wrap(&work_body("work-1", "rev-2", 1), 6));
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::ArtifactIdentityMismatch)
+    );
+
+    // Same source_id and revision identity again (even with a different
+    // revision_seq) is a duplicate identity, not a binding conflict.
+    let mut p = page();
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 2), 6));
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::DuplicateRevision)
+    );
+
+    // An artifact identity that conflicts with a record's binding is rejected.
+    let mut p = page();
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
+    let mut a = descriptor();
+    a.identity.source_id = "work-1".into();
+    a.identity.revision = "rev-1".into();
+    a.identity.revision_seq = 2;
+    p.artifacts.push(a);
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::ArtifactIdentityMismatch)
+    );
+}

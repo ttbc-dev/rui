@@ -70,6 +70,30 @@ fn record_key(record: &Record, kind: RecordKind) -> (u64, RecordKind, &str, &str
     (record.change_seq, kind, &record.source_id, &record.revision)
 }
 
+/// Within one source, revision and revision_seq identify each other in both
+/// directions. Records and artifact identities share this mapping on a page.
+#[derive(Default)]
+struct RevisionBindings {
+    by_revision: std::collections::BTreeMap<(String, String), u64>,
+    by_sequence: std::collections::BTreeMap<(String, u64), String>,
+}
+impl RevisionBindings {
+    fn check(&mut self, source: &str, revision: &str, seq: u64) -> Result<(), ValidationError> {
+        let mapped_seq = self
+            .by_revision
+            .entry((source.into(), revision.into()))
+            .or_insert(seq);
+        let mapped_rev = self
+            .by_sequence
+            .entry((source.into(), seq))
+            .or_insert_with(|| revision.into());
+        require(
+            *mapped_seq == seq && mapped_rev == revision,
+            ArtifactIdentityMismatch,
+        )
+    }
+}
+
 pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), ValidationError> {
     validate_request(request)?;
     require(
@@ -103,6 +127,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
         InvalidRequest,
     )?;
     let mut seen_revisions = std::collections::BTreeSet::new();
+    let mut revision_bindings = RevisionBindings::default();
     for (kind, records) in [
         (RecordKind::Entity, &page.entities),
         (RecordKind::Link, &page.links),
@@ -124,6 +149,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
                 seen_revisions.insert((&record.source_id, &record.revision)),
                 DuplicateRevision,
             )?;
+            revision_bindings.check(&record.source_id, &record.revision, record.revision_seq)?;
             parse_record(record, kind)?;
         }
     }
@@ -133,6 +159,11 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
             a.identity.installation_id == page.installation_id
                 && a.identity.store_epoch == page.store_epoch,
             ArtifactIdentityMismatch,
+        )?;
+        revision_bindings.check(
+            &a.identity.source_id,
+            &a.identity.revision,
+            a.identity.revision_seq,
         )?;
         if let Some(previous) = seen_descriptors.insert(&a.artifact_id, a) {
             require(previous == a, ArtifactIdentityMismatch)?;
