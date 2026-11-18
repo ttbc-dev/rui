@@ -1418,6 +1418,401 @@ fn round_container_to_non_run_node_is_rejected() {
 }
 
 #[test]
+fn retracted_endpoint_kind_is_enforced() {
+    // A tombstone carries the entity's original kind: a link asserting
+    // repair→retracted-verification as repair_addresses_finding is a
+    // wrong-kind endpoint, not silently accepted.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "check-t",
+        "r2",
+        2,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::Verification,
+            reason: "superseded".into(),
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "addr-t",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RepairAddressesFinding,
+            from: rev("repair-m", "r1"),
+            to: rev("check-t", "r2"),
+        },
+    ));
+    let err = normalize(&WireBatch::new(&[page])).unwrap_err();
+    match err {
+        NormalizeError::WrongKindEndpoint { endpoint, .. } => {
+            assert_eq!(endpoint.source_id.as_str(), "check-t");
+        }
+        other => panic!("expected WrongKindEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn work_relation_to_wrong_kind_is_rejected() {
+    // A work_has_requirement link to a finding is malformed even when
+    // the work has no runs to fan out to — the wrong-kind check runs
+    // before placement, not inside emit.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-x",
+        "work-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Work {
+                work_id: "work-x".into(),
+                version: 1,
+                intent: None,
+                requirements: vec![],
+                constraints: vec![],
+                dispatch_source: None,
+            },
+        },
+    ));
+    page.entities.push(record(
+        6,
+        "work-m",
+        "finding-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-x".into(),
+                source_finding_key: "key-x".into(),
+                round: rev("round-x", "r1"),
+                reviewed_head: None,
+                body: None,
+                disposition: protocol::Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+        },
+    ));
+    page.links.push(record(
+        7,
+        "work-x",
+        "work-req-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::WorkHasRequirement,
+            from: rev("work-x", "r1"),
+            to: rev("finding-x", "r1"),
+        },
+    ));
+    let err = normalize(&WireBatch::new(&[page])).unwrap_err();
+    match err {
+        NormalizeError::WrongKindEndpoint { endpoint, .. } => {
+            assert_eq!(endpoint.source_id.as_str(), "finding-x");
+        }
+        other => panic!("expected WrongKindEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn stored_work_with_batch_runs_fans_out() {
+    // A stored work revision fans out to runs this batch emits for it —
+    // stored history must not drop placeable relations as coverage.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-s",
+        "req-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Requirement {
+                requirement_id: "req-x".into(),
+                text: None,
+                category: None,
+                provenance: protocol::Provenance::Dispatch,
+                source_revision: None,
+            },
+        },
+    ));
+    // A new execution whose work is the stored revision.
+    page.entities.push(record(
+        6,
+        "work-s",
+        "exec-s",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Execution {
+                execution_id: "exec-s".into(),
+                work: rev("work-s", "r1"),
+                state: State::Running,
+                outcome: None,
+                base_head: None,
+                result_head: None,
+                started_at: None,
+                finished_at: None,
+            },
+        },
+    ));
+    page.links.push(record(
+        7,
+        "work-s",
+        "work-req-s",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::WorkHasRequirement,
+            from: rev("work-s", "r1"),
+            to: rev("req-x", "r1"),
+        },
+    ));
+    let mut index = StoredIndex::default();
+    index.non_nodes.insert(("work-s".into(), "r1".into()));
+    let batch = normalize(&WireBatch::new(&[page]).stored(&index)).unwrap();
+    let edges = edges_of(&batch, "work-req-s");
+    assert_eq!(edges.len(), 1, "fan-out edge to the batch-local run");
+    assert_eq!(edges[0].kind, EdgeKind::Addresses);
+    let run = nodes_of(&batch, "exec-s");
+    assert_eq!(edges[0].from, run[0].id);
+}
+
+#[test]
+fn stored_round_container_is_coverage_not_error() {
+    // A delta link from a stored round cannot resolve its execution
+    // locally — coverage, not a failed sync. `to` is still validated.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "finding-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-x".into(),
+                source_finding_key: "key-x".into(),
+                round: rev("round-s", "r1"),
+                reviewed_head: None,
+                body: None,
+                disposition: protocol::Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "round-finding-s",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RoundHasFinding,
+            from: rev("round-s", "r1"),
+            to: rev("finding-x", "r1"),
+        },
+    ));
+    let mut index = StoredIndex::default();
+    index.non_nodes.insert(("round-s".into(), "r1".into()));
+    let batch = normalize(&WireBatch::new(&[page]).stored(&index)).unwrap();
+    let c = batch
+        .coverage
+        .iter()
+        .find(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "round-finding-s"
+                )
+        })
+        .expect("coverage for the stored round container");
+    assert!(c.reason.contains("stored history"));
+    assert!(edges_of(&batch, "round-finding-s").is_empty());
+}
+
+#[test]
+fn verification_link_to_wrong_kind_is_rejected() {
+    // A verification_tests_repair link to a finding is malformed — the
+    // kind check runs before head binding, not after it.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "finding-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-x".into(),
+                source_finding_key: "key-x".into(),
+                round: rev("round-x", "r1"),
+                reviewed_head: None,
+                body: None,
+                disposition: protocol::Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "tests-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::VerificationTestsRepair,
+            from: rev("check-m", "r1"),
+            to: rev("finding-x", "r1"),
+        },
+    ));
+    let err = normalize(&WireBatch::new(&[page])).unwrap_err();
+    match err {
+        NormalizeError::WrongKindEndpoint { endpoint, .. } => {
+            assert_eq!(endpoint.source_id.as_str(), "finding-x");
+        }
+        other => panic!("expected WrongKindEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn non_node_tombstones_retire_folded_attributes() {
+    // Tombstones of non-node records retire the folded attribute:
+    // invocations and rounds are marked retracted on their run, a work
+    // tombstone flags run.work_retracted, and a tombstone with nothing
+    // to retire is coverage — never silently dropped.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "invoke-m",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-m".into(),
+                execution: rev("exec-m", "r1"),
+                process_attempt_id: "invoke-m".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    page.entities.push(record(
+        6,
+        "work-m",
+        "invoke-m",
+        "r2",
+        2,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::Invocation,
+            reason: "superseded".into(),
+        },
+    ));
+    page.entities.push(record(
+        7,
+        "work-m",
+        "round-m",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::ReviewRound {
+                round_id: "round-m".into(),
+                execution: rev("exec-m", "r1"),
+                change_id: "chg-m".into(),
+                reviewed_head: None,
+                completeness: protocol::Completeness::Complete,
+                observation_id: None,
+            },
+        },
+    ));
+    page.entities.push(record(
+        8,
+        "work-m",
+        "round-m",
+        "r2",
+        2,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::ReviewRound,
+            reason: "superseded".into(),
+        },
+    ));
+    // A work tombstone flags the run's folded work attribute.
+    page.entities.push(record(
+        9,
+        "work-m",
+        "work-m",
+        "r2",
+        2,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::Work,
+            reason: "work withdrawn".into(),
+        },
+    ));
+    // A tombstone for a folded record nothing folded — coverage.
+    page.entities.push(record(
+        10,
+        "work-m",
+        "invoke-orphan",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::Invocation,
+            reason: "orphan".into(),
+        },
+    ));
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    let run = nodes_of(&batch, "exec-m")
+        .into_iter()
+        .find_map(|n| match &n.data {
+            NodeData::Run(r) => Some(r),
+            _ => None,
+        })
+        .expect("run node");
+    assert!(
+        run.invocations.iter().all(|i| i.retracted),
+        "invocation marked retracted by its tombstone"
+    );
+    assert!(
+        run.rounds.iter().all(|r| r.retracted),
+        "round marked retracted by its tombstone"
+    );
+    assert!(run.work_retracted, "work tombstone flags the run");
+    assert!(
+        batch.coverage.iter().any(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "invoke-orphan"
+                )
+        }),
+        "orphan tombstone is coverage, not silently dropped"
+    );
+}
+
+#[test]
 fn derived_has_verification_rejects_non_run_execution() {
     // The verification link's endpoints are well-formed, but the repair's
     // embedded execution resolves to a requirement node — the derived

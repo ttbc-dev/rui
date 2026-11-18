@@ -255,16 +255,19 @@ pub enum NodeData {
     Verification(VerificationData),
     Outcome(OutcomeData),
     /// A tombstone revision: the record was explicitly retracted. The prior
-    /// revision stays in the batch under the same `source_id`.
+    /// revision stays in the batch under the same `source_id`. `of` keeps
+    /// the retracted entity's original kind so endpoint checks still
+    /// apply to the tombstone revision.
     Retracted {
+        of: NodeKind,
         reason: String,
     },
 }
 
 impl NodeData {
-    /// The node's kind for edge-endpoint checking. `Retracted` returns
-    /// `None`: the tombstone does not record the entity's original kind,
-    /// so retracted endpoints are accepted for any relation.
+    /// The node's kind for edge-endpoint checking. `None` means the kind
+    /// is unknowable locally — only nodes resolved from stored history
+    /// hit that case; retracted nodes report their original kind.
     pub fn kind(&self) -> Option<NodeKind> {
         match self {
             Self::Run(_) => Some(NodeKind::Run),
@@ -274,7 +277,7 @@ impl NodeData {
             Self::Remediation(_) => Some(NodeKind::Remediation),
             Self::Verification(_) => Some(NodeKind::Verification),
             Self::Outcome(_) => Some(NodeKind::Outcome),
-            Self::Retracted { .. } => None,
+            Self::Retracted { of, .. } => Some(*of),
         }
     }
 }
@@ -284,11 +287,25 @@ pub struct InvocationData {
     pub source: SourceRevision,
     pub process_attempt_id: String,
     pub state: InvocationState,
+    /// A later tombstone revision retracted this invocation record.
+    pub retracted: bool,
+}
+
+/// A review round folded into its run. `retracted` is set when a later
+/// tombstone revision retired the round record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundRef {
+    pub source: SourceRevision,
+    pub retracted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunData {
     pub work: SourceRevision,
+    /// A later tombstone revision retracted the work record this run
+    /// belongs to. The run itself stays — only the work attribute is
+    /// marked retired.
+    pub work_retracted: bool,
     pub execution_id: String,
     pub state: RunState,
     pub base_head: Option<Head>,
@@ -296,7 +313,7 @@ pub struct RunData {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub invocations: Vec<InvocationData>,
-    pub rounds: Vec<SourceRevision>,
+    pub rounds: Vec<RoundRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,9 +385,9 @@ pub struct Node {
     pub data: NodeData,
 }
 
-/// Kind of a domain node for edge-endpoint type checking. `Retracted`
-/// nodes are excluded: the tombstone does not record the entity's
-/// original kind, so they are accepted for any relation.
+/// Kind of a domain node for edge-endpoint type checking. Only nodes
+/// resolved from stored history lack a local kind; retracted nodes carry
+/// their entity's original kind from the tombstone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     Run,
@@ -419,8 +436,9 @@ impl EdgeKind {
     }
 
     /// Allowed `(from, to)` node-kind pairs for this edge kind. Endpoints
-    /// whose kind is unknown locally — retracted nodes and nodes resolved
-    /// from stored history — are accepted for any pair.
+    /// resolved from stored history carry no local kind and are accepted
+    /// for any pair; retracted endpoints are checked by their original
+    /// kind.
     pub fn expected_endpoints(&self) -> &'static [(NodeKind, NodeKind)] {
         use NodeKind::*;
         match self {

@@ -164,6 +164,7 @@ fn node_payload(body: &RecordBody) -> Option<NodeData> {
             ..
         } => NodeData::Run(RunData {
             work: rev(work),
+            work_retracted: false,
             execution_id: execution_id.clone(),
             state: RunState::from(*state),
             base_head: head(base_head),
@@ -467,20 +468,23 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             .map(|(_, b)| b)
     };
 
-    // Entity types that map to domain nodes; a tombstone of any other kind
-    // is not a node (work, invocations and rounds fold into runs). Kept
-    // exhaustive so a new EntityType variant is a compile error here.
-    let maps_to_node = |t: &protocol::EntityType| match t {
-        protocol::EntityType::Execution
-        | protocol::EntityType::FindingOccurrence
-        | protocol::EntityType::RepairAttempt
-        | protocol::EntityType::Verification
-        | protocol::EntityType::Outcome
-        | protocol::EntityType::Requirement
-        | protocol::EntityType::Invariant => true,
-        protocol::EntityType::Work
-        | protocol::EntityType::Invocation
-        | protocol::EntityType::ReviewRound => false,
+    // Which domain node kind a wire entity type maps to; a tombstone of a
+    // non-node type retires a folded attribute instead of a node (work,
+    // invocations and rounds fold into runs). Kept exhaustive so a new
+    // EntityType variant is a compile error here.
+    let node_kind_of = |t: &protocol::EntityType| -> Option<NodeKind> {
+        Some(match t {
+            protocol::EntityType::Execution => NodeKind::Run,
+            protocol::EntityType::FindingOccurrence => NodeKind::Finding,
+            protocol::EntityType::RepairAttempt => NodeKind::Remediation,
+            protocol::EntityType::Verification => NodeKind::Verification,
+            protocol::EntityType::Outcome => NodeKind::Outcome,
+            protocol::EntityType::Requirement => NodeKind::Requirement,
+            protocol::EntityType::Invariant => NodeKind::Invariant,
+            protocol::EntityType::Work
+            | protocol::EntityType::Invocation
+            | protocol::EntityType::ReviewRound => return None,
+        })
     };
 
     // Pass 1: entities → nodes; collect run attachments declared by entity
@@ -491,6 +495,9 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     let mut node_ids: BTreeMap<RecordKey, NodeId> = BTreeMap::new();
     let mut invocations: Vec<(SourceRevision, protocol::RevisionRef, InvocationData)> = Vec::new();
     let mut rounds: Vec<(SourceRevision, protocol::RevisionRef)> = Vec::new();
+    // Tombstones of non-node records: they retire a folded attribute
+    // (run.work / run.invocations / run.rounds), not a domain node.
+    let mut container_retractions: Vec<(String, String, protocol::EntityType, String)> = Vec::new();
     for page in batch.pages {
         for record in &page.entities {
             let (_, body) = &bodies[&(record.source_id.clone(), record.revision.clone())];
@@ -514,6 +521,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 source: self_rev(),
                                 process_attempt_id: process_attempt_id.clone(),
                                 state: InvocationState::from(*state),
+                                retracted: false,
                             },
                         ));
                         continue;
@@ -531,10 +539,22 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 RecordData::EntityTombstone {
                     entity_type,
                     reason,
-                } if maps_to_node(entity_type) => NodeData::Retracted {
-                    reason: reason.clone(),
+                } => match node_kind_of(entity_type) {
+                    Some(of) => NodeData::Retracted {
+                        of,
+                        reason: reason.clone(),
+                    },
+                    None => {
+                        container_retractions.push((
+                            record.source_id.clone(),
+                            record.revision.clone(),
+                            *entity_type,
+                            reason.clone(),
+                        ));
+                        continue;
+                    }
                 },
-                _ => continue, // non-node tombstones, or link data (never present here)
+                _ => continue, // link data (never present in the entities array)
             };
             let id = identity(record).node_id();
             node_ids.insert(
@@ -583,10 +603,29 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             .is_some_and(|s| s.nodes.contains_key(key) || s.non_nodes.contains(key))
     };
 
+    // Apply non-node tombstones to folded attributes: a run keeps its
+    // work reference but flags it retracted when the source retired the
+    // work record.
+    for node in &mut nodes {
+        if let NodeData::Run(run) = &mut node.data
+            && container_retractions.iter().any(|(s, _, t, _)| {
+                *t == protocol::EntityType::Work && s == run.work.source_id.as_str()
+            })
+        {
+            run.work_retracted = true;
+        }
+    }
+
     // Fold invocations and rounds into their run. A container outside the
     // exported history is coverage, never a fabricated edge; a container
     // that resolves to a non-node is invalid, same as for link endpoints.
-    for (iref, exec_ref, invocation) in invocations {
+    let is_retracted = |sid: &SourceId, t: protocol::EntityType| -> bool {
+        container_retractions
+            .iter()
+            .any(|(s, _, ty, _)| *ty == t && s == sid.as_str())
+    };
+    for (iref, exec_ref, mut invocation) in invocations {
+        invocation.retracted = is_retracted(&iref.source_id, protocol::EntityType::Invocation);
         match resolve(&exec_ref) {
             Resolution::Node(run_id) => {
                 match nodes.iter_mut().find(|n| n.id == run_id) {
@@ -643,13 +682,17 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         }
     }
     for (rref, exec_ref) in rounds {
+        let retracted = is_retracted(&rref.source_id, protocol::EntityType::ReviewRound);
         match resolve(&exec_ref) {
             Resolution::Node(run_id) => {
                 match nodes.iter_mut().find(|n| n.id == run_id) {
                     Some(Node {
                         data: NodeData::Run(run),
                         ..
-                    }) => run.rounds.push(rref),
+                    }) => run.rounds.push(RoundRef {
+                        source: rref,
+                        retracted,
+                    }),
                     // Resolved to a node of a different kind (e.g. a
                     // retracted execution revision): coverage, never a
                     // silent drop.
@@ -699,6 +742,41 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         }
     }
 
+    // A non-node tombstone that marked nothing (no folded attribute in
+    // this batch) is still recorded — never silently dropped.
+    for (sid, rev, ty, reason) in &container_retractions {
+        let applied = nodes.iter().any(|n| match &n.data {
+            NodeData::Run(run) => match ty {
+                protocol::EntityType::Invocation => run
+                    .invocations
+                    .iter()
+                    .any(|i| i.retracted && i.source.source_id.as_str() == sid),
+                protocol::EntityType::ReviewRound => run
+                    .rounds
+                    .iter()
+                    .any(|r| r.retracted && r.source.source_id.as_str() == sid),
+                protocol::EntityType::Work => {
+                    run.work_retracted && run.work.source_id.as_str() == sid
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+        if !applied {
+            coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: SourceId(sid.clone()),
+                    revision: Revision(rev.clone()),
+                },
+                reason: format!(
+                    "Tombstone of a folded record has nothing to retire in this batch: {reason}"
+                ),
+            });
+        }
+    }
+
     // Runs by work revision, for Work→Run edge derivation.
     let mut runs_by_work: BTreeMap<RecordKey, Vec<NodeId>> = BTreeMap::new();
     for node in &nodes {
@@ -712,6 +790,15 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 .push(node.id.clone());
         }
     }
+
+    // The kind of a locally emitted node — including retracted ones,
+    // which carry their original kind. Stored nodes return `None`.
+    let local_kind = |id: &NodeId| -> Option<NodeKind> {
+        nodes
+            .iter()
+            .find(|n| n.id == *id)
+            .and_then(|n| n.data.kind())
+    };
 
     // Pass 2: links → edges. `emit` resolves both endpoints; a gap-covered
     // endpoint keeps the edge out of the graph (its declared gap is already
@@ -776,19 +863,13 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 Resolution::Node(t) | Resolution::Stored(t),
             ) => (f, t),
         };
-        // Enforce the closed edge set's endpoint kinds. Only locally
-        // emitted nodes carry a known kind; retracted and stored nodes
-        // are accepted for any relation because their kind cannot be
-        // verified here.
-        let kind_of = |id: &NodeId| -> Option<NodeKind> {
-            nodes
-                .iter()
-                .find(|n| n.id == *id)
-                .and_then(|n| n.data.kind())
-        };
+        // Enforce the closed edge set's endpoint kinds against locally
+        // emitted nodes — including retracted ones, which carry their
+        // original kind. Nodes resolved from stored history have no
+        // locally known kind and are accepted for any relation.
         let expected = kind.expected_endpoints();
-        let from_kind = kind_of(&from);
-        let to_kind = kind_of(&to);
+        let from_kind = local_kind(&from);
+        let to_kind = local_kind(&to);
         let matches = expected
             .iter()
             .any(|(f, t)| from_kind.is_none_or(|k| k == *f) && to_kind.is_none_or(|k| k == *t));
@@ -899,8 +980,8 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         });
                     }
                     // The `to` endpoint is validated independently of run
-                    // fan-out: empty runs or a gap-only work must not mask a
-                    // dangling or non-node requirement endpoint.
+                    // fan-out: empty runs or a gap-only work must not mask
+                    // a dangling, non-node or wrong-kind endpoint.
                     let to_res = resolve(to);
                     match &to_res {
                         Resolution::Dangling => {
@@ -921,13 +1002,32 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 endpoint: source_revision(to),
                             });
                         }
+                        Resolution::Node(id) => {
+                            let expected = if relation == Relation::WorkHasRequirement {
+                                NodeKind::Requirement
+                            } else {
+                                NodeKind::Invariant
+                            };
+                            if local_kind(id).is_some_and(|k| k != expected) {
+                                return Err(NormalizeError::WrongKindEndpoint {
+                                    record: SourceRevision {
+                                        source_id: prov.identity.source_id.clone(),
+                                        revision: prov.identity.revision.clone(),
+                                    },
+                                    endpoint: source_revision(to),
+                                });
+                            }
+                        }
                         _ => {}
                     }
-                    // A work revision only declared absent keeps the relation
-                    // out of the graph; an emitted work with no exported
-                    // executions is coverage. An emitted `from` that is not
-                    // a work revision at all cannot place the relation.
-                    if bodies.contains_key(&work_key) {
+                    // Fan out to every run of that work — including a
+                    // work revision that lives in stored history while
+                    // this batch carries its new executions.
+                    let runs = runs_by_work.get(&work_key).cloned().unwrap_or_default();
+                    let placeable = if bodies.contains_key(&work_key) {
+                        // An emitted `from` that is not a work revision
+                        // cannot place the relation; a work revision only
+                        // declared absent keeps it out of the graph.
                         let is_work = matches!(
                             entity_at(from).map(|b| &b.data),
                             Some(RecordData::Entity {
@@ -937,24 +1037,44 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 ..
                             })
                         );
-                        let runs = if is_work {
-                            runs_by_work.get(&work_key).cloned().unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        if runs.is_empty() {
+                        if !is_work {
                             unplaceable(
                                 &mut coverage,
                                 &prov,
                                 CoverageCode::UnplaceableRelation,
-                                if is_work {
-                                    "The relation's work has no execution in the exported history."
-                                } else {
-                                    "The relation's from is not a work revision."
-                                },
+                                "The relation's from is not a work revision.",
                             );
+                            false
+                        } else if runs.is_empty() {
+                            unplaceable(
+                                &mut coverage,
+                                &prov,
+                                CoverageCode::UnplaceableRelation,
+                                "The relation's work has no execution in the exported history.",
+                            );
+                            false
+                        } else {
+                            true
                         }
-                        for run in runs {
+                    } else if stored_has(&work_key) {
+                        if runs.is_empty() {
+                            // The work is held by the store and this
+                            // batch carries no run that places it.
+                            unplaceable(
+                                &mut coverage,
+                                &prov,
+                                CoverageCode::UnplaceableRelation,
+                                "The relation's work is in stored history.",
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    for run in runs {
+                        if placeable {
                             emit(
                                 &mut edges,
                                 prov.clone(),
@@ -966,16 +1086,6 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 state.clone(),
                             )?;
                         }
-                    } else if stored_has(&work_key) {
-                        // The work revision is held by the store but its
-                        // runs are not indexed in this batch, so no run
-                        // here can place the relation.
-                        unplaceable(
-                            &mut coverage,
-                            &prov,
-                            CoverageCode::UnplaceableRelation,
-                            "The relation's work is in stored history.",
-                        );
                     }
                 }
                 Relation::RoundHasFinding | Relation::RoundHasRepair => {
@@ -988,6 +1098,61 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     } else {
                         EdgeKind::HasRemediation
                     };
+                    // A round revision held only by the store has no body
+                    // here to resolve its execution through. The `to`
+                    // endpoint is still fully validated before the link
+                    // is recorded as unplaceable coverage.
+                    if matches!(run, Resolution::NotANode)
+                        && batch.stored.is_some_and(|s| {
+                            s.non_nodes
+                                .contains(&(from.source_id.clone(), from.revision.clone()))
+                        })
+                    {
+                        match resolve(to) {
+                            Resolution::Dangling => {
+                                return Err(NormalizeError::DanglingEndpoint {
+                                    record: SourceRevision {
+                                        source_id: prov.identity.source_id.clone(),
+                                        revision: prov.identity.revision.clone(),
+                                    },
+                                    endpoint: source_revision(to),
+                                });
+                            }
+                            Resolution::NotANode => {
+                                return Err(NormalizeError::NonNodeEndpoint {
+                                    record: SourceRevision {
+                                        source_id: prov.identity.source_id.clone(),
+                                        revision: prov.identity.revision.clone(),
+                                    },
+                                    endpoint: source_revision(to),
+                                });
+                            }
+                            Resolution::Node(id) => {
+                                let expected = if relation == Relation::RoundHasFinding {
+                                    NodeKind::Finding
+                                } else {
+                                    NodeKind::Remediation
+                                };
+                                if local_kind(&id).is_some_and(|k| k != expected) {
+                                    return Err(NormalizeError::WrongKindEndpoint {
+                                        record: SourceRevision {
+                                            source_id: prov.identity.source_id.clone(),
+                                            revision: prov.identity.revision.clone(),
+                                        },
+                                        endpoint: source_revision(to),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        unplaceable(
+                            &mut coverage,
+                            &prov,
+                            CoverageCode::UnplaceableRelation,
+                            "The relation's round container is in stored history.",
+                        );
+                        continue;
+                    }
                     match &run {
                         Resolution::Dangling => {
                             return Err(NormalizeError::DanglingEndpoint {
@@ -1119,6 +1284,25 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                             Resolution::Node(_) | Resolution::Stored(_),
                         ) => {}
                     }
+                    // Endpoint kind precedes the head-binding check: a
+                    // resolved node of the wrong kind is malformed, not
+                    // merely an unconfirmed binding.
+                    for (res, r, expected) in [
+                        (&from_res, from, NodeKind::Verification),
+                        (&to_res, to, NodeKind::Remediation),
+                    ] {
+                        if let Resolution::Node(id) = res
+                            && local_kind(id).is_some_and(|k| k != expected)
+                        {
+                            return Err(NormalizeError::WrongKindEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(r),
+                            });
+                        }
+                    }
                     // Run→Verification via the remediation's execution —
                     // every hop is source-asserted and independent of the
                     // head binding, so it is emitted even when VALIDATES
@@ -1139,6 +1323,15 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                             resolve(from),
                             state.clone(),
                         )?;
+                    } else if matches!(to_res, Resolution::Stored(_)) {
+                        // The remediation lives in stored history; its
+                        // execution hop cannot be derived in this batch.
+                        unplaceable(
+                            &mut coverage,
+                            &prov,
+                            CoverageCode::UnplaceableRelation,
+                            "The remediation is in stored history; its execution hop cannot be derived.",
+                        );
                     }
                     // VALIDATES binds only when tested_head equals the
                     // remediation's resulting head (plan §6).
