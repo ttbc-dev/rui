@@ -70,7 +70,7 @@ fn open(dir: &tempfile::TempDir) -> GraphStore {
 }
 
 fn commit(
-    store: &GraphStore,
+    store: &mut GraphStore,
     batch: &EvidenceBatch,
     records: &[RecordRevision],
     ss: &SourceState,
@@ -114,7 +114,7 @@ fn committed_batch_is_visible_after_reopen_with_identical_identities() {
     let (batch, records) = populated();
     let ss = source_state("checkpoint-populated", "sync-1");
 
-    commit(&open(&dir), &batch, &records, &ss).unwrap();
+    commit(&mut open(&dir), &batch, &records, &ss).unwrap();
     // Fresh handle over the same directory — the reopen the AC describes.
     let store = open(&dir);
 
@@ -186,8 +186,8 @@ fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
     let (batch, records) = populated();
     let ss1 = source_state("checkpoint-populated", "sync-1");
     let ss2 = source_state("checkpoint-never-committed", "sync-2");
-    let store = open(&dir);
-    commit(&store, &batch, &records, &ss1).unwrap();
+    let mut store = open(&dir);
+    commit(&mut store, &batch, &records, &ss1).unwrap();
     let before = dir_digest(&dir.path().join("graph"));
 
     let err = store
@@ -228,18 +228,29 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
     let ss = source_state("checkpoint-populated", "sync-1");
-    let store = open(&dir);
-    commit(&store, &batch, &records, &ss).unwrap();
+    let mut store = open(&dir);
+    commit(&mut store, &batch, &records, &ss).unwrap();
     let ledger_before = store.ledger_rows().unwrap();
 
-    // Same (source_id, revision) redelivered with a different digest.
+    // Same (source_id, revision) redelivered with a different digest —
+    // record and provenance move together so the input stays
+    // self-consistent and the stored-vs-input digest check is the one
+    // that fires.
     let mut tampered = records.clone();
+    let mut batch_t = batch.clone();
     let pos = tampered
         .iter()
         .position(|r| r.source_id == "finding-a" && r.revision == "r1")
         .unwrap();
     tampered[pos].body_sha256 = "f".repeat(64);
-    let err = commit(&store, &batch, &tampered, &ss).unwrap_err();
+    for node in &mut batch_t.nodes {
+        if node.provenance.identity.source_id.as_str() == "finding-a"
+            && node.provenance.identity.revision.as_str() == "r1"
+        {
+            node.provenance.body_sha256 = rui::model::Digest("f".repeat(64));
+        }
+    }
+    let err = commit(&mut store, &batch_t, &tampered, &ss).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Conflict);
     assert_eq!(store.ledger_rows().unwrap(), ledger_before);
 
@@ -261,20 +272,20 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
             node.id = node.provenance.identity.node_id();
         }
     }
-    let err = commit(&store, &batch_x, &collided, &ss).unwrap_err();
+    let err = commit(&mut store, &batch_x, &collided, &ss).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Conflict);
     assert_eq!(store.ledger_rows().unwrap(), ledger_before);
 
     // A batch from a different epoch: a separate home is required (RM-4).
     let mut epoch = source_state("checkpoint-populated", "sync-2");
     epoch.store_epoch = "epoch-other".to_string();
-    let err = commit(&store, &batch, &records, &epoch).unwrap_err();
+    let err = commit(&mut store, &batch, &records, &epoch).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Conflict);
 
     // A batch from a different installation, same rule.
     let mut inst = source_state("checkpoint-populated", "sync-2");
     inst.installation_id = "install-other".to_string();
-    let err = commit(&store, &batch, &records, &inst).unwrap_err();
+    let err = commit(&mut store, &batch, &records, &inst).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Conflict);
 
     // Conflict inside the input itself — no stored history needed.
@@ -283,7 +294,7 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
     let mut dup = duplicated[0].clone();
     dup.body_sha256 = "e".repeat(64);
     duplicated.push(dup);
-    let err = commit(&open(&dir2), &batch, &duplicated, &ss).unwrap_err();
+    let err = commit(&mut open(&dir2), &batch, &duplicated, &ss).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Conflict);
     assert!(open(&dir2).source_state().unwrap().is_none());
     assert!(open(&dir2).ledger_rows().unwrap().is_empty());
@@ -294,18 +305,18 @@ fn invalid_batch_rolls_back_and_gap_declared_endpoints_stay_out() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
     let ss = source_state("checkpoint-populated", "sync-1");
-    let store = open(&dir);
+    let mut store = open(&dir);
 
     // A ledger that misses a record the batch emits is a schema error and
     // nothing commits.
     let incomplete = &records[..records.len() - 1];
-    let err = commit(&store, &batch, incomplete, &ss).unwrap_err();
+    let err = commit(&mut store, &batch, incomplete, &ss).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Usage);
     assert!(store.ledger_rows().unwrap().is_empty());
     assert!(store.source_state().unwrap().is_none());
 
     // The valid batch commits.
-    commit(&store, &batch, &records, &ss).unwrap();
+    commit(&mut store, &batch, &records, &ss).unwrap();
 
     // finding-c/r1 was declared not_recorded — it is coverage, never a
     // node and not even a held (non-node) revision: declared gaps never
@@ -329,9 +340,9 @@ fn invalid_batch_rolls_back_and_gap_declared_endpoints_stay_out() {
 fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
-    let store = open(&dir);
+    let mut store = open(&dir);
     commit(
-        &store,
+        &mut store,
         &batch,
         &records,
         &source_state("checkpoint-populated", "sync-1"),
@@ -390,9 +401,9 @@ fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
 fn tombstoned_record_disappears_from_current_reads_but_keeps_history() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
-    let store = open(&dir);
+    let mut store = open(&dir);
     commit(
-        &store,
+        &mut store,
         &batch,
         &records,
         &source_state("checkpoint-populated", "sync-1"),
@@ -426,10 +437,10 @@ fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
     let ss = source_state("checkpoint-populated", "sync-1");
-    let store = open(&dir);
+    let mut store = open(&dir);
 
-    commit(&store, &batch, &records, &ss).unwrap();
-    commit(&store, &batch, &records, &ss).unwrap();
+    commit(&mut store, &batch, &records, &ss).unwrap();
+    commit(&mut store, &batch, &records, &ss).unwrap();
     assert_eq!(store.stored_index().unwrap().nodes.len(), batch.nodes.len());
     assert_eq!(store.edge_count().unwrap(), batch.edges.len() as u64);
     assert_eq!(store.coverage().unwrap().len(), batch.coverage.len());
@@ -457,7 +468,7 @@ fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
         body_sha256: node.provenance.body_sha256.as_str().to_string(),
     }];
     let ss2 = source_state("checkpoint-2", "sync-2");
-    commit(&store, &evil_batch, &evil_records, &ss2).unwrap();
+    commit(&mut store, &evil_batch, &evil_records, &ss2).unwrap();
 
     assert_eq!(
         store.node_revision(evil, "r9").unwrap().as_ref(),
@@ -477,23 +488,86 @@ fn store_writes_only_under_the_graph_directory() {
     let (batch, records) = populated();
     let ss = source_state("checkpoint-populated", "sync-1");
 
-    let store = GraphStore::open(&graph_dir).unwrap();
-    commit(&store, &batch, &records, &ss).unwrap();
+    let mut store = GraphStore::open(&graph_dir).unwrap();
+    commit(&mut store, &batch, &records, &ss).unwrap();
 
-    // Every file the store created lives under graph/.
-    fn assert_all_under(dir: &Path, root: &Path) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            assert!(
-                path.starts_with(root),
-                "store wrote outside graph/: {}",
-                path.display()
-            );
-            if path.is_dir() {
-                assert_all_under(&path, root);
-            }
-        }
-    }
-    assert_all_under(&graph_dir, &graph_dir);
-    assert!(dir_digest(&dir.path().join("graph")).values().count() > 0);
+    // The home's root contains only the graph/ directory the store owns:
+    // every file the store created lives under it, nowhere else.
+    let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(entries.len(), 1, "store wrote outside graph/: {entries:?}");
+    assert_eq!(entries[0].as_ref().unwrap().file_name(), "graph");
+    assert!(dir_digest(&graph_dir).values().count() > 0);
+}
+
+#[test]
+fn unresolvable_edge_endpoint_rejects_the_whole_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+
+    // Corrupt one edge's endpoint so it resolves to no emitted or stored
+    // node revision. The edge MATCH would silently drop the row inside
+    // the transaction — the commit must instead refuse it up front and
+    // roll nothing forward, checkpoint included.
+    batch.edges[0].to = rui::model::NodeId("0".repeat(64));
+    let err = commit(&mut store, &batch, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(store.ledger_rows().unwrap().is_empty());
+    assert!(store.source_state().unwrap().is_none());
+    assert_eq!(store.edge_count().unwrap(), 0);
+}
+
+#[test]
+fn ledger_record_disagreeing_with_provenance_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, mut records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+
+    // Same identity, but the ledger's digest disagrees with what the
+    // batch's provenance claims — the vertex and the ledger would
+    // disagree about one record.
+    let pos = records
+        .iter()
+        .position(|r| r.source_id == "finding-a" && r.revision == "r1")
+        .unwrap();
+    records[pos].body_sha256 = "b".repeat(64);
+    let err = commit(&mut store, &batch, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(store.ledger_rows().unwrap().is_empty());
+}
+
+#[test]
+fn remapped_record_role_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+    commit(&mut store, &batch, &records, &ss).unwrap();
+
+    // A record stored as folded arrives in a later batch mapped to a
+    // node — the record is immutable, so what it mapped to cannot move:
+    // the second commit is a conflict, not a silent ledger rewrite.
+    let work = records
+        .iter()
+        .find(|r| r.source_id == "work" && r.revision == "r1")
+        .unwrap();
+    let mut batch2 = batch.clone();
+    let mut node = batch.nodes[0].clone();
+    node.provenance.identity.source_id = SourceId("work".to_string());
+    node.provenance.identity.revision = Revision("r1".to_string());
+    node.provenance.identity.revision_seq = work.revision_seq;
+    node.provenance.body_sha256 = rui::model::Digest(work.body_sha256.clone());
+    node.id = node.provenance.identity.node_id();
+    batch2.nodes.push(node);
+    let err = commit(&mut store, &batch2, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    // The ledger still maps work@r1 as folded.
+    let index = store.stored_index().unwrap();
+    assert!(
+        index
+            .non_nodes
+            .contains(&("work".to_string(), "r1".to_string()))
+    );
 }

@@ -12,7 +12,9 @@
 //!   ledger for `StoredIndex` and the integrity-conflict checks.
 //! - `(:Node:<Kind>)` — one vertex per domain node revision. `id` is the
 //!   deterministic local [`NodeId`]; `payload` is the full serialized
-//!   [`Node`], so read-back is identity-exact.
+//!   [`Node`], so read-back is identity-exact. A tombstone revision keeps
+//!   the entity's original kind label, so kind-labeled queries must also
+//!   filter `retracted`/`revision_seq` — the read API below does that.
 //! - `()-[:<EDGE_KIND> {id}]->()` — one relationship per domain edge
 //!   revision, bound to its endpoint revision vertices.
 //! - `(:Coverage)` — one vertex per deduplicated coverage row.
@@ -104,6 +106,9 @@ impl GraphStore {
         let uri = graph_dir
             .to_str()
             .ok_or_else(|| RuiError::store("graph path is not valid UTF-8".to_string()))?;
+        // relate exposes no typed lock-conflict error kind at the pinned
+        // revision, so the busy case is matched on the engine's message —
+        // brittle against upstream rewording, mitigated by the git pin.
         let db = Database::open(uri).map_err(|e| {
             if e.to_string().contains("storage locked") {
                 RuiError::busy(format!("graph store already open: {e}"))
@@ -118,6 +123,15 @@ impl GraphStore {
     /// the source-state row in a single transaction. A failure before the
     /// transaction's commit rolls everything back.
     ///
+    /// `&mut self` makes the writer exclusive by type: the pre-transaction
+    /// conflict reads and the transaction are only atomic under a single
+    /// writer, which the home lock plus Relate's own directory writer lock
+    /// already guarantee for the one-sync-at-a-time engine.
+    ///
+    /// The source-state row's `snapshot_seq`/`checkpoint` are committed
+    /// exactly as delivered — no monotonicity is enforced; the source is
+    /// authoritative for cursor ordering.
+    ///
     /// Errors:
     /// - `conflict` (exit 5): a record identity conflicts with stored
     ///   history (same `(source_id, revision)` with a different digest or
@@ -125,9 +139,12 @@ impl GraphStore {
     ///   revision), or the batch's installation/epoch differs from the
     ///   stored source state — a separate home is required (RM-4/RM-7).
     /// - `schema` (exit 2): `records` does not cover every node/edge
-    ///   provenance in the batch.
+    ///   provenance in the batch, disagrees with a provenance digest or
+    ///   sequence, or an edge endpoint resolves to no stored/emitted
+    ///   node — an internal contract violation by the caller, not user
+    ///   input, but exit 2 keeps it out of the conflict family.
     /// - `store` (exit 4): the engine rejected a write or the commit.
-    pub fn commit(&self, input: &CommitInput<'_>) -> Result<(), RuiError> {
+    pub fn commit(&mut self, input: &CommitInput<'_>) -> Result<(), RuiError> {
         self.commit_inner(input, None)
     }
 
@@ -135,10 +152,11 @@ impl GraphStore {
     /// `fail_after` successful write statements a deliberately invalid
     /// statement is run so the transaction must roll back. Test hook for
     /// the abort-path acceptance criterion — never called by production
-    /// paths.
+    /// paths; compiled out of release builds.
     #[doc(hidden)]
+    #[cfg(debug_assertions)]
     pub fn commit_fail_at(
-        &self,
+        &mut self,
         input: &CommitInput<'_>,
         fail_after: usize,
     ) -> Result<(), RuiError> {
@@ -146,17 +164,20 @@ impl GraphStore {
     }
 
     fn commit_inner(
-        &self,
+        &mut self,
         input: &CommitInput<'_>,
         fail_after: Option<usize>,
     ) -> Result<(), RuiError> {
-        check_source_identity(input, &self.source_state()?)?;
-        check_input_consistency(input)?;
-        check_conflicts(input, &self.ledger_rows()?)?;
+        let stored = self.source_state()?;
+        check_source_identity(input, &stored)?;
+        let ledger = self.ledger_rows()?;
+        check_input_consistency(input, &ledger)?;
+        let planned = planned_records(input);
+        check_conflicts(input, &ledger, &planned)?;
 
         let mut conn = self.connect()?;
         conn.begin().map_err(store_err)?;
-        let result = self.write_batch(&mut conn, input, fail_after);
+        let result = self.write_batch(&mut conn, input, &planned, fail_after);
         match result.and_then(|()| conn.commit().map_err(store_err).map(|_| ())) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -170,6 +191,7 @@ impl GraphStore {
         &self,
         conn: &mut Connection,
         input: &CommitInput<'_>,
+        planned: &[PlannedRecord],
         fail_after: Option<usize>,
     ) -> Result<(), RuiError> {
         let mut statements = 0usize;
@@ -180,11 +202,11 @@ impl GraphStore {
         run(
             conn,
             "UNWIND $rows AS row MERGE (r:Record {key: row.key}) SET r += row.props",
-            record_rows(input),
+            record_rows(planned),
         )?;
         for kind in NODE_KINDS {
             let cypher = format!(
-                "UNWIND $rows AS row MERGE (n:Node:{} {{id: row.id}}) SET n += row.props",
+                "UNWIND $rows AS row MERGE (n:Node:{} {{id: row.key}}) SET n += row.props",
                 node_label(kind)
             );
             run(conn, &cypher, node_rows(input.batch, kind))?;
@@ -196,6 +218,41 @@ impl GraphStore {
                 rel_type(kind)
             );
             run(conn, &cypher, edge_rows(input.batch, kind))?;
+        }
+        // Every edge row must have landed: a `MATCH` that finds no
+        // endpoint silently drops the row rather than erroring, so count
+        // what the transaction actually contains against what the batch
+        // asked for — the checkpoint must never advance on a graph that
+        // is missing edges.
+        if !input.batch.edges.is_empty() {
+            let mut params = BTreeMap::new();
+            params.insert(
+                "ids".to_string(),
+                Value::List(Arc::new(
+                    input
+                        .batch
+                        .edges
+                        .iter()
+                        .map(|e| v_str(e.id.as_str()))
+                        .collect(),
+                )),
+            );
+            let result = conn
+                .query_with_params(
+                    "UNWIND $ids AS eid OPTIONAL MATCH ()-[e {id: eid}]->() RETURN count(e)",
+                    params,
+                )
+                .map_err(store_err)?;
+            let found = match result.rows.first().and_then(|row| row.first()) {
+                Some(Value::Int(n)) => *n as u64,
+                _ => 0,
+            };
+            if found != input.batch.edges.len() as u64 {
+                return Err(RuiError::store(format!(
+                    "edge commit landed {found} of {} edges — rolling back",
+                    input.batch.edges.len()
+                )));
+            }
         }
         run(
             conn,
@@ -351,7 +408,9 @@ impl GraphStore {
     /// The edges a link's current revision emits: the emitted set at the
     /// greatest stored `revision_seq`, minus retracted edges. A link
     /// tombstone therefore reads as empty while its asserted revisions
-    /// stay retrievable through [`Self::edge_revisions`].
+    /// stay retrievable through [`Self::edge_revisions`] — which relies
+    /// on normalize's rule that a link tombstone revision emits
+    /// `EdgeState::Retracted` edges for what it retracts.
     pub fn current_edges(&self, source_id: &str) -> Result<Vec<Edge>, RuiError> {
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
@@ -435,15 +494,16 @@ fn run_rows(
     inject_fail(conn, *statements, fail_after)
 }
 
-/// The test hook's injection point: after `done` successful writes a
-/// deliberately invalid statement fails the transaction so every staged
-/// write must roll back.
+/// The test hook's injection point: after `fail_after` successful write
+/// statements a deliberately invalid statement fails the transaction so
+/// every staged write must roll back (`done` reaches `fail_after` right
+/// after that statement runs).
 fn inject_fail(
     conn: &mut Connection,
     done: usize,
     fail_after: Option<usize>,
 ) -> Result<(), RuiError> {
-    if fail_after.is_some_and(|n| done > n) {
+    if fail_after.is_some_and(|n| done >= n) {
         conn.query("THIS IS NOT CYPHER (").map_err(store_err)?;
     }
     Ok(())
@@ -481,32 +541,99 @@ fn check_source_identity(
     Ok(())
 }
 
-/// Every node/edge provenance must appear in the record ledger — a
-/// record the ledger misses could never resolve as a later batch's
-/// endpoint.
-fn check_input_consistency(input: &CommitInput<'_>) -> Result<(), RuiError> {
-    let recorded: HashSet<(&str, &str)> = input
-        .records
-        .iter()
-        .map(|r| (r.source_id.as_str(), r.revision.as_str()))
-        .collect();
-    let missing = |sid: &str, rev: &str| {
-        (!recorded.contains(&(sid, rev))).then(|| {
-            RuiError::schema(format!(
+/// Input contract checks, run before the transaction starts (classified
+/// `schema`/exit 2: a violation here is a caller bug — the wire layer
+/// would already have rejected real source data this shape):
+///
+/// - every node/edge provenance must appear in `records` — a record the
+///   ledger misses could never resolve as a later batch's endpoint;
+/// - the ledger's digest and `revision_seq` must equal the provenance's
+///   — otherwise the ledger and the vertices would disagree about the
+///   same identity;
+/// - every edge endpoint must resolve to a node vertex — one emitted in
+///   this batch or one already stored (the delta-endpoint case), so an
+///   edge row can never silently drop inside the transaction;
+/// - wire counts must fit the `i64` range the store carries.
+fn check_input_consistency(input: &CommitInput<'_>, stored: &[LedgerRow]) -> Result<(), RuiError> {
+    // First delivery wins here: a duplicated record whose twin disagrees
+    // is an integrity conflict caught by `check_conflicts` (exit 5), not
+    // a shape error this check should trip on first.
+    let mut recorded: HashMap<(&str, &str), &RecordRevision> = HashMap::new();
+    for r in input.records {
+        recorded
+            .entry((r.source_id.as_str(), r.revision.as_str()))
+            .or_insert(r);
+    }
+    let check_identity = |sid: &str, rev: &str, seq: u64, digest: &str| {
+        let Some(record) = recorded.get(&(sid, rev)) else {
+            return Err(RuiError::schema(format!(
                 "record ledger misses {sid}@{rev} emitted in the batch"
-            ))
-        })
+            )));
+        };
+        if record.body_sha256 != digest {
+            return Err(RuiError::schema(format!(
+                "ledger digest for {sid}@{rev} disagrees with the batch provenance"
+            )));
+        }
+        if record.revision_seq != seq {
+            return Err(RuiError::schema(format!(
+                "ledger revision_seq for {sid}@{rev} disagrees with the batch provenance"
+            )));
+        }
+        Ok(())
     };
     for node in &input.batch.nodes {
         let id = &node.provenance.identity;
-        if let Some(e) = missing(id.source_id.as_str(), id.revision.as_str()) {
-            return Err(e);
-        }
+        check_identity(
+            id.source_id.as_str(),
+            id.revision.as_str(),
+            id.revision_seq,
+            node.provenance.body_sha256.as_str(),
+        )?;
     }
     for edge in &input.batch.edges {
         let id = &edge.provenance.identity;
-        if let Some(e) = missing(id.source_id.as_str(), id.revision.as_str()) {
-            return Err(e);
+        check_identity(
+            id.source_id.as_str(),
+            id.revision.as_str(),
+            id.revision_seq,
+            edge.provenance.body_sha256.as_str(),
+        )?;
+    }
+
+    let mut known: HashSet<&str> = stored
+        .iter()
+        .filter_map(|r| r.local_id.as_deref())
+        .collect();
+    known.extend(input.batch.nodes.iter().map(|n| n.id.as_str()));
+    for edge in &input.batch.edges {
+        for (what, id) in [("from", &edge.from), ("to", &edge.to)] {
+            if !known.contains(id.as_str()) {
+                return Err(RuiError::schema(format!(
+                    "edge {} {what} endpoint {} resolves to no node revision",
+                    edge.id, id
+                )));
+            }
+        }
+    }
+
+    for r in input.records {
+        if r.revision_seq > i64::MAX as u64 {
+            return Err(RuiError::schema(format!(
+                "revision_seq {} of {} exceeds the i64 range the store carries",
+                r.revision_seq, r.source_id
+            )));
+        }
+    }
+    for (what, v) in [
+        ("snapshot_seq", input.source_state.snapshot_seq),
+        ("record_count", input.source_state.record_count),
+        ("artifact_count", input.source_state.artifact_count),
+    ] {
+        if v > i64::MAX as u64 {
+            return Err(RuiError::schema(format!(
+                "source-state {what} {v} exceeds the i64 range the store carries"
+            )));
         }
     }
     Ok(())
@@ -514,9 +641,14 @@ fn check_input_consistency(input: &CommitInput<'_>) -> Result<(), RuiError> {
 
 /// RM-7 integrity checks, both against stored history and within the
 /// input itself: a record is immutable, so the same identity must carry
-/// the same digest and sequence, and a `revision_seq` must never rename
-/// to a different revision.
-fn check_conflicts(input: &CommitInput<'_>, stored: &[LedgerRow]) -> Result<(), RuiError> {
+/// the same digest and sequence, a `revision_seq` must never rename to a
+/// different revision, and a redelivered record must not silently change
+/// what the graph mapped it to.
+fn check_conflicts(
+    input: &CommitInput<'_>,
+    stored: &[LedgerRow],
+    planned: &[PlannedRecord],
+) -> Result<(), RuiError> {
     let mut by_identity: HashMap<(&str, &str), &RecordRevision> = HashMap::new();
     let mut by_seq: HashMap<(&str, u64), &RecordRevision> = HashMap::new();
     for r in input.records {
@@ -541,6 +673,10 @@ fn check_conflicts(input: &CommitInput<'_>, stored: &[LedgerRow]) -> Result<(), 
         .iter()
         .map(|r| ((r.source_id.as_str(), r.revision_seq), r))
         .collect();
+    let planned_by_identity: HashMap<(&str, &str), &PlannedRecord> = planned
+        .iter()
+        .map(|r| ((r.source_id.as_str(), r.revision.as_str()), r))
+        .collect();
     for r in input.records {
         let key = (r.source_id.as_str(), r.revision.as_str());
         if let Some(prev) = stored_by_identity.get(&key) {
@@ -554,6 +690,16 @@ fn check_conflicts(input: &CommitInput<'_>, stored: &[LedgerRow]) -> Result<(), 
                 return Err(RuiError::conflict(format!(
                     "record {}@{} stored with revision_seq {} but redelivered as {}",
                     r.source_id, r.revision, prev.revision_seq, r.revision_seq
+                )));
+            }
+            // A stored record is immutable: what the graph mapped it to
+            // cannot change between syncs (RM-7's meaning-change case).
+            if let Some(next) = planned_by_identity.get(&key)
+                && (prev.role != next.role || prev.local_id != next.local_id)
+            {
+                return Err(RuiError::conflict(format!(
+                    "record {}@{} stored as {} but remapped to {}",
+                    r.source_id, r.revision, prev.role, next.role
                 )));
             }
         }
@@ -588,11 +734,22 @@ fn check_same_record(
     Ok(())
 }
 
-/// Ledger rows: each wire record gets a `:Record` vertex keyed by its
-/// (source_id, revision) digest; `role`/`local_id` come from what the
+/// One ledger row per wire record, planned once and shared between the
+/// conflict checks and the transaction's write so a record's mapping can
+/// never drift between the two. `role`/`local_id` come from what the
 /// batch mapped it to — `node` records carry their [`NodeId`], link and
 /// folded records are existence-only.
-fn record_rows(input: &CommitInput<'_>) -> Vec<Value> {
+struct PlannedRecord {
+    key: String,
+    source_id: String,
+    revision: String,
+    revision_seq: u64,
+    body_sha256: String,
+    role: &'static str,
+    local_id: Option<String>,
+}
+
+fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
     let node_ids: HashMap<(&str, &str), &str> = input
         .batch
         .nodes
@@ -617,21 +774,40 @@ fn record_rows(input: &CommitInput<'_>) -> Vec<Value> {
         .map(|r| {
             let key = (r.source_id.as_str(), r.revision.as_str());
             let (role, local_id) = match (node_ids.get(&key), link_ids.contains(&key)) {
-                (Some(id), _) => ("node", v_str(id)),
-                (None, true) => ("link", Value::Null),
-                (None, false) => ("folded", Value::Null),
+                (Some(id), _) => ("node", Some(id.to_string())),
+                (None, true) => ("link", None),
+                (None, false) => ("folded", None),
             };
-            let record_key = record_key(&r.source_id, &r.revision);
+            PlannedRecord {
+                key: record_key(&r.source_id, &r.revision),
+                source_id: r.source_id.clone(),
+                revision: r.revision.clone(),
+                revision_seq: r.revision_seq,
+                body_sha256: r.body_sha256.clone(),
+                role,
+                local_id,
+            }
+        })
+        .collect()
+}
+
+fn record_rows(planned: &[PlannedRecord]) -> Vec<Value> {
+    planned
+        .iter()
+        .map(|r| {
             row(
-                record_key.clone(),
+                r.key.clone(),
                 vec![
-                    ("key", v_str(&record_key)),
+                    ("key", v_str(&r.key)),
                     ("source_id", v_str(&r.source_id)),
                     ("revision", v_str(&r.revision)),
                     ("revision_seq", Value::Int(r.revision_seq as i64)),
                     ("body_sha256", v_str(&r.body_sha256)),
-                    ("role", v_str(role)),
-                    ("local_id", local_id),
+                    ("role", v_str(r.role)),
+                    (
+                        "local_id",
+                        r.local_id.as_deref().map(v_str).unwrap_or(Value::Null),
+                    ),
                 ],
             )
         })
@@ -719,9 +895,15 @@ fn coverage_rows(batch: &EvidenceBatch) -> Vec<Value> {
         .collect()
 }
 
+/// The persisted schema version of this store: payload shapes and the
+/// vertex/relationship layout evolve together — a reader that meets a
+/// version it does not know must refuse rather than mis-decode.
+const SCHEMA_VERSION: i64 = 1;
+
 fn source_state_props(s: &SourceState) -> Value {
     v_map(vec![
         ("id", v_str("source")),
+        ("schema_version", Value::Int(SCHEMA_VERSION)),
         ("installation_id", v_str(&s.installation_id)),
         ("store_epoch", v_str(&s.store_epoch)),
         ("protocol_version", v_str(&s.protocol_version)),
@@ -741,6 +923,20 @@ fn source_state_props(s: &SourceState) -> Value {
 fn read_source_state(props: &relate::PropertyMap) -> Result<SourceState, RuiError> {
     let null = Value::Null;
     let get = |key: &str| props.get(key).unwrap_or(&null);
+    match get("schema_version") {
+        // Stores written before the version field are version 1.
+        Value::Null | Value::Int(1) => {}
+        Value::Int(v) => {
+            return Err(RuiError::store(format!(
+                "graph schema version {v} is newer than this build reads ({SCHEMA_VERSION})"
+            )));
+        }
+        _ => {
+            return Err(RuiError::store(
+                "graph schema_version is malformed".to_string(),
+            ));
+        }
+    }
     Ok(SourceState {
         installation_id: prop_str(get("installation_id"), "source_state.installation_id")?,
         store_epoch: prop_str(get("store_epoch"), "source_state.store_epoch")?,
@@ -828,12 +1024,10 @@ fn read_payload<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, RuiError
     }
 }
 
+/// A `UNWIND $rows` element keyed for `MERGE {key: row.key}` (records,
+/// coverage) or `MERGE {id: row.key}` (nodes) — one uniform shape.
 fn row(key: String, props: Vec<(&str, Value)>) -> Value {
-    v_map(vec![
-        ("key", v_str(&key)),
-        ("id", v_str(&key)),
-        ("props", v_map(props)),
-    ])
+    v_map(vec![("key", v_str(&key)), ("props", v_map(props))])
 }
 
 fn row_endpoints(id: String, from: String, to: String, props: Vec<(&str, Value)>) -> Value {
