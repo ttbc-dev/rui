@@ -21,13 +21,17 @@ RUI_HOME/
   config.toml                  # typed settings, including the limits table
   graph/                       # Relate directory store — the published state
   objects/sha256/<digest>      # immutable artifact bytes, content-addressed
+  receipts/<sync-id>/pages/    # raw export page bytes, kept on success
   staging/<sync-id>/           # per-sync scratch (see Sync phases)
   lock                         # advisory lock file (see Lock and busy)
 ```
 
 `graph/` plus the source-state row it contains are the only published state.
 `objects/` is durable content addressed by digest; unreferenced objects are
-never searched and need no GC in the initial version. `staging/` is
+never searched and need no GC in the initial version. `receipts/` is the
+durable raw-receipt store: verbatim page bytes of committed exports, kept
+so that records the graph could not place (declared-gap links, additive
+v1 fields) remain inspectable and recoverable (plan §7). `staging/` is
 disposable scratch and is never authoritative.
 
 ## Sync phases
@@ -41,10 +45,10 @@ refer to them.
 | P0 | `acquire-lock` | Take the exclusive home lock. Busy fails fast (exit 4). |
 | P1 | `open-staging` | Create `staging/<sync-id>/`. Remove orphan `staging/*` left by dead syncs — only safe now, under the exclusive lock. |
 | P2 | `fetch-pages` | Pull export pages, write each page's raw bytes verbatim to `staging/<sync-id>/pages/NNNN.json`. Pages are parsed and wire-validated as they arrive; nothing enters `graph/`. |
-| P3 | `fetch-artifacts` | For each referenced artifact descriptor, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. |
+| P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. |
 | P4 | `normalize` | Run `normalize` over the full staged batch plus the store's retained-revision index (`StoredIndex`). Output is domain nodes/edges plus coverage, in memory only. |
 | P5 | `commit` | One graph transaction (see Commit boundary). The only phase that mutates published state. |
-| P6 | `report` | Emit exactly one sync-report JSON document on stdout, remove `staging/<sync-id>/`. |
+| P6 | `report` | Move the staged page files to `receipts/<sync-id>/pages/`, emit exactly one sync-report JSON document on stdout, remove the rest of `staging/<sync-id>/`. |
 
 A `<sync-id>` is an opaque unique directory name
 (`<utc-timestamp>-<random>`), used only for staging naming and diagnostics.
@@ -56,8 +60,9 @@ Ordering rules:
   exists (proposal, endpoint-resolution rule).
 - P2 is the only phase that talks to the source for records. Once the final
   page's `checkpoint` is staged, the export is complete.
-- P3 completes before P5, so the committed graph never references an
-  artifact whose bytes are not already on disk.
+- P3 completes before P5, so the committed graph never asserts an artifact
+  body that is not already on disk. Coverage rows may name an unfetched
+  artifact — naming it as absent is not asserting its bytes.
 - Staged pages are not a resume boundary. The only resume boundary is the
   committed checkpoint (plan §7). A failed or crashed sync re-fetches from
   the checkpoint; staging never continues a half-fetched page sequence.
@@ -121,8 +126,10 @@ Outside the transaction (durable but unpublished):
   references; it stays unsearched (plan §7). On rerun, an object already
   present under the same digest is not re-fetched — content addressing
   makes the write idempotent.
-- staged page receipts under `staging/<sync-id>/` — deleted with the
-  staging directory on both success and failure.
+- staged page receipts under `staging/<sync-id>/` — on success they are
+  moved to `receipts/<sync-id>/pages/` in P6 (after the commit, so a lost
+  receipt never blocks a good commit); on failure the staging directory
+  is deleted wholesale.
 
 The checkpoint is a field of this transaction. It is never written outside
 it, never advanced alone, and never persisted when the transaction aborts.
@@ -171,7 +178,7 @@ one JSON document, errors are never converted into empty success).
 | RM-13 | P2–P4 | Local limit exceeded: >20,000 records or >64 MiB JSON per export, >128 MiB artifacts per sync, >500 records/page, 180 s sync deadline | Exit 2 `schema` with reason `limit_exceeded` naming the limit | Nothing published | Raise the configured limit or wait for the split-sync design; a bare retry reproduces |
 | RM-14 | P1–P3 | Staging write failure or artifact rename failure (disk full, permissions) | Exit 4 `store` | Nothing published; partial staging/orphan objects stay unsearched | Fix the filesystem and retry |
 | RM-15 | P5 | Store failure inside the commit transaction | Exit 4 `store`; transaction aborts | Nothing published | Retry after the store fault is fixed |
-| RM-16 | P2–P5 | Process killed before the transaction commits (crash, SIGKILL, power loss) | Command dies with no report; nothing visible to search | Nothing published; orphan `staging/` and orphan `objects/` may remain — both unsearched | Next sync's P1 removes orphan staging; export refetches from the checkpoint |
+| RM-16 | P2–P5 | Process killed before the transaction commits (crash, SIGKILL, power loss) | Command dies with no report; nothing visible to search | Nothing published; orphan `staging/` and orphan `objects/` may remain — both unsearched | Next sync's P1 removes orphan staging; export refetches from the stored checkpoint, or restarts the tokenless initial export when none exists |
 | RM-17 | P5–P6 | Commit succeeded but the report is lost (kill after commit, broken stdout) | Caller sees no report, but the checkpoint is stored | Sync committed | Re-running `sync` resumes from the stored checkpoint and is a no-op delta — no duplicates |
 | RM-18 | P2–P6 | Declared gaps present in a valid export | Exit 0; report carries the coverage rows | Committed with coverage | None; gaps stay visible in `coverage`/`last_sync` of later answers |
 | RM-19 | P2 | Source snapshot advances between page requests | Exit 0; pages stay pinned to the sequence's `snapshot_seq` — post-watermark records are not in this export | Committed normally | The next `sync` picks up the newer records as a delta |

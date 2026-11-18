@@ -67,7 +67,7 @@ reproduces them.
 | --- | --- | --- |
 | Source unreachable, non-zero exit with a structured `unavailable` | 3 `source` | RM-2 |
 | Per-call deadline (30 s) exceeded | 3 `source` | RM-2 |
-| `snapshot_expired` | one transparent restart from the stored checkpoint, then 3 `source` | RM-3 |
+| `snapshot_expired` | one transparent restart (`--after` the stored checkpoint, or a tokenless initial export when none exists), then 3 `source` | RM-3 |
 | `invalid_cursor` | 3 `source` — a source fault; rui only sends cursors the source issued | RM-2 |
 | `checkpoint_expired`, `installation_mismatch`, `epoch_mismatch` | 5 `conflict` — stored identity is incompatible; a separate home is required | RM-4 |
 | `artifact_unavailable` for a descriptor that declared `available`, or transport failure during fetch | 3 `source` | RM-11 |
@@ -100,7 +100,7 @@ an *artifact*. They are not interchangeable.
 | --- | --- | --- |
 | `not_recorded` | as declared | The evidence never existed in the source. |
 | `not_yet_observed` | as declared | Pending observation, e.g. an unretrieved review. |
-| `retention_expired` | as declared | Purged history or artifact; the gap names the exact missing ID/revision. |
+| `retention_expired` | as declared | Purged history or artifact. A retention-boundary gap carries a `before_seq` scope rather than a record identity; a gap for a specific retained endpoint names the exact missing ID/revision. |
 | `source_unavailable` | as declared | A declared scope of evidence the producer could not supply — distinct from a failed call (Class A). |
 | descriptor `unavailable` / `retention_expired` | `Artifact` | The artifact is named but not fetched (RM-9). |
 
@@ -115,15 +115,18 @@ coverage rui produces during normalize:
 | Coverage code | Meaning |
 | --- | --- |
 | `UnconfirmedHeadBinding` | `tested_head == resulting_head` could not be confirmed; no `VALIDATES` edge is created (plan §6). |
-| `UnplaceableRelation` | A source-asserted relation or embedded reference could not be placed — e.g. its container run is in neither the exported batch nor stored history, or an embedded reference resolves to nothing. |
+| `UnplaceableRelation` | A source-asserted relation or embedded reference could not be placed — e.g. its fold container exists only in stored history or is covered by a declared gap, or an embedded reference resolves to nothing. |
 
 These are `CoverageCode` values, not `GapCode` values — what plan §6 calls
-"record a gap" is this document's "coverage". One placement subtlety: a
-*link endpoint* that resolves in stored history produces a real edge to
-the stored node, never coverage. A *fold container* (an invocation's or
-review round's `execution`) that exists only in stored history cannot
-receive folded attributes, so the record is `UnplaceableRelation`
-coverage — resolution and fold-placement are different checks.
+"record a gap" is this document's "coverage". The placement rule has three
+tiers. A *link endpoint* that resolves in stored history produces a real
+edge to the stored node, never coverage. A *fold container* (an
+invocation's or review round's `execution`) that exists only in stored
+history cannot receive folded attributes, so the record is
+`UnplaceableRelation` coverage — the same applies when a declared gap
+covers the container. A strict container reference that resolves in
+*neither* the batch nor stored history and is not gap-declared is not
+coverage at all — it is an undeclared dangling endpoint (RM-8, exit 2).
 
 Coverage commits alongside nodes and edges. It is later returned in
 `coverage` fields and `last_sync` state so callers see partial history as
