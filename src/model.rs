@@ -261,6 +261,24 @@ pub enum NodeData {
     },
 }
 
+impl NodeData {
+    /// The node's kind for edge-endpoint checking. `Retracted` returns
+    /// `None`: the tombstone does not record the entity's original kind,
+    /// so retracted endpoints are accepted for any relation.
+    pub fn kind(&self) -> Option<NodeKind> {
+        match self {
+            Self::Run(_) => Some(NodeKind::Run),
+            Self::Requirement(_) => Some(NodeKind::Requirement),
+            Self::Invariant(_) => Some(NodeKind::Invariant),
+            Self::Finding(_) => Some(NodeKind::Finding),
+            Self::Remediation(_) => Some(NodeKind::Remediation),
+            Self::Verification(_) => Some(NodeKind::Verification),
+            Self::Outcome(_) => Some(NodeKind::Outcome),
+            Self::Retracted { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationData {
     pub source: SourceRevision,
@@ -350,6 +368,20 @@ pub struct Node {
     pub data: NodeData,
 }
 
+/// Kind of a domain node for edge-endpoint type checking. `Retracted`
+/// nodes are excluded: the tombstone does not record the entity's
+/// original kind, so they are accepted for any relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    Run,
+    Requirement,
+    Invariant,
+    Finding,
+    Remediation,
+    Verification,
+    Outcome,
+}
+
 /// The closed edge set (plan §6). No relation outside this list is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EdgeKind {
@@ -383,6 +415,23 @@ impl EdgeKind {
             Self::Violates => "violates",
             Self::Validates => "validates",
             Self::ResultedIn => "resulted_in",
+        }
+    }
+
+    /// Allowed `(from, to)` node-kind pairs for this edge kind. Endpoints
+    /// whose kind is unknown locally — retracted nodes and nodes resolved
+    /// from stored history — are accepted for any pair.
+    pub fn expected_endpoints(&self) -> &'static [(NodeKind, NodeKind)] {
+        use NodeKind::*;
+        match self {
+            Self::Addresses => &[(Run, Requirement), (Remediation, Finding)],
+            Self::MustPreserve => &[(Run, Invariant)],
+            Self::HasFinding => &[(Run, Finding)],
+            Self::HasRemediation => &[(Run, Remediation)],
+            Self::HasVerification => &[(Run, Verification)],
+            Self::Violates => &[(Finding, Invariant)],
+            Self::Validates => &[(Verification, Remediation)],
+            Self::ResultedIn => &[(Run, Outcome)],
         }
     }
 }

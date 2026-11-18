@@ -17,7 +17,7 @@ use rui::protocol::{
     ProtocolVersion, Record, RecordBody, RecordData, RecordKind, Relation, RevisionRef, State,
     VerificationScope,
 };
-use rui::sync::{NormalizeError, WireBatch, normalize};
+use rui::sync::{NormalizeError, StoredIndex, WireBatch, normalize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -1152,4 +1152,333 @@ fn normalize_error_is_a_std_error() {
     let display = err.to_string();
     assert!(!display.is_empty());
     let _: &dyn std::error::Error = &err;
+}
+
+fn stored_identity(source_id: &str, revision: &str) -> rui::model::SourceIdentity {
+    rui::model::SourceIdentity {
+        installation: rui::model::InstallationId("inst".into()),
+        epoch: rui::model::StoreEpoch("epoch".into()),
+        source_id: rui::model::SourceId(source_id.into()),
+        revision: rui::model::Revision(revision.into()),
+        revision_seq: 1,
+    }
+}
+
+/// A delta-style page whose ExecutionHasRepair link endpoints live in
+/// retained history rather than the page itself.
+fn delta_page() -> ExportPage {
+    let mut page = synthetic_batch();
+    page.entities.clear();
+    page.links = vec![record(
+        1,
+        "work-m",
+        "exec-repair-s",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::ExecutionHasRepair,
+            from: rev("exec-stored", "r1"),
+            to: rev("repair-stored", "r1"),
+        },
+    )];
+    page
+}
+
+#[test]
+fn stored_node_revisions_resolve_link_endpoints() {
+    // A delta page whose link endpoints live in retained history resolves
+    // against the stored index instead of dangling (plan §7). The emitted
+    // edge references the already-stored node IDs.
+    let exec_id = stored_identity("exec-stored", "r1").node_id();
+    let repair_id = stored_identity("repair-stored", "r1").node_id();
+    let mut index = StoredIndex::default();
+    index
+        .nodes
+        .insert(("exec-stored".into(), "r1".into()), exec_id.clone());
+    index
+        .nodes
+        .insert(("repair-stored".into(), "r1".into()), repair_id.clone());
+
+    let batch = normalize(&WireBatch::new(&[delta_page()]).stored(&index)).unwrap();
+    let edges = edges_of(&batch, "exec-repair-s");
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].kind, EdgeKind::HasRemediation);
+    assert_eq!(edges[0].from, exec_id);
+    assert_eq!(edges[0].to, repair_id);
+}
+
+#[test]
+fn unstored_delta_endpoints_remain_dangling() {
+    // Without a stored index the same delta link is undeclared dangling.
+    assert!(matches!(
+        normalize(&WireBatch::new(&[delta_page()])),
+        Err(NormalizeError::DanglingEndpoint { .. })
+    ));
+}
+
+#[test]
+fn stored_non_node_endpoint_is_rejected() {
+    // A revision the store holds that is not a node still reports
+    // NonNodeEndpoint — a link cannot target a stored work or link.
+    let mut page = synthetic_batch();
+    page.links.push(record(
+        5,
+        "work-m",
+        "exec-work-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::ExecutionHasRepair,
+            from: rev("exec-m", "r1"),
+            to: rev("work-stored", "r1"),
+        },
+    ));
+    let mut index = StoredIndex::default();
+    index.non_nodes.insert(("work-stored".into(), "r1".into()));
+    assert!(matches!(
+        normalize(&WireBatch::new(&[page]).stored(&index)),
+        Err(NormalizeError::NonNodeEndpoint { .. })
+    ));
+}
+
+#[test]
+fn stored_container_cannot_receive_attachments() {
+    // An invocation whose execution lives in stored history cannot be
+    // folded into a run node of this batch — it is coverage, not a drop.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "invoke-s",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-s".into(),
+                execution: rev("exec-stored", "r1"),
+                process_attempt_id: "invoke-s".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    let mut index = StoredIndex::default();
+    index.nodes.insert(
+        ("exec-stored".into(), "r1".into()),
+        stored_identity("exec-stored", "r1").node_id(),
+    );
+    let batch = normalize(&WireBatch::new(&[page]).stored(&index)).unwrap();
+    let c = batch
+        .coverage
+        .iter()
+        .find(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "invoke-s"
+                )
+        })
+        .expect("coverage for the stored-container invocation");
+    assert!(c.reason.contains("stored history"));
+}
+
+#[test]
+fn wrong_kind_link_endpoint_is_rejected() {
+    // A link asserting exec→finding as execution_has_repair: the `to`
+    // node is a finding, not a remediation — wrong kind, not silently
+    // emitted as an ill-typed edge.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "finding-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-x".into(),
+                source_finding_key: "key-x".into(),
+                round: rev("round-x", "r1"),
+                reviewed_head: None,
+                body: None,
+                disposition: protocol::Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "exec-finding-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::ExecutionHasRepair,
+            from: rev("exec-m", "r1"),
+            to: rev("finding-x", "r1"),
+        },
+    ));
+    let err = normalize(&WireBatch::new(&[page])).unwrap_err();
+    match err {
+        NormalizeError::WrongKindEndpoint { record, endpoint } => {
+            assert_eq!(record.source_id.as_str(), "exec-finding-x");
+            assert_eq!(endpoint.source_id.as_str(), "finding-x");
+        }
+        other => panic!("expected WrongKindEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn round_container_to_non_run_node_is_rejected() {
+    // The round's execution resolves to an emitted requirement node — a
+    // node, but not a run. The error names the execution ref that
+    // resolved wrong, not the round.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "req-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Requirement {
+                requirement_id: "req-x".into(),
+                text: None,
+                category: None,
+                provenance: protocol::Provenance::Dispatch,
+                source_revision: None,
+            },
+        },
+    ));
+    page.entities.push(record(
+        6,
+        "work-m",
+        "round-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::ReviewRound {
+                round_id: "round-x".into(),
+                execution: rev("req-x", "r1"),
+                change_id: "chg-x".into(),
+                reviewed_head: None,
+                completeness: protocol::Completeness::Complete,
+                observation_id: None,
+            },
+        },
+    ));
+    page.entities.push(record(
+        7,
+        "work-m",
+        "finding-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-x".into(),
+                source_finding_key: "key-x".into(),
+                round: rev("round-x", "r1"),
+                reviewed_head: None,
+                body: None,
+                disposition: protocol::Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+        },
+    ));
+    page.links.push(record(
+        8,
+        "work-m",
+        "round-finding-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RoundHasFinding,
+            from: rev("round-x", "r1"),
+            to: rev("finding-x", "r1"),
+        },
+    ));
+    let err = normalize(&WireBatch::new(&[page])).unwrap_err();
+    match err {
+        NormalizeError::WrongKindEndpoint { record, endpoint } => {
+            assert_eq!(record.source_id.as_str(), "round-finding-x");
+            assert_eq!(endpoint.source_id.as_str(), "req-x");
+        }
+        other => panic!("expected WrongKindEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn derived_has_verification_rejects_non_run_execution() {
+    // The verification link's endpoints are well-formed, but the repair's
+    // embedded execution resolves to a requirement node — the derived
+    // Run→Verification edge would be ill-typed, so the link is rejected.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "req-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Requirement {
+                requirement_id: "req-x".into(),
+                text: None,
+                category: None,
+                provenance: protocol::Provenance::Dispatch,
+                source_revision: None,
+            },
+        },
+    ));
+    // Repair r2: identical binding data but its execution points at the
+    // requirement node instead of a run.
+    page.entities.push(record(
+        6,
+        "work-m",
+        "repair-m",
+        "r2",
+        2,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::RepairAttempt {
+                attempt_id: "repair-m".into(),
+                execution: rev("req-x", "r1"),
+                round: None,
+                target_head: Some("h0".into()),
+                result_head: Some("h1".into()),
+                state: State::Failed,
+                sequence: Some(2),
+            },
+        },
+    ));
+    page.links.push(record(
+        7,
+        "work-m",
+        "tests-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::VerificationTestsRepair,
+            from: rev("check-m", "r1"),
+            to: rev("repair-m", "r2"),
+        },
+    ));
+    let err = normalize(&WireBatch::new(&[page])).unwrap_err();
+    match err {
+        NormalizeError::WrongKindEndpoint { endpoint, .. } => {
+            assert_eq!(endpoint.source_id.as_str(), "req-x");
+        }
+        other => panic!("expected WrongKindEndpoint, got {other:?}"),
+    }
 }

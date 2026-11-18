@@ -11,10 +11,26 @@ use crate::protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Revisions already held by the local store from earlier syncs. Delta
+/// pages reference retained history that is not re-emitted; these entries
+/// let endpoints resolve to previously stored nodes (plan §7) without
+/// fabricating them.
+#[derive(Debug, Default)]
+pub struct StoredIndex {
+    /// Revisions stored as domain nodes, keyed by (source_id, revision).
+    pub nodes: BTreeMap<(String, String), NodeId>,
+    /// Revisions the store holds that are not domain nodes (works,
+    /// invocations, rounds, links) — existence checks only.
+    pub non_nodes: BTreeSet<(String, String)>,
+}
+
 /// A verified export batch plus the time it was fetched (`envelope.as_of`).
 pub struct WireBatch<'a> {
     pub pages: &'a [ExportPage],
     pub fetched_at: Option<i64>,
+    /// Revisions already in the local store; delta endpoints may resolve
+    /// into them. `None` on a first sync.
+    pub stored: Option<&'a StoredIndex>,
 }
 
 impl<'a> WireBatch<'a> {
@@ -22,11 +38,17 @@ impl<'a> WireBatch<'a> {
         Self {
             pages,
             fetched_at: None,
+            stored: None,
         }
     }
 
     pub fn fetched_at(mut self, fetched_at: Option<i64>) -> Self {
         self.fetched_at = fetched_at;
+        self
+    }
+
+    pub fn stored(mut self, index: &'a StoredIndex) -> Self {
+        self.stored = Some(index);
         self
     }
 }
@@ -54,6 +76,12 @@ pub enum NormalizeError {
         record: SourceRevision,
         endpoint: SourceRevision,
     },
+    /// The endpoint resolves to a domain node of the wrong kind for this
+    /// relation (e.g. a verification link emitted as targeting a finding).
+    WrongKindEndpoint {
+        record: SourceRevision,
+        endpoint: SourceRevision,
+    },
 }
 
 impl std::fmt::Display for NormalizeError {
@@ -72,6 +100,11 @@ impl std::fmt::Display for NormalizeError {
             Self::NonNodeEndpoint { record, endpoint } => write!(
                 f,
                 "record {}/{} endpoint {}/{} is emitted but not a domain node",
+                record.source_id, record.revision, endpoint.source_id, endpoint.revision
+            ),
+            Self::WrongKindEndpoint { record, endpoint } => write!(
+                f,
+                "record {}/{} endpoint {}/{} is a node of the wrong kind for this relation",
                 record.source_id, record.revision, endpoint.source_id, endpoint.revision
             ),
         }
@@ -94,6 +127,9 @@ type RecordKey = (String, String);
 enum Resolution {
     /// Emitted entity revision that maps to a domain node.
     Node(NodeId),
+    /// Revision held by the local store as a domain node from an earlier
+    /// sync — a valid edge endpoint whose kind is unknown locally.
+    Stored(NodeId),
     /// Declared absent by a source gap — the edge stays out of the graph.
     CoveredByGap,
     /// Neither emitted nor declared: invalid.
@@ -326,10 +362,13 @@ fn source_revision(r: &protocol::RevisionRef) -> SourceRevision {
 /// Normalize a verified wire batch into domain nodes, edges and coverage.
 ///
 /// `batch.pages` must have passed `validate_page_sequence` and share one
-/// snapshot. Endpoint revisions resolve against the whole batch; endpoints
-/// that resolve only through a declared gap produce no edge, undeclared
-/// dangling endpoints are rejected, and emitted-but-non-node endpoints or
-/// containers are rejected as `NonNodeEndpoint`.
+/// snapshot. Endpoint revisions resolve against the whole batch plus
+/// `batch.stored` (revisions held by the local store from earlier syncs —
+/// required for delta pages, plan §7). Endpoints that resolve only through
+/// a declared gap produce no edge, undeclared dangling endpoints are
+/// rejected, emitted-but-non-node endpoints or containers are rejected as
+/// `NonNodeEndpoint`, and endpoints resolving to a node of the wrong kind
+/// for the relation are rejected as `WrongKindEndpoint`.
 pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     let first = batch.pages.first().ok_or(NormalizeError::EmptyBatch)?;
     for page in batch.pages {
@@ -510,21 +549,38 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         }
     }
 
-    // Resolve a revision ref to a domain node exactly as pass 1 emitted it:
-    // emitted node revisions (including retracted ones) resolve; emitted
-    // non-node records report NonNode; declared gaps cover; anything else
-    // dangles.
+    // Resolve a revision ref exactly as pass 1 or an earlier sync recorded
+    // it: emitted node revisions (including retracted ones) resolve;
+    // stored node revisions resolve; emitted/stored non-node records
+    // report NonNode; declared gaps cover; anything else dangles.
     let resolve = |r: &protocol::RevisionRef| -> Resolution {
         let key = (r.source_id.clone(), r.revision.clone());
         if let Some(id) = node_ids.get(&key) {
-            Resolution::Node(id.clone())
-        } else if bodies.contains_key(&key) {
-            Resolution::NotANode
-        } else if declared.contains(&key) {
+            return Resolution::Node(id.clone());
+        }
+        if bodies.contains_key(&key) {
+            return Resolution::NotANode;
+        }
+        if let Some(stored) = batch.stored {
+            if let Some(id) = stored.nodes.get(&key) {
+                return Resolution::Stored(id.clone());
+            }
+            if stored.non_nodes.contains(&key) {
+                return Resolution::NotANode;
+            }
+        }
+        if declared.contains(&key) {
             Resolution::CoveredByGap
         } else {
             Resolution::Dangling
         }
+    };
+    // Existence for endpoints that need not be nodes: emitted, declared
+    // absent, or already held by the store.
+    let stored_has = |key: &RecordKey| -> bool {
+        batch
+            .stored
+            .is_some_and(|s| s.nodes.contains_key(key) || s.non_nodes.contains(key))
     };
 
     // Fold invocations and rounds into their run. A container outside the
@@ -552,6 +608,17 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     }),
                 }
             }
+            // The container lives in stored history; the run node is not
+            // in this batch, so the attachment cannot be written here.
+            Resolution::Stored(_) => coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: iref.source_id,
+                    revision: iref.revision,
+                },
+                reason: "Invocation's execution is in stored history.".into(),
+            }),
             Resolution::CoveredByGap => coverage.push(Coverage {
                 class: EvidenceClass::Relation,
                 code: CoverageCode::UnplaceableRelation,
@@ -597,6 +664,17 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     }),
                 }
             }
+            // The container lives in stored history; the run node is not
+            // in this batch, so the attachment cannot be written here.
+            Resolution::Stored(_) => coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: rref.source_id,
+                    revision: rref.revision,
+                },
+                reason: "Review round's execution is in stored history.".into(),
+            }),
             Resolution::CoveredByGap => coverage.push(Coverage {
                 class: EvidenceClass::Relation,
                 code: CoverageCode::UnplaceableRelation,
@@ -693,8 +771,38 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 });
             }
             (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => return Ok(()),
-            (Resolution::Node(f), Resolution::Node(t)) => (f, t),
+            (
+                Resolution::Node(f) | Resolution::Stored(f),
+                Resolution::Node(t) | Resolution::Stored(t),
+            ) => (f, t),
         };
+        // Enforce the closed edge set's endpoint kinds. Only locally
+        // emitted nodes carry a known kind; retracted and stored nodes
+        // are accepted for any relation because their kind cannot be
+        // verified here.
+        let kind_of = |id: &NodeId| -> Option<NodeKind> {
+            nodes
+                .iter()
+                .find(|n| n.id == *id)
+                .and_then(|n| n.data.kind())
+        };
+        let expected = kind.expected_endpoints();
+        let from_kind = kind_of(&from);
+        let to_kind = kind_of(&to);
+        let matches = expected
+            .iter()
+            .any(|(f, t)| from_kind.is_none_or(|k| k == *f) && to_kind.is_none_or(|k| k == *t));
+        if !matches {
+            let endpoint = if from_kind.is_some_and(|k| expected.iter().all(|(f, _)| k != *f)) {
+                from_ref
+            } else {
+                to_ref
+            };
+            return Err(NormalizeError::WrongKindEndpoint {
+                record: link_rev(),
+                endpoint: source_revision(endpoint),
+            });
+        }
         let id = prov.identity.edge_id(kind, &from, &to);
         edges.push(Edge {
             id,
@@ -750,7 +858,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             // endpoints still must exist in the batch or be declared absent.
             let exists = |r: &protocol::RevisionRef| -> Result<(), NormalizeError> {
                 let key = (r.source_id.clone(), r.revision.clone());
-                if bodies.contains_key(&key) || declared.contains(&key) {
+                if bodies.contains_key(&key) || declared.contains(&key) || stored_has(&key) {
                     Ok(())
                 } else {
                     Err(NormalizeError::DanglingEndpoint {
@@ -778,7 +886,10 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         EdgeKind::MustPreserve
                     };
                     let work_key = (from.source_id.clone(), from.revision.clone());
-                    if !bodies.contains_key(&work_key) && !declared.contains(&work_key) {
+                    if !bodies.contains_key(&work_key)
+                        && !declared.contains(&work_key)
+                        && !stored_has(&work_key)
+                    {
                         return Err(NormalizeError::DanglingEndpoint {
                             record: SourceRevision {
                                 source_id: prov.identity.source_id.clone(),
@@ -855,6 +966,16 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 state.clone(),
                             )?;
                         }
+                    } else if stored_has(&work_key) {
+                        // The work revision is held by the store but its
+                        // runs are not indexed in this batch, so no run
+                        // here can place the relation.
+                        unplaceable(
+                            &mut coverage,
+                            &prov,
+                            CoverageCode::UnplaceableRelation,
+                            "The relation's work is in stored history.",
+                        );
                     }
                 }
                 Relation::RoundHasFinding | Relation::RoundHasRepair => {
@@ -888,7 +1009,16 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         _ => {}
                     }
-                    emit(&mut edges, prov, kind, from, to, run, resolve(to), state)?;
+                    emit(
+                        &mut edges,
+                        prov,
+                        kind,
+                        &resolved_ref,
+                        to,
+                        run,
+                        resolve(to),
+                        state,
+                    )?;
                 }
                 Relation::ExecutionHasRepair => {
                     emit(
@@ -984,7 +1114,10 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => {
                             continue;
                         }
-                        (Resolution::Node(_), Resolution::Node(_)) => {}
+                        (
+                            Resolution::Node(_) | Resolution::Stored(_),
+                            Resolution::Node(_) | Resolution::Stored(_),
+                        ) => {}
                     }
                     // Run→Verification via the remediation's execution —
                     // every hop is source-asserted and independent of the
