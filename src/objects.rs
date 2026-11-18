@@ -39,14 +39,7 @@ pub fn store_artifact(
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let write_tmp = |bytes: &[u8]| -> Result<PathBuf, RuiError> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| store_err("create", &tmp, e))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| store_err("write", &tmp, e))?;
+        write_temp(&tmp, bytes, |file, bytes| file.write_all(bytes))?;
         Ok(tmp.clone())
     };
 
@@ -105,6 +98,30 @@ pub fn store_artifact(
         let _ = dir.sync_all();
     }
     Ok(target)
+}
+
+/// Create `path`, run `writer`, then fsync it. The temp file this call
+/// created is removed if writing or syncing fails; a create failure
+/// deletes nothing because no file was created here.
+fn write_temp(
+    path: &Path,
+    bytes: &[u8],
+    writer: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), RuiError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| store_err("create", path, e))?;
+    let result = writer(&mut file, bytes).and_then(|()| file.sync_all());
+    drop(file);
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            Err(store_err("write", path, e))
+        }
+    }
 }
 
 fn store_err(op: &str, path: &Path, e: std::io::Error) -> RuiError {
@@ -211,5 +228,43 @@ mod tests {
         let descriptor = descriptor_for(bytes);
         store_artifact(&objects, &tmp, &descriptor, bytes).unwrap();
         assert_eq!(fs::read(objects.join(&descriptor.sha256)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn write_failure_removes_the_temp_file_it_created() {
+        let (_dir, _objects, tmp) = dirs();
+        let path = tmp.join("artifact-injected.tmp");
+        let err = write_temp(&path, b"payload", |file, _| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 4, "a write failure is a store fault");
+        assert!(!path.exists(), "the temp file is removed");
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "tmp is empty");
+    }
+
+    #[test]
+    fn create_failure_in_a_missing_tmp_dir_is_a_store_error() {
+        let (_dir, _objects, tmp) = dirs();
+        let missing = tmp.join("missing");
+        let path = missing.join("artifact-injected.tmp");
+        let err = write_temp(&path, b"payload", |file, bytes| file.write_all(bytes)).unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(!path.exists(), "a create failure deletes nothing");
+    }
+
+    #[test]
+    fn create_failure_does_not_delete_a_pre_existing_file() {
+        let (_dir, _objects, tmp) = dirs();
+        let path = tmp.join("artifact-orphan.tmp");
+        fs::write(&path, b"orphan").unwrap();
+        let err = write_temp(&path, b"payload", |file, bytes| file.write_all(bytes)).unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"orphan",
+            "a file this call did not create is never removed"
+        );
     }
 }

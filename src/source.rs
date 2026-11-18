@@ -8,13 +8,15 @@
 //!
 //! Error classification is deliberately two-level: a well-formed error
 //! envelope surfaces as [`SourceError::Protocol`] carrying the producer's
-//! structured reason; undecodable output, transport failure and timeouts
-//! surface separately. The sync engine (s4) maps reason codes to exit
-//! classes per `docs/source-contract.md`.
+//! structured reason; a response that fails envelope decode or wire
+//! validation surfaces as [`SourceError::Invalid`] carrying the typed
+//! [`ValidationError`]; transport failure and timeouts surface separately.
+//! The sync engine (s4) maps reason codes and wire errors to exit classes
+//! per `docs/source-contract.md`.
 
 use crate::output::RuiError;
 use crate::protocol::{
-    ArtifactRequest, ErrorCode, ExportPage, ExportRequest, ProtocolError,
+    ArtifactRequest, ErrorCode, ExportPage, ExportRequest, ProtocolError, ValidationError,
     decode_and_validate_export, decode_artifact_envelope,
 };
 use std::collections::{HashMap, VecDeque};
@@ -39,8 +41,10 @@ pub enum SourceError {
     /// producer's structured code (`checkpoint_expired`, `digest_mismatch`,
     /// ...). Reason-code → exit-class mapping is the sync engine's job.
     Protocol(ProtocolError),
-    /// Response bytes failed envelope decode or wire validation.
-    Malformed(String),
+    /// Response bytes failed envelope decode or wire validation. The
+    /// typed error survives to classification so the contract's exit
+    /// class is applied instead of collapsing every rejection to schema.
+    Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
     /// The per-call deadline was exceeded.
@@ -59,10 +63,45 @@ impl SourceError {
     pub fn to_rui_error(&self) -> RuiError {
         match self {
             Self::Protocol(reason) => classify_reason(reason),
-            Self::Malformed(msg) => RuiError::schema(format!("malformed source response: {msg}")),
+            Self::Invalid(error) => classify_validation(error),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
             Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
         }
+    }
+}
+
+/// Wire-validation error → `RuiError`, per the class-A table in
+/// `docs/source-contract.md`.
+fn classify_validation(error: &ValidationError) -> RuiError {
+    let detail = format!("source response failed wire validation: {error}");
+    match error {
+        // RM-6: record body digest vs body_json is an integrity conflict.
+        ValidationError::BodyDigest => RuiError::hash_mismatch(detail),
+        // RM-12: fetched artifact bytes fail SHA-256 verification.
+        ValidationError::ArtifactDigest => RuiError::hash_mismatch(detail),
+        // RM-7: same identity with two revisions is an identity conflict.
+        ValidationError::ArtifactIdentityMismatch => RuiError::conflict(detail),
+        // RM-11: an available descriptor the source could not serve.
+        ValidationError::ArtifactUnavailable => RuiError::source_unavailable(detail),
+        // RM-10: the 8 MiB artifact cap is contractual.
+        ValidationError::ArtifactTooLarge => RuiError::schema(detail),
+        // RM-10: fetched byte count vs declared byte_length is a bound.
+        ValidationError::ArtifactLength => RuiError::schema(detail),
+        // RM-5: malformed envelope, unknown major version, schema
+        // violation, body identity mismatch, non-identical descriptors.
+        ValidationError::UnsupportedProtocol
+        | ValidationError::InvalidJson
+        | ValidationError::InvalidRequest
+        | ValidationError::InvalidField
+        | ValidationError::PageSize
+        | ValidationError::PageTokens
+        | ValidationError::Watermark
+        | ValidationError::Ordering
+        | ValidationError::DuplicateRevision
+        | ValidationError::BodyIdentity
+        | ValidationError::RecordKindMismatch => RuiError::schema(detail),
+        // RM-8: an undeclared dangling endpoint is a malformed export.
+        ValidationError::UnresolvedEndpoint => RuiError::schema(detail),
     }
 }
 
@@ -220,8 +259,8 @@ impl EvidenceSource for FixtureSource {
                 "fixture replay: request differs from the recorded doc (cursor chaining broken?)"
             );
         }
-        let envelope = decode_and_validate_export(&doc.envelope, request)
-            .map_err(|e| SourceError::Malformed(format!("{e:?}")))?;
+        let envelope =
+            decode_and_validate_export(&doc.envelope, request).map_err(SourceError::Invalid)?;
         match envelope.status {
             crate::protocol::QueryStatus::Accepted => Ok(FetchedPage {
                 raw: doc.envelope,
@@ -244,21 +283,20 @@ impl EvidenceSource for FixtureSource {
                 "fixture replay: artifact request differs from the recorded doc"
             );
         }
-        let envelope = decode_artifact_envelope(&doc.envelope)
-            .map_err(|e| SourceError::Malformed(format!("{e:?}")))?;
+        let envelope = decode_artifact_envelope(&doc.envelope).map_err(SourceError::Invalid)?;
         match envelope.status {
             crate::protocol::QueryStatus::Error => Err(SourceError::Protocol(
                 envelope.reason.expect("error envelope carries a reason"),
             )),
             crate::protocol::QueryStatus::Accepted => {
                 let result = envelope.result.expect("accepted envelope carries a result");
-                if result.descriptor.artifact_id != request.artifact_id
-                    || result.descriptor.sha256 != request.sha256
-                {
-                    return Err(SourceError::Malformed(format!(
-                        "fixture artifact {:?} does not match the request",
-                        result.descriptor.artifact_id
-                    )));
+                if result.descriptor.artifact_id != request.artifact_id {
+                    return Err(SourceError::Invalid(
+                        ValidationError::ArtifactIdentityMismatch,
+                    ));
+                }
+                if result.descriptor.sha256 != request.sha256 {
+                    return Err(SourceError::Invalid(ValidationError::ArtifactDigest));
                 }
                 Ok(doc.payload.clone())
             }
@@ -270,6 +308,7 @@ impl EvidenceSource for FixtureSource {
 mod tests {
     use super::*;
     use crate::protocol::{ErrorCode, ProtocolVersion};
+    use serde_json::json;
     use std::path::Path;
 
     fn fixture_dir() -> std::path::PathBuf {
@@ -294,6 +333,46 @@ mod tests {
         source.push_export_doc(doc("populated/export-page-01.json"));
         source.push_export_doc(doc("populated/export-page-02.json"));
         source
+    }
+
+    /// Replay one populated page with `mutate` applied to its decoded
+    /// page object, keeping the recorded request intact.
+    fn export_with_page(
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<FetchedPage, SourceError> {
+        let mut doc_value: serde_json::Value =
+            serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+        mutate(
+            doc_value
+                .get_mut("envelope")
+                .unwrap()
+                .get_mut("result")
+                .unwrap(),
+        );
+        let request: ExportRequest = serde_json::from_value(doc_value["request"].clone()).unwrap();
+        let mut source = FixtureSource::new();
+        source.push_export_doc(serde_json::to_vec(&doc_value).unwrap());
+        source.export_page(&request)
+    }
+
+    /// Register the fixture artifact receipt after `mutate`, keeping the
+    /// recorded request intact so a case can diverge only the response.
+    fn artifact_with(
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) -> (FixtureSource, ArtifactRequest) {
+        let mut doc_value: serde_json::Value =
+            serde_json::from_slice(&doc("artifacts/fetch-observations.json")).unwrap();
+        mutate(&mut doc_value);
+        let request: ArtifactRequest =
+            serde_json::from_value(doc_value["request"].clone()).unwrap();
+        let payload = std::fs::read(fixture_dir().join("artifacts/observations.json")).unwrap();
+        let mut source = FixtureSource::new();
+        source.push_artifact(
+            request.artifact_id.clone(),
+            serde_json::to_vec(&doc_value).unwrap(),
+            payload,
+        );
+        (source, request)
     }
 
     #[test]
@@ -453,14 +532,219 @@ mod tests {
     }
 
     #[test]
-    fn to_rui_error_maps_non_protocol_variants() {
+    fn to_rui_error_maps_every_validation_error_per_source_contract() {
+        // The class-A table in docs/source-contract.md. The exhaustive
+        // match in classify_validation makes a new variant a compile
+        // error; this table makes a wrong class a test failure.
+        for (error, exit) in [
+            (ValidationError::BodyDigest, 5),               // RM-6
+            (ValidationError::ArtifactDigest, 5),           // RM-12
+            (ValidationError::ArtifactIdentityMismatch, 5), // RM-7
+            (ValidationError::ArtifactUnavailable, 3),      // RM-11
+            (ValidationError::ArtifactTooLarge, 2),         // RM-10
+            (ValidationError::ArtifactLength, 2),           // RM-10
+            (ValidationError::UnsupportedProtocol, 2),      // RM-5
+            (ValidationError::InvalidJson, 2),              // RM-5
+            (ValidationError::InvalidRequest, 2),           // RM-5
+            (ValidationError::InvalidField, 2),             // RM-5
+            (ValidationError::PageSize, 2),                 // RM-5
+            (ValidationError::PageTokens, 2),               // RM-5
+            (ValidationError::Watermark, 2),                // RM-5
+            (ValidationError::Ordering, 2),                 // RM-5
+            (ValidationError::DuplicateRevision, 2),        // RM-5
+            (ValidationError::BodyIdentity, 2),             // RM-5
+            (ValidationError::RecordKindMismatch, 2),       // RM-5
+            (ValidationError::UnresolvedEndpoint, 2),       // RM-8
+        ] {
+            let err = SourceError::Invalid(error);
+            assert_eq!(err.to_rui_error().exit_code(), exit, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn to_rui_error_maps_transport_variants() {
         for (err, exit) in [
-            (SourceError::Malformed("x".to_string()), 2),
             (SourceError::Unavailable("x".to_string()), 3),
             (SourceError::Timeout("x".to_string()), 3),
         ] {
             assert_eq!(err.to_rui_error().exit_code(), exit, "{err:?}");
         }
+    }
+
+    #[test]
+    fn tampered_body_fixture_is_a_digest_conflict() {
+        // Today's bug: this used to collapse into schema (exit 2).
+        let mut source = FixtureSource::new();
+        source.push_export_doc(doc("errors/tampered-body.json"));
+        let request = ExportRequest {
+            protocol_version: ProtocolVersion::V1,
+            after: None,
+            cursor: Some("cursor-page-2".to_string()),
+            limit: 100,
+        };
+        let err = source.export_page(&request).unwrap_err();
+        assert!(
+            matches!(&err, SourceError::Invalid(ValidationError::BodyDigest)),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 5);
+    }
+
+    #[test]
+    fn unknown_version_bare_page_is_schema() {
+        let error = crate::protocol::decode_page(&doc("errors/unknown-version.json")).unwrap_err();
+        assert_eq!(error, ValidationError::UnsupportedProtocol);
+        assert_eq!(SourceError::Invalid(error).to_rui_error().exit_code(), 2);
+    }
+
+    #[test]
+    fn conflicting_revision_on_one_page_is_a_conflict() {
+        // RM-7: same (source_id, revision_seq) with two revisions.
+        let err = export_with_page(|page| {
+            page["artifacts"] = json!([]);
+            page["links"] = json!([]);
+            page["gaps"] = json!([]);
+            let first = page["entities"][0].clone();
+            let mut second = first.clone();
+            second["revision"] = json!("r2");
+            second["change_seq"] = json!(first["change_seq"].as_u64().unwrap() + 1);
+            page["entities"] = json!([first, second]);
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                SourceError::Invalid(ValidationError::ArtifactIdentityMismatch)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 5);
+    }
+
+    #[test]
+    fn descriptor_field_violations_stay_schema_class() {
+        let blank = export_with_page(|page| {
+            page["artifacts"][0]["artifact_id"] = json!(" ");
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&blank, SourceError::Invalid(ValidationError::InvalidField)),
+            "{blank:?}"
+        );
+        assert_eq!(blank.to_rui_error().exit_code(), 2);
+
+        let non_hex = export_with_page(|page| {
+            page["artifacts"][0]["sha256"] = serde_json::Value::String("zz".repeat(32));
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &non_hex,
+                SourceError::Invalid(ValidationError::InvalidField)
+            ),
+            "{non_hex:?}"
+        );
+        assert_eq!(non_hex.to_rui_error().exit_code(), 2);
+
+        let foreign = export_with_page(|page| {
+            page["artifacts"][0]["identity"]["installation_id"] = json!("other-inst");
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &foreign,
+                SourceError::Invalid(ValidationError::InvalidField)
+            ),
+            "{foreign:?}"
+        );
+        assert_eq!(foreign.to_rui_error().exit_code(), 2);
+    }
+
+    #[test]
+    fn artifact_receipt_failures_keep_contract_classes() {
+        let (mut source, request) = artifact_with(|doc| {
+            doc["envelope"]["result"]["descriptor"]["artifact_id"] = json!("other");
+        });
+        let err = source.fetch_artifact(&request).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                SourceError::Invalid(ValidationError::ArtifactIdentityMismatch)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 5);
+
+        let (mut source, request) = artifact_with(|doc| {
+            doc["envelope"]["result"]["descriptor"]["sha256"] =
+                serde_json::Value::String("0".repeat(64));
+        });
+        let err = source.fetch_artifact(&request).unwrap_err();
+        assert!(
+            matches!(&err, SourceError::Invalid(ValidationError::ArtifactDigest)),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 5);
+
+        let (mut source, request) = artifact_with(|doc| {
+            doc["envelope"]["result"]["descriptor"]["availability"] = json!("unavailable");
+        });
+        let err = source.fetch_artifact(&request).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                SourceError::Invalid(ValidationError::ArtifactUnavailable)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 3);
+
+        let (mut source, request) = artifact_with(|doc| {
+            doc["envelope"]["result"]["bytes_written"] = json!(4103);
+        });
+        let err = source.fetch_artifact(&request).unwrap_err();
+        assert!(
+            matches!(&err, SourceError::Invalid(ValidationError::ArtifactLength)),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 2);
+
+        let (mut source, request) = artifact_with(|doc| {
+            doc["envelope"]["result"]["descriptor"]["byte_length"] =
+                json!(crate::protocol::MAX_ARTIFACT_BYTES as u64 + 1);
+        });
+        let err = source.fetch_artifact(&request).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                SourceError::Invalid(ValidationError::ArtifactTooLarge)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.to_rui_error().exit_code(), 2);
+    }
+
+    #[test]
+    fn zero_byte_artifact_is_accepted_only_when_its_digest_verifies() {
+        let empty = Vec::new();
+        let digest = crate::protocol::sha256(&empty);
+        let mut doc_value: serde_json::Value =
+            serde_json::from_slice(&doc("artifacts/fetch-observations.json")).unwrap();
+        doc_value["envelope"]["result"]["descriptor"]["sha256"] = json!(digest);
+        doc_value["envelope"]["result"]["descriptor"]["byte_length"] = json!(0);
+        doc_value["envelope"]["result"]["bytes_written"] = json!(0);
+        doc_value["request"]["sha256"] = json!(digest);
+        let request: ArtifactRequest =
+            serde_json::from_value(doc_value["request"].clone()).unwrap();
+        let mut source = FixtureSource::new();
+        source.push_artifact(
+            request.artifact_id.clone(),
+            serde_json::to_vec(&doc_value).unwrap(),
+            empty.clone(),
+        );
+        let bytes = source.fetch_artifact(&request).unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(crate::protocol::sha256(&bytes), request.sha256);
     }
 
     #[test]
