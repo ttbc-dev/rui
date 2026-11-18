@@ -954,7 +954,8 @@ fn round_link_from_unemitted_round_reports_the_round() {
         },
     ));
     match normalize(&WireBatch::new(&[page])) {
-        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+        Err(NormalizeError::DanglingEndpoint { record, endpoint }) => {
+            assert_eq!(record.source_id.as_str(), "round-link");
             assert_eq!(endpoint.source_id.as_str(), "round-x");
         }
         other => panic!("expected DanglingEndpoint, got {other:?}"),
@@ -1001,6 +1002,137 @@ fn round_link_from_non_node_is_rejected() {
         }
         other => panic!("expected NonNodeEndpoint, got {other:?}"),
     }
+}
+
+#[test]
+fn invocation_container_non_node_is_rejected() {
+    let mut page = synthetic_batch();
+    // invoke-a's execution field points at another invocation — emitted
+    // but not a run node.
+    for (seq, id, exec) in [(5, "invoke-a", "exec-m"), (6, "invoke-b", "invoke-a")] {
+        page.entities.push(record(
+            seq,
+            "work-m",
+            id,
+            "r1",
+            1,
+            RecordKind::Entity,
+            RecordData::Entity {
+                entity: EntityPayload::Invocation {
+                    invocation_id: id.into(),
+                    execution: rev(exec, "r1"),
+                    process_attempt_id: "p".into(),
+                    state: State::Passed,
+                },
+            },
+        ));
+    }
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::NonNodeEndpoint { record, endpoint }) => {
+            assert_eq!(record.source_id.as_str(), "invoke-b");
+            assert_eq!(endpoint.source_id.as_str(), "invoke-a");
+        }
+        other => panic!("expected NonNodeEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn container_resolving_to_non_run_node_is_coverage() {
+    let mut page = synthetic_batch();
+    // req-m is an emitted node (a requirement) but not a run: pointing an
+    // invocation's execution at it is coverage, not silent data loss.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "req-m",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Requirement {
+                requirement_id: "req-m".into(),
+                text: None,
+                category: None,
+                provenance: protocol::Provenance::Dispatch,
+                source_revision: None,
+            },
+        },
+    ));
+    page.entities.push(record(
+        6,
+        "work-m",
+        "invoke-b",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-b".into(),
+                execution: rev("req-m", "r1"),
+                process_attempt_id: "p".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    assert!(batch.coverage.iter().any(|c| {
+        c.code == CoverageCode::UnplaceableRelation
+            && matches!(
+                &c.scope,
+                CoverageScope::Revision { source_id, .. } if source_id.as_str() == "invoke-b"
+            )
+    }));
+}
+
+#[test]
+fn work_relation_from_non_work_is_coverage() {
+    let mut page = synthetic_batch();
+    // `from` is an emitted remediation — not a work revision: coverage
+    // with an accurate reason, not a hard error and not silent.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "req-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Requirement {
+                requirement_id: "req-x".into(),
+                text: None,
+                category: None,
+                provenance: protocol::Provenance::Dispatch,
+                source_revision: None,
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "work-req-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::WorkHasRequirement,
+            from: rev("repair-m", "r1"),
+            to: rev("req-x", "r1"),
+        },
+    ));
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    let c = batch
+        .coverage
+        .iter()
+        .find(|c| {
+            c.code == CoverageCode::UnplaceableRelation
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Revision { source_id, .. } if source_id.as_str() == "work-req-x"
+                )
+        })
+        .expect("unplaceable coverage for the malformed relation");
+    assert!(c.reason.contains("not a work revision"));
+    assert!(batch.edges.iter().all(|e| e.kind != EdgeKind::Addresses));
 }
 
 #[test]

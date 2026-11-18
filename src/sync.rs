@@ -44,14 +44,14 @@ pub enum NormalizeError {
     /// A source-asserted relation endpoint is neither emitted nor declared
     /// absent. Undeclared dangling references are invalid.
     DanglingEndpoint {
-        link: SourceRevision,
+        record: SourceRevision,
         endpoint: SourceRevision,
     },
     /// The endpoint revision was emitted but does not map to a domain node
     /// (e.g. a link pointing at a work or review round where a finding is
     /// expected).
     NonNodeEndpoint {
-        link: SourceRevision,
+        record: SourceRevision,
         endpoint: SourceRevision,
     },
 }
@@ -64,15 +64,15 @@ impl std::fmt::Display for NormalizeError {
             Self::InconsistentEpoch => f.write_str("pages disagree on store_epoch"),
             Self::InconsistentSnapshot => f.write_str("pages disagree on snapshot identity"),
             Self::Wire(e) => write!(f, "record body failed wire parse: {e}"),
-            Self::DanglingEndpoint { link, endpoint } => write!(
+            Self::DanglingEndpoint { record, endpoint } => write!(
                 f,
-                "relation {}/{} has an undeclared dangling endpoint {}/{}",
-                link.source_id, link.revision, endpoint.source_id, endpoint.revision
+                "record {}/{} references undeclared dangling endpoint {}/{}",
+                record.source_id, record.revision, endpoint.source_id, endpoint.revision
             ),
-            Self::NonNodeEndpoint { link, endpoint } => write!(
+            Self::NonNodeEndpoint { record, endpoint } => write!(
                 f,
-                "relation {}/{} endpoint {}/{} is emitted but not a domain node",
-                link.source_id, link.revision, endpoint.source_id, endpoint.revision
+                "record {}/{} endpoint {}/{} is emitted but not a domain node",
+                record.source_id, record.revision, endpoint.source_id, endpoint.revision
             ),
         }
     }
@@ -327,8 +327,9 @@ fn source_revision(r: &protocol::RevisionRef) -> SourceRevision {
 ///
 /// `batch.pages` must have passed `validate_page_sequence` and share one
 /// snapshot. Endpoint revisions resolve against the whole batch; endpoints
-/// that resolve only through a declared gap produce no edge, and undeclared
-/// dangling endpoints are rejected.
+/// that resolve only through a declared gap produce no edge, undeclared
+/// dangling endpoints are rejected, and emitted-but-non-node endpoints or
+/// containers are rejected as `NonNodeEndpoint`.
 pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     let first = batch.pages.first().ok_or(NormalizeError::EmptyBatch)?;
     for page in batch.pages {
@@ -532,12 +533,23 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     for (iref, exec_ref, invocation) in invocations {
         match resolve(&exec_ref) {
             Resolution::Node(run_id) => {
-                for node in &mut nodes {
-                    if node.id == run_id
-                        && let NodeData::Run(run) = &mut node.data
-                    {
-                        run.invocations.push(invocation.clone());
-                    }
+                match nodes.iter_mut().find(|n| n.id == run_id) {
+                    Some(Node {
+                        data: NodeData::Run(run),
+                        ..
+                    }) => run.invocations.push(invocation),
+                    // Resolved to a node of a different kind (e.g. a
+                    // retracted execution revision): coverage, never a
+                    // silent drop.
+                    _ => coverage.push(Coverage {
+                        class: EvidenceClass::Relation,
+                        code: CoverageCode::UnplaceableRelation,
+                        scope: CoverageScope::Revision {
+                            source_id: iref.source_id,
+                            revision: iref.revision,
+                        },
+                        reason: "Invocation's execution is not a run node.".into(),
+                    }),
                 }
             }
             Resolution::CoveredByGap => coverage.push(Coverage {
@@ -551,13 +563,13 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             }),
             Resolution::NotANode => {
                 return Err(NormalizeError::NonNodeEndpoint {
-                    link: iref,
+                    record: iref,
                     endpoint: source_revision(&exec_ref),
                 });
             }
             Resolution::Dangling => {
                 return Err(NormalizeError::DanglingEndpoint {
-                    link: iref,
+                    record: iref,
                     endpoint: source_revision(&exec_ref),
                 });
             }
@@ -566,12 +578,23 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     for (rref, exec_ref) in rounds {
         match resolve(&exec_ref) {
             Resolution::Node(run_id) => {
-                for node in &mut nodes {
-                    if node.id == run_id
-                        && let NodeData::Run(run) = &mut node.data
-                    {
-                        run.rounds.push(rref.clone());
-                    }
+                match nodes.iter_mut().find(|n| n.id == run_id) {
+                    Some(Node {
+                        data: NodeData::Run(run),
+                        ..
+                    }) => run.rounds.push(rref),
+                    // Resolved to a node of a different kind (e.g. a
+                    // retracted execution revision): coverage, never a
+                    // silent drop.
+                    _ => coverage.push(Coverage {
+                        class: EvidenceClass::Relation,
+                        code: CoverageCode::UnplaceableRelation,
+                        scope: CoverageScope::Revision {
+                            source_id: rref.source_id,
+                            revision: rref.revision,
+                        },
+                        reason: "Review round's execution is not a run node.".into(),
+                    }),
                 }
             }
             Resolution::CoveredByGap => coverage.push(Coverage {
@@ -585,13 +608,13 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             }),
             Resolution::NotANode => {
                 return Err(NormalizeError::NonNodeEndpoint {
-                    link: rref,
+                    record: rref,
                     endpoint: source_revision(&exec_ref),
                 });
             }
             Resolution::Dangling => {
                 return Err(NormalizeError::DanglingEndpoint {
-                    link: rref,
+                    record: rref,
                     endpoint: source_revision(&exec_ref),
                 });
             }
@@ -647,25 +670,25 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         let (from, to) = match (from, to) {
             (Resolution::Dangling, _) => {
                 return Err(NormalizeError::DanglingEndpoint {
-                    link: link_rev(),
+                    record: link_rev(),
                     endpoint: source_revision(from_ref),
                 });
             }
             (_, Resolution::Dangling) => {
                 return Err(NormalizeError::DanglingEndpoint {
-                    link: link_rev(),
+                    record: link_rev(),
                     endpoint: source_revision(to_ref),
                 });
             }
             (Resolution::NotANode, _) => {
                 return Err(NormalizeError::NonNodeEndpoint {
-                    link: link_rev(),
+                    record: link_rev(),
                     endpoint: source_revision(from_ref),
                 });
             }
             (_, Resolution::NotANode) => {
                 return Err(NormalizeError::NonNodeEndpoint {
-                    link: link_rev(),
+                    record: link_rev(),
                     endpoint: source_revision(to_ref),
                 });
             }
@@ -731,7 +754,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     Ok(())
                 } else {
                     Err(NormalizeError::DanglingEndpoint {
-                        link: SourceRevision {
+                        record: SourceRevision {
                             source_id: prov.identity.source_id.clone(),
                             revision: prov.identity.revision.clone(),
                         },
@@ -757,7 +780,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     let work_key = (from.source_id.clone(), from.revision.clone());
                     if !bodies.contains_key(&work_key) && !declared.contains(&work_key) {
                         return Err(NormalizeError::DanglingEndpoint {
-                            link: SourceRevision {
+                            record: SourceRevision {
                                 source_id: prov.identity.source_id.clone(),
                                 revision: prov.identity.revision.clone(),
                             },
@@ -771,7 +794,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     match &to_res {
                         Resolution::Dangling => {
                             return Err(NormalizeError::DanglingEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -780,7 +803,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         Resolution::NotANode => {
                             return Err(NormalizeError::NonNodeEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -847,7 +870,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     match &run {
                         Resolution::Dangling => {
                             return Err(NormalizeError::DanglingEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -856,7 +879,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         Resolution::NotANode => {
                             return Err(NormalizeError::NonNodeEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -924,7 +947,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     match (&from_res, &to_res) {
                         (Resolution::Dangling, _) => {
                             return Err(NormalizeError::DanglingEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -933,7 +956,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         (_, Resolution::Dangling) => {
                             return Err(NormalizeError::DanglingEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -942,7 +965,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         (Resolution::NotANode, _) => {
                             return Err(NormalizeError::NonNodeEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
@@ -951,7 +974,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         (_, Resolution::NotANode) => {
                             return Err(NormalizeError::NonNodeEndpoint {
-                                link: SourceRevision {
+                                record: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
                                     revision: prov.identity.revision.clone(),
                                 },
