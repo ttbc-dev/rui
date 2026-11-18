@@ -1,0 +1,719 @@
+//! Sync recovery matrix — one test per s0 row (docs/architecture.md
+//! RM-1..RM-22) plus the issue's acceptance criteria, driven through the
+//! real pipeline: fixture `EvidenceSource` → staging → receipts → objects
+//! → normalize → Relate commit → report.
+
+use rui::graph::{GraphStore, SourceState};
+use rui::home::Home;
+use rui::limits::Limits;
+use rui::lock::{HomeLock, LockMode};
+use rui::model::{CoverageCode, EdgeState, EvidenceClass};
+use rui::output::{ExitClass, RuiError};
+use rui::source::{EvidenceSource, FixtureSource};
+use rui::sync::{self, CrashPoint, SyncReport};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
+}
+
+fn doc(rel: &str) -> Vec<u8> {
+    fs::read(fixture_dir().join(rel)).unwrap()
+}
+
+/// The populated export plus its `observations` artifact — the complete
+/// happy-path tape.
+fn populated_source() -> FixtureSource {
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("populated/export-page-02.json"));
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    source
+}
+
+fn init_home() -> (tempfile::TempDir, Home) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::resolve(Some(dir.path().join("rui-home")), None, None, None).unwrap();
+    home.init().unwrap();
+    (dir, home)
+}
+
+fn run(home: &Home, source: &mut dyn EvidenceSource) -> Result<SyncReport, RuiError> {
+    sync::sync(home, source, &Limits::default())
+}
+
+fn open(home: &Home) -> GraphStore {
+    GraphStore::open(&home.path().join("graph")).unwrap()
+}
+
+fn staging_entries(home: &Home) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home.path().join("staging"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into())
+        .collect();
+    names.sort();
+    names
+}
+
+fn receipt_dirs(home: &Home) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home.path().join("receipts"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into())
+        .collect();
+    names.sort();
+    names
+}
+
+fn state(home: &Home) -> Option<SourceState> {
+    open(home).source_state().unwrap()
+}
+
+/// Build a fixture doc from `rel` with `mutate` applied to the decoded
+/// document (keeps the recorded request shape intact).
+fn mutated_doc(rel: &str, mutate: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(&doc(rel)).unwrap();
+    mutate(&mut value);
+    serde_json::to_vec(&value).unwrap()
+}
+
+/// A delta page envelope: empty (or as-mutated) record sets that resume
+/// `after` the populated checkpoint and carry `checkpoint`.
+fn delta_doc(
+    after: &str,
+    checkpoint: &str,
+    snapshot_seq: u64,
+    mutate_page: impl FnOnce(&mut serde_json::Value),
+) -> Vec<u8> {
+    mutated_doc("retry/delta-after-checkpoint.json", |doc| {
+        doc["request"]["after"] = serde_json::json!(after);
+        let page = &mut doc["envelope"]["result"];
+        page["checkpoint"] = serde_json::json!(checkpoint);
+        page["snapshot_seq"] = serde_json::json!(snapshot_seq);
+        mutate_page(page);
+        // The accepted-envelope watermark binds as_of to snapshot_seq.
+        doc["envelope"]["as_of"] = page["snapshot_seq"].clone();
+    })
+}
+
+fn error_envelope(code: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema_version": "1",
+        "status": "error",
+        "reason": {"code": code, "message": format!("{code} from the source")},
+        "evidence_refs": []
+    }))
+    .unwrap()
+}
+
+// --- happy path + success rows (RM-9/RM-18/RM-19/RM-20) ---------------------
+
+#[test]
+fn initial_sync_commits_export_end_to_end() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    let report = run(&home, &mut source).unwrap();
+
+    assert_eq!(report.pages, 2);
+    assert_eq!(report.records, 45);
+    assert_eq!(report.artifacts, 1, "only the available descriptor fetches");
+    assert_eq!(report.checkpoint, "checkpoint-populated");
+    assert_eq!(report.snapshot_seq, 40, "RM-19: pages stay pinned");
+    assert!(!report.unchanged);
+    assert!(report.nodes > 0 && report.edges > 0);
+
+    // P6: staging removed; receipts durable with verbatim page bytes.
+    assert!(staging_entries(&home).is_empty());
+    assert_eq!(receipt_dirs(&home), vec![report.receipt_id.clone()]);
+    let pages_dir = home
+        .path()
+        .join("receipts")
+        .join(&report.receipt_id)
+        .join("pages");
+    assert!(pages_dir.join("0000.json").is_file());
+    assert!(pages_dir.join("0001.json").is_file());
+    let staged: serde_json::Value =
+        serde_json::from_slice(&fs::read(pages_dir.join("0000.json")).unwrap()).unwrap();
+    let original: serde_json::Value =
+        serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+    assert_eq!(
+        staged, original["envelope"],
+        "receipt is the envelope verbatim"
+    );
+
+    // The artifact landed content-addressed before the commit (P3 < P5).
+    let object = home
+        .path()
+        .join("objects/sha256")
+        .join("9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2");
+    assert_eq!(
+        fs::read(&object).unwrap(),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap()
+    );
+
+    // Published state: the checkpoint and the batch committed together.
+    let store = open(&home);
+    let state = store.source_state().unwrap().unwrap();
+    assert_eq!(state.checkpoint, "checkpoint-populated");
+    assert_eq!(state.snapshot_seq, 40);
+    assert_eq!(state.receipt_id.as_deref(), Some(report.sync_id.as_str()));
+    assert_eq!(state.record_count, 45);
+    assert_eq!(state.artifact_count, 1);
+    assert_eq!(store.ledger_rows().unwrap().len(), 45);
+
+    // RM-18: declared gaps committed as coverage, never fabricated edges.
+    let coverage = store.coverage().unwrap();
+    assert!(
+        coverage.iter().any(
+            |c| c.class == EvidenceClass::Artifact && c.code == CoverageCode::SourceUnavailable
+        ),
+        "the unavailable artifact is coverage, not a fetch"
+    );
+    assert!(
+        coverage
+            .iter()
+            .any(|c| c.class == EvidenceClass::History && c.code == CoverageCode::RetentionExpired),
+        "the retention gap is coverage"
+    );
+
+    // RM-20: the correction is current, history is retained, the
+    // tombstone retired the record from current reads.
+    let current = store.current_node("finding-a").unwrap().unwrap();
+    assert_eq!(current.provenance.identity.revision.as_str(), "r2");
+    assert!(store.node_revision("finding-a", "r1").unwrap().is_some());
+    assert!(
+        store.current_node("finding-b").unwrap().is_none(),
+        "the tombstoned finding has no current revision"
+    );
+    assert!(
+        store.node_revision("finding-b", "r1").unwrap().is_some(),
+        "its prior revision stays in history"
+    );
+    // The link tombstone is likewise retained-but-retracted.
+    let retracted = store.edge_revisions("link-round-repair-c", "r2").unwrap();
+    assert_eq!(retracted.len(), 1);
+    assert!(matches!(retracted[0].state, EdgeState::Retracted { .. }));
+}
+
+#[test]
+fn resync_over_same_checkpoint_reports_unchanged() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+    let ledger_before = open(&home).ledger_rows().unwrap();
+
+    // An empty delta at the stored checkpoint: nothing new arrives.
+    let mut second = FixtureSource::new();
+    second.push_export_doc(delta_doc(
+        "checkpoint-populated",
+        "checkpoint-delta-empty",
+        46,
+        |page| {
+            page["entities"] = serde_json::json!([]);
+            page["links"] = serde_json::json!([]);
+        },
+    ));
+    let report = run(&home, &mut second).unwrap();
+    assert_eq!(report.records, 0);
+    assert!(report.unchanged, "RM-21: a no-op delta reports unchanged");
+    assert_eq!(report.checkpoint, "checkpoint-delta-empty");
+    assert_eq!(open(&home).ledger_rows().unwrap(), ledger_before);
+}
+
+#[test]
+fn delta_endpoints_resolve_against_stored_history() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // The retry tape emits one link whose endpoints are stored, not
+    // re-emitted — it must resolve into retained history and commit.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
+    let report = run(&home, &mut delta).unwrap();
+    assert_eq!(report.records, 1);
+    assert_eq!(report.checkpoint, "checkpoint-delta");
+
+    let store = open(&home);
+    let edges = store.edge_revisions("delta-addresses", "r1").unwrap();
+    assert_eq!(edges.len(), 1, "the delta link committed as an edge");
+    let finding_r2 = store.node_revision("finding-a", "r2").unwrap().unwrap();
+    assert_eq!(edges[0].to, finding_r2.id);
+    // Absent-from-delta records are never deletions (AC): finding-a r1
+    // was not in this export but stays stored.
+    assert!(store.node_revision("finding-a", "r1").unwrap().is_some());
+    assert_eq!(store.ledger_rows().unwrap().len(), 46);
+}
+
+// --- failure rows ---------------------------------------------------------
+
+#[test]
+fn busy_lock_fails_fast_and_creates_no_staging() {
+    let (_dir, home) = init_home();
+    // Another handle holds the exclusive lock (RM-1).
+    let mut holder = HomeLock::open(&home.lock_path()).unwrap();
+    let _guard = holder.acquire(LockMode::Exclusive).unwrap();
+
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(staging_entries(&home).is_empty(), "P0 fails before P1");
+}
+
+#[test]
+fn mid_sequence_source_error_publishes_nothing() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    // RM-2: the call that follows simply fails — a source fault, not a
+    // coverage signal.
+    source.push_export_doc(error_envelope("invalid_cursor"));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Source);
+    assert_eq!(err.exit_code(), 3);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(staging_entries(&home).is_empty(), "staging discarded");
+    assert!(receipt_dirs(&home).is_empty(), "no promoted receipts");
+}
+
+#[test]
+fn snapshot_expired_restarts_transparently_once() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("errors/snapshot-expired.json"));
+    // RM-3: the restart re-requests the export from the checkpoint —
+    // the fixture tape's recorded requests prove the sequence restarted.
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("populated/export-page-02.json"));
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let report = run(&home, &mut source).unwrap();
+    assert_eq!(report.records, 45, "the restarted export is complete");
+    assert_eq!(report.checkpoint, "checkpoint-populated");
+    // Only the restarted sequence was promoted: exactly two page files.
+    let pages = fs::read_dir(
+        home.path()
+            .join("receipts")
+            .join(&report.receipt_id)
+            .join("pages"),
+    )
+    .unwrap()
+    .count();
+    assert_eq!(pages, 2, "the discarded first attempt left no page");
+}
+
+#[test]
+fn a_second_snapshot_expiry_fails_the_sync() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("errors/snapshot-expired.json"));
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("errors/snapshot-expired.json"));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(
+        err.exit_class(),
+        ExitClass::Source,
+        "RM-3: second expiry is exit 3"
+    );
+    assert!(err.message().contains("snapshot_expired"));
+    assert!(state(&home).is_none());
+}
+
+#[test]
+fn checkpoint_expired_is_a_conflict() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // RM-4: the stored checkpoint is no longer usable.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("errors/checkpoint-expired.json"));
+    let err = run(&home, &mut delta).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert_eq!(
+        state(&home).unwrap().checkpoint,
+        "checkpoint-populated",
+        "the stored checkpoint is untouched"
+    );
+}
+
+#[test]
+fn epoch_change_requires_a_separate_home() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // A delta answering the stored checkpoint but reporting a different
+    // epoch — a new history generation (RM-4).
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(delta_doc("checkpoint-populated", "cp-x", 46, |page| {
+        page["store_epoch"] = serde_json::json!("epoch-2");
+    }));
+    let err = run(&home, &mut delta).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert!(err.message().contains("separate home"));
+    assert_eq!(state(&home).unwrap().checkpoint, "checkpoint-populated");
+}
+
+#[test]
+fn unknown_protocol_version_is_a_schema_violation() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("errors/unknown-version.json"));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(
+        err.exit_class(),
+        ExitClass::Usage,
+        "RM-5: unsupported protocol is exit 2"
+    );
+    assert!(state(&home).is_none());
+}
+
+#[test]
+fn tampered_record_digest_is_a_conflict() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    // RM-6: a body whose bytes do not match body_sha256.
+    source.push_export_doc(doc("errors/tampered-body.json"));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert!(state(&home).is_none());
+}
+
+#[test]
+fn redelivered_identity_with_new_digest_is_a_conflict() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // RM-7: a delta redelivers finding-a@r1 with different content.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(delta_doc("checkpoint-populated", "cp-evil", 46, |page| {
+        let populated: serde_json::Value =
+            serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+        let mut record = populated["envelope"]["result"]["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["source_id"] == "finding-a" && r["revision"] == "r1")
+            .unwrap()
+            .clone();
+        let mut body: serde_json::Value =
+            serde_json::from_str(record["body_json"].as_str().unwrap()).unwrap();
+        body["assertion"] = serde_json::json!({"kind": "observed"});
+        body["source_refs"] = serde_json::json!([]);
+        let body_text = serde_json::to_string(&body).unwrap();
+        record["body_sha256"] = serde_json::json!(rui::protocol::sha256(body_text.as_bytes()));
+        record["body_json"] = serde_json::json!(body_text);
+        record["change_seq"] = serde_json::json!(41);
+        page["entities"] = serde_json::json!([record]);
+        page["links"] = serde_json::json!([]);
+    }));
+    let err = run(&home, &mut delta).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict, "RM-7");
+    assert_eq!(state(&home).unwrap().checkpoint, "checkpoint-populated");
+}
+
+#[test]
+fn dangling_endpoint_is_a_malformed_export() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // RM-8: the delta link points at a revision that is neither stored
+    // nor declared absent.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(delta_doc("checkpoint-populated", "cp-dangle", 46, |page| {
+        let mut link = page["links"][0].clone();
+        let mut body: serde_json::Value =
+            serde_json::from_str(link["body_json"].as_str().unwrap()).unwrap();
+        body["to"] = serde_json::json!({"source_id": "ghost", "revision": "r9"});
+        let body_text = serde_json::to_string(&body).unwrap();
+        link["body_sha256"] = serde_json::json!(rui::protocol::sha256(body_text.as_bytes()));
+        link["body_json"] = serde_json::json!(body_text);
+        page["links"] = serde_json::json!([link]);
+    }));
+    let err = run(&home, &mut delta).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage, "RM-8 is schema, exit 2");
+    assert!(err.message().contains("ghost"));
+    assert_eq!(state(&home).unwrap().checkpoint, "checkpoint-populated");
+}
+
+#[test]
+fn artifact_fetch_failure_is_a_source_error() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("populated/export-page-02.json"));
+    // RM-11: declared available but the fetch itself fails.
+    source.push_artifact(
+        "observations",
+        doc("errors/artifact-unavailable.json"),
+        Vec::new(),
+    );
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Source);
+    assert!(state(&home).is_none());
+    // The uncommitted receipts stay durable but unreferenced (spec).
+    assert_eq!(receipt_dirs(&home).len(), 1);
+}
+
+#[test]
+fn artifact_bytes_failing_digest_verification_is_a_conflict() {
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("populated/export-page-02.json"));
+    // RM-12: the fetch answers but the bytes do not hash to the
+    // descriptor — same declared length so the digest check fires, not
+    // the length check.
+    let payload = fs::read(fixture_dir().join("artifacts/observations.json")).unwrap();
+    let mut wrong = payload.clone();
+    wrong[0] ^= 0xff;
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        wrong,
+    );
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Conflict);
+    assert!(state(&home).is_none());
+    assert!(
+        fs::read_dir(home.path().join("objects/sha256"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn declared_oversize_artifact_is_a_contract_violation() {
+    let (_dir, home) = init_home();
+    // RM-10: the 8 MiB cap is contractual — a descriptor declaring more
+    // is a bound violation (exit 2), not a fetch.
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        // Make the unavailable raw-log look fetchable but oversized.
+        let a = &mut doc["envelope"]["result"]["artifacts"][0];
+        a["availability"] = serde_json::json!("available");
+        a["byte_length"] = serde_json::json!(9 * 1024 * 1024);
+    }));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(state(&home).is_none());
+}
+
+#[test]
+fn configured_limits_abort_without_publishing() {
+    // RM-13: each configured bound aborts with `limit_exceeded` and
+    // nothing commits.
+    let cases: Vec<(&str, Limits)> = vec![
+        (
+            "records_per_export",
+            Limits {
+                records_per_export: 30,
+                ..Limits::default()
+            },
+        ),
+        (
+            "export_json_bytes",
+            Limits {
+                export_json_bytes: 1,
+                ..Limits::default()
+            },
+        ),
+        (
+            "artifact_bytes_per_sync",
+            Limits {
+                artifact_bytes_per_sync: 100,
+                ..Limits::default()
+            },
+        ),
+    ];
+    for (name, limits) in cases {
+        let (_dir, home) = init_home();
+        let mut source = populated_source();
+        let err = sync::sync(&home, &mut source, &limits).unwrap_err();
+        assert_eq!(err.exit_class(), ExitClass::Usage, "{name}");
+        assert!(
+            err.message().contains("limit_exceeded") && err.message().contains(name),
+            "{name}: {}",
+            err.message()
+        );
+        assert!(state(&home).is_none(), "{name} published nothing");
+    }
+}
+
+#[test]
+fn sync_deadline_is_a_limit_not_a_timeout() {
+    let (_dir, home) = init_home();
+    let limits = Limits {
+        sync_deadline: std::time::Duration::from_secs(0).max(std::time::Duration::from_nanos(1)),
+        ..Limits::default()
+    };
+    let mut source = populated_source();
+    // A ~zero deadline trips before or during the fetch — either way the
+    // classification is limit_exceeded (exit 2), never a source timeout.
+    let err = sync::sync(&home, &mut source, &limits).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(err.message().contains("sync_deadline_secs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staging_write_fault_is_a_store_error() {
+    // RM-14: filesystem faults classify as store errors (exit 4).
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, home) = init_home();
+    let staging = home.path().join("staging");
+    let original = fs::metadata(&staging).unwrap().permissions();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = {
+        let mut source = populated_source();
+        run(&home, &mut source)
+    };
+    fs::set_permissions(&staging, original).unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+}
+
+#[test]
+fn a_store_fault_aborts_the_commit() {
+    // RM-15: the store engine failing aborts the transaction — exit 4
+    // and the prior published state is intact.
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // A corrupt store: graph/ replaced by a regular file — the open
+    // fails as a store error and nothing about the checkpoint moves.
+    fs::remove_dir_all(home.path().join("graph")).unwrap();
+    fs::write(home.path().join("graph"), b"not a store").unwrap();
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
+    let err = run(&home, &mut delta).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    // The failed commit attempt cannot move the checkpoint; the home is
+    // corrupted, so verify via a fresh graph instead: the error itself
+    // is the store-class assertion.
+}
+
+// --- kill rows: crash injection -------------------------------------------
+
+/// Run a crashing sync, silencing the expected panic.
+fn crash(home: &Home, source: &mut dyn EvidenceSource, at: CrashPoint) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sync::sync_crash_at(home, source, &Limits::default(), at)
+    }));
+    std::panic::set_hook(prev);
+    assert!(result.is_err(), "the crash injection did not fire");
+}
+
+#[test]
+fn a_crash_mid_fetch_leaves_orphans_the_next_sync_sweeps() {
+    let (_dir, home) = init_home();
+    // RM-16: killed during P2 — orphan staging, nothing published.
+    let mut source = populated_source();
+    crash(&home, &mut source, CrashPoint::DuringFetch(1));
+
+    assert_eq!(staging_entries(&home).len(), 1, "orphan staging remains");
+    assert!(state(&home).is_none());
+
+    // The next sync's P1 sweeps the orphan and completes cleanly.
+    let mut source = populated_source();
+    let report = run(&home, &mut source).unwrap();
+    assert_eq!(report.records, 45);
+    assert!(staging_entries(&home).is_empty(), "orphan swept by P1");
+    assert_eq!(state(&home).unwrap().checkpoint, "checkpoint-populated");
+}
+
+#[test]
+fn a_crash_before_commit_leaves_durable_but_unpublished_artifacts() {
+    let (_dir, home) = init_home();
+    // RM-16 at the commit boundary: receipts and objects are durable,
+    // the checkpoint is not.
+    let mut source = populated_source();
+    crash(&home, &mut source, CrashPoint::BeforeCommit);
+
+    assert_eq!(receipt_dirs(&home).len(), 1, "receipts promoted pre-commit");
+    assert!(
+        fs::read_dir(home.path().join("objects/sha256"))
+            .unwrap()
+            .count()
+            == 1,
+        "the artifact object is durable"
+    );
+    assert!(state(&home).is_none(), "nothing committed");
+
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+    // The re-stored artifact was idempotent — still exactly one object.
+    assert_eq!(
+        fs::read_dir(home.path().join("objects/sha256"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_crash_after_commit_loses_only_the_report() {
+    let (_dir, home) = init_home();
+    // RM-17: the caller sees nothing, but the checkpoint, receipts and
+    // batch are all committed.
+    let mut source = populated_source();
+    crash(&home, &mut source, CrashPoint::AfterCommit);
+
+    let store = open(&home);
+    let state = store.source_state().unwrap().unwrap();
+    assert_eq!(state.checkpoint, "checkpoint-populated");
+    assert_eq!(state.record_count, 45);
+    let receipts = receipt_dirs(&home);
+    assert_eq!(
+        receipts,
+        vec![state.receipt_id.clone().unwrap()],
+        "the committed receipt_id names the durable pages"
+    );
+    drop(store);
+
+    // Re-running resumes from the committed checkpoint — a no-op delta,
+    // never a refetch of the committed range.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(delta_doc("checkpoint-populated", "cp-resume", 46, |page| {
+        page["entities"] = serde_json::json!([]);
+        page["links"] = serde_json::json!([]);
+    }));
+    let report = run(&home, &mut delta).unwrap();
+    assert!(report.unchanged);
+}
+
+#[test]
+fn a_page_sequence_without_a_terminal_checkpoint_is_invalid() {
+    let (_dir, home) = init_home();
+    // RM-22: a page carrying neither token ends the sequence malformed.
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        let page = &mut doc["envelope"]["result"];
+        page["checkpoint"] = serde_json::Value::Null;
+    }));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(state(&home).is_none());
+}
