@@ -34,8 +34,10 @@ newtype!(EdgeId);
 
 /// Deterministic local ID for `(installation, epoch, source_id, revision)`.
 /// Never derived from body text, PR numbers, or timestamps (plan §6).
-fn derive_id(parts: [&str; 4]) -> String {
-    let joined = parts.join("\u{1f}");
+/// The tuple is serialized so components cannot collide across the
+/// separator boundary.
+fn derive_id(parts: &[&str]) -> String {
+    let joined = serde_json::to_string(parts).unwrap();
     protocol::sha256(joined.as_bytes())
 }
 
@@ -51,7 +53,7 @@ pub struct SourceIdentity {
 
 impl SourceIdentity {
     pub fn node_id(&self) -> NodeId {
-        NodeId(derive_id([
+        NodeId(derive_id(&[
             self.installation.as_str(),
             self.epoch.as_str(),
             self.source_id.as_str(),
@@ -59,12 +61,19 @@ impl SourceIdentity {
         ]))
     }
 
-    pub fn edge_id(&self) -> EdgeId {
-        EdgeId(derive_id([
+    /// Edge identity: the source link revision plus the emitted edge's kind
+    /// and endpoints. One link record can legitimately emit several edges
+    /// (a work-level relation fans out to every run of that work), so the
+    /// discriminant keeps each edge's ID unique.
+    pub fn edge_id(&self, kind: EdgeKind, from: &NodeId, to: &NodeId) -> EdgeId {
+        EdgeId(derive_id(&[
             self.installation.as_str(),
             self.epoch.as_str(),
             self.source_id.as_str(),
             self.revision.as_str(),
+            kind.tag(),
+            from.as_str(),
+            to.as_str(),
         ]))
     }
 }
@@ -209,8 +218,9 @@ pub enum FindingStatus {
     Unknown,
 }
 
+/// How a requirement or invariant entered the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequirementProvenance {
+pub enum Attribution {
     Dispatch,
     Annotation,
 }
@@ -275,7 +285,7 @@ pub struct RequirementData {
     pub requirement_id: String,
     pub text: Option<String>,
     pub category: Option<String>,
-    pub provenance: RequirementProvenance,
+    pub provenance: Attribution,
     pub source_revision: Option<SourceRevision>,
 }
 
@@ -284,7 +294,7 @@ pub struct InvariantData {
     pub invariant_id: String,
     pub text: Option<String>,
     pub category: Option<String>,
-    pub provenance: RequirementProvenance,
+    pub provenance: Attribution,
     pub source_revision: Option<SourceRevision>,
 }
 
@@ -342,7 +352,7 @@ pub struct Node {
 /// The closed edge set (plan §6). No relation outside this list is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EdgeKind {
-    /// Run → Requirement
+    /// Run → Requirement or Remediation → Finding
     Addresses,
     /// Run → Invariant
     MustPreserve,
@@ -359,6 +369,21 @@ pub enum EdgeKind {
     Validates,
     /// Run → Outcome
     ResultedIn,
+}
+
+impl EdgeKind {
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::Addresses => "addresses",
+            Self::MustPreserve => "must_preserve",
+            Self::HasFinding => "has_finding",
+            Self::HasRemediation => "has_remediation",
+            Self::HasVerification => "has_verification",
+            Self::Violates => "violates",
+            Self::Validates => "validates",
+            Self::ResultedIn => "resulted_in",
+        }
+    }
 }
 
 /// One immutable edge revision. A `LinkTombstone` revision arrives as an edge

@@ -47,7 +47,38 @@ pub enum NormalizeError {
         link: SourceRevision,
         endpoint: SourceRevision,
     },
+    /// The endpoint revision was emitted but does not map to a domain node
+    /// (e.g. a link pointing at a work or review round where a finding is
+    /// expected).
+    NonNodeEndpoint {
+        link: SourceRevision,
+        endpoint: SourceRevision,
+    },
 }
+
+impl std::fmt::Display for NormalizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyBatch => f.write_str("export batch contains no pages"),
+            Self::InconsistentInstallation => f.write_str("pages disagree on installation_id"),
+            Self::InconsistentEpoch => f.write_str("pages disagree on store_epoch"),
+            Self::InconsistentSnapshot => f.write_str("pages disagree on snapshot identity"),
+            Self::Wire(e) => write!(f, "record body failed wire parse: {e:?}"),
+            Self::DanglingEndpoint { link, endpoint } => write!(
+                f,
+                "relation {}/{} has an undeclared dangling endpoint {}/{}",
+                link.source_id, link.revision, endpoint.source_id, endpoint.revision
+            ),
+            Self::NonNodeEndpoint { link, endpoint } => write!(
+                f,
+                "relation {}/{} endpoint {}/{} is emitted but not a domain node",
+                link.source_id, link.revision, endpoint.source_id, endpoint.revision
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NormalizeError {}
 
 type RecordKey = (String, String);
 
@@ -74,8 +105,8 @@ fn node_payload(body: &RecordBody) -> Option<NodeData> {
         revision: Revision(r.revision.clone()),
     };
     let prov = |p: &protocol::Provenance| match p {
-        protocol::Provenance::Dispatch => RequirementProvenance::Dispatch,
-        protocol::Provenance::Annotation => RequirementProvenance::Annotation,
+        protocol::Provenance::Dispatch => Attribution::Dispatch,
+        protocol::Provenance::Annotation => Attribution::Annotation,
     };
     Some(match entity {
         protocol::EntityPayload::Execution {
@@ -299,7 +330,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         if page.store_epoch != first.store_epoch {
             return Err(NormalizeError::InconsistentEpoch);
         }
-        if page.snapshot_seq != first.snapshot_seq {
+        if page.snapshot_id != first.snapshot_id || page.snapshot_seq != first.snapshot_seq {
             return Err(NormalizeError::InconsistentSnapshot);
         }
     }
@@ -382,29 +413,33 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         revision_seq: record.revision_seq,
     };
 
-    let resolve = |r: &protocol::RevisionRef| -> Resolution {
-        let key = (r.source_id.clone(), r.revision.clone());
-        match bodies.get(&key) {
-            Some((record, body)) => {
-                if node_payload(body).is_some() {
-                    Resolution::Node(identity(record).node_id())
-                } else {
-                    Resolution::NotANode
-                }
-            }
-            None if declared.contains(&key) => Resolution::CoveredByGap,
-            None => Resolution::Dangling,
-        }
-    };
     let entity_at = |r: &protocol::RevisionRef| -> Option<&RecordBody> {
         bodies
             .get(&(r.source_id.clone(), r.revision.clone()))
             .map(|(_, b)| b)
     };
 
+    // Entity types that map to domain nodes; a tombstone of any other kind
+    // is not a node (work, invocations and rounds fold into runs).
+    let maps_to_node = |t: &protocol::EntityType| {
+        matches!(
+            t,
+            protocol::EntityType::Execution
+                | protocol::EntityType::FindingOccurrence
+                | protocol::EntityType::RepairAttempt
+                | protocol::EntityType::Verification
+                | protocol::EntityType::Outcome
+                | protocol::EntityType::Requirement
+                | protocol::EntityType::Invariant
+        )
+    };
+
     // Pass 1: entities → nodes; collect run attachments declared by entity
-    // fields (invocation.execution, round.execution).
+    // fields (invocation.execution, round.execution). `node_ids` records
+    // exactly which source revisions produced a node so endpoint resolution
+    // below can never disagree with the emitted graph.
     let mut nodes: Vec<Node> = Vec::new();
+    let mut node_ids: BTreeMap<RecordKey, NodeId> = BTreeMap::new();
     let mut invocations: Vec<(SourceRevision, protocol::RevisionRef, InvocationData)> = Vec::new();
     let mut rounds: Vec<(SourceRevision, protocol::RevisionRef)> = Vec::new();
     for page in batch.pages {
@@ -439,20 +474,48 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         continue;
                     }
                     protocol::EntityPayload::Work { .. } => continue,
-                    _ => node_payload(body).expect("mapped entity kind"),
+                    _ => match node_payload(body) {
+                        Some(d) => d,
+                        None => continue,
+                    },
                 },
-                RecordData::EntityTombstone { reason, .. } => NodeData::Retracted {
+                RecordData::EntityTombstone {
+                    entity_type,
+                    reason,
+                } if maps_to_node(entity_type) => NodeData::Retracted {
                     reason: reason.clone(),
                 },
-                _ => continue, // entities array never carries link data
+                _ => continue, // non-node tombstones, or link data (never present here)
             };
+            let id = identity(record).node_id();
+            node_ids.insert(
+                (record.source_id.clone(), record.revision.clone()),
+                id.clone(),
+            );
             nodes.push(Node {
-                id: identity(record).node_id(),
+                id,
                 provenance: prov,
                 data,
             });
         }
     }
+
+    // Resolve a revision ref to a domain node exactly as pass 1 emitted it:
+    // emitted node revisions (including retracted ones) resolve; emitted
+    // non-node records report NonNode; declared gaps cover; anything else
+    // dangles.
+    let resolve = |r: &protocol::RevisionRef| -> Resolution {
+        let key = (r.source_id.clone(), r.revision.clone());
+        if let Some(id) = node_ids.get(&key) {
+            Resolution::Node(id.clone())
+        } else if bodies.contains_key(&key) {
+            Resolution::NotANode
+        } else if declared.contains(&key) {
+            Resolution::CoveredByGap
+        } else {
+            Resolution::Dangling
+        }
+    };
 
     // Fold invocations and rounds into their run. A container outside the
     // exported history is coverage, never a fabricated edge.
@@ -556,24 +619,40 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
             source_id: prov.identity.source_id.clone(),
             revision: prov.identity.revision.clone(),
         };
+        // Invalid endpoints are checked before gap coverage: a declared gap
+        // on one side must not mask an undeclared dangling endpoint on the
+        // other.
         let (from, to) = match (from, to) {
-            (Resolution::Node(f), Resolution::Node(t)) => (f, t),
-            (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => return Ok(()),
-            (Resolution::Dangling | Resolution::NotANode, _) => {
+            (Resolution::Dangling, _) => {
                 return Err(NormalizeError::DanglingEndpoint {
                     link: link_rev(),
                     endpoint: source_revision(from_ref),
                 });
             }
-            (_, Resolution::Dangling | Resolution::NotANode) => {
+            (_, Resolution::Dangling) => {
                 return Err(NormalizeError::DanglingEndpoint {
                     link: link_rev(),
                     endpoint: source_revision(to_ref),
                 });
             }
+            (Resolution::NotANode, _) => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    link: link_rev(),
+                    endpoint: source_revision(from_ref),
+                });
+            }
+            (_, Resolution::NotANode) => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    link: link_rev(),
+                    endpoint: source_revision(to_ref),
+                });
+            }
+            (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => return Ok(()),
+            (Resolution::Node(f), Resolution::Node(t)) => (f, t),
         };
+        let id = prov.identity.edge_id(kind, &from, &to);
         edges.push(Edge {
-            id: prov.identity.edge_id(),
+            id,
             provenance: prov,
             kind,
             from,
@@ -620,12 +699,31 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     None => resolve(r),
                 }
             };
+            // Containment/grouping relations emit no edge, but their
+            // endpoints still must exist in the batch or be declared absent.
+            let exists = |r: &protocol::RevisionRef| -> Result<(), NormalizeError> {
+                let key = (r.source_id.clone(), r.revision.clone());
+                if bodies.contains_key(&key) || declared.contains(&key) {
+                    Ok(())
+                } else {
+                    Err(NormalizeError::DanglingEndpoint {
+                        link: SourceRevision {
+                            source_id: prov.identity.source_id.clone(),
+                            revision: prov.identity.revision.clone(),
+                        },
+                        endpoint: source_revision(r),
+                    })
+                }
+            };
             match relation {
                 // Grouping/containment folded into run attributes or the
                 // run's work key — no domain edge.
                 Relation::WorkHasExecution
                 | Relation::ExecutionHasInvocation
-                | Relation::ExecutionHasRound => {}
+                | Relation::ExecutionHasRound => {
+                    exists(from)?;
+                    exists(to)?;
+                }
                 Relation::WorkHasRequirement | Relation::WorkHasInvariant => {
                     let kind = if relation == Relation::WorkHasRequirement {
                         EdgeKind::Addresses
@@ -633,26 +731,40 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         EdgeKind::MustPreserve
                     };
                     let work_key = (from.source_id.clone(), from.revision.clone());
-                    let runs = runs_by_work.get(&work_key).cloned().unwrap_or_default();
-                    if runs.is_empty() {
-                        unplaceable(
-                            &mut coverage,
-                            &prov,
-                            CoverageCode::UnplaceableRelation,
-                            "The relation's work has no execution in the exported history.",
-                        );
+                    if !bodies.contains_key(&work_key) && !declared.contains(&work_key) {
+                        return Err(NormalizeError::DanglingEndpoint {
+                            link: SourceRevision {
+                                source_id: prov.identity.source_id.clone(),
+                                revision: prov.identity.revision.clone(),
+                            },
+                            endpoint: source_revision(from),
+                        });
                     }
-                    for run in runs {
-                        emit(
-                            &mut edges,
-                            prov.clone(),
-                            kind,
-                            from,
-                            to,
-                            Resolution::Node(run),
-                            resolve(to),
-                            state.clone(),
-                        )?;
+                    // A work revision only declared absent keeps the relation
+                    // out of the graph; an emitted work with no exported
+                    // executions is coverage.
+                    if bodies.contains_key(&work_key) {
+                        let runs = runs_by_work.get(&work_key).cloned().unwrap_or_default();
+                        if runs.is_empty() {
+                            unplaceable(
+                                &mut coverage,
+                                &prov,
+                                CoverageCode::UnplaceableRelation,
+                                "The relation's work has no execution in the exported history.",
+                            );
+                        }
+                        for run in runs {
+                            emit(
+                                &mut edges,
+                                prov.clone(),
+                                kind,
+                                from,
+                                to,
+                                Resolution::Node(run),
+                                resolve(to),
+                                state.clone(),
+                            )?;
+                        }
                     }
                 }
                 Relation::RoundHasFinding => {
@@ -727,10 +839,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     let from_res = resolve(from);
                     let to_res = resolve(to);
                     match (&from_res, &to_res) {
-                        (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => {
-                            continue;
-                        }
-                        (Resolution::Dangling | Resolution::NotANode, _) => {
+                        (Resolution::Dangling, _) => {
                             return Err(NormalizeError::DanglingEndpoint {
                                 link: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
@@ -739,7 +848,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 endpoint: source_revision(from),
                             });
                         }
-                        (_, Resolution::Dangling | Resolution::NotANode) => {
+                        (_, Resolution::Dangling) => {
                             return Err(NormalizeError::DanglingEndpoint {
                                 link: SourceRevision {
                                     source_id: prov.identity.source_id.clone(),
@@ -747,6 +856,27 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 },
                                 endpoint: source_revision(to),
                             });
+                        }
+                        (Resolution::NotANode, _) => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                link: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(from),
+                            });
+                        }
+                        (_, Resolution::NotANode) => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                link: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => {
+                            continue;
                         }
                         (Resolution::Node(_), Resolution::Node(_)) => {}
                     }
@@ -799,8 +929,8 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                             &mut edges,
                             prov,
                             EdgeKind::HasVerification,
-                            from,
                             &execution,
+                            from,
                             resolve(&execution),
                             resolve(from),
                             state,

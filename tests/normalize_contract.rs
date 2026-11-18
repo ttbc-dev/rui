@@ -13,8 +13,9 @@ use rui::model::{
     NodeData, RemediationStatus,
 };
 use rui::protocol::{
-    self, Assertion, EntityPayload, ExportPage, ProtocolVersion, Record, RecordBody, RecordData,
-    RecordKind, Relation, RevisionRef, State, VerificationScope,
+    self, Assertion, EntityPayload, EntityType, ExportPage, Gap, GapCode, GapScope,
+    ProtocolVersion, Record, RecordBody, RecordData, RecordKind, Relation, RevisionRef, State,
+    VerificationScope,
 };
 use rui::sync::{NormalizeError, WireBatch, normalize};
 use std::collections::BTreeMap;
@@ -89,8 +90,8 @@ fn populated_fixture_normalizes_to_expected_graph() {
     assert_eq!(batch.epoch.as_str(), "epoch-fixture");
     assert_eq!(batch.snapshot_seq, 40);
 
-    // 14 emitted entity records map to domain nodes; work, invocations and
-    // rounds fold into runs; the finding-b r2 tombstone is a retracted node.
+    // 15 node revisions: 14 typed entities plus the finding-b r2 tombstone
+    // as a retracted node; work, invocations and rounds fold into runs.
     let counts = kind_counts(&batch.nodes);
     assert_eq!(
         counts,
@@ -123,6 +124,11 @@ fn populated_fixture_normalizes_to_expected_graph() {
         "edge counts: {edges:?}"
     );
 
+    // Edge IDs must be unique even when one source link fans out into
+    // several domain edges (e.g. VALIDATES + HAS_VERIFICATION).
+    let ids: std::collections::BTreeSet<_> = batch.edges.iter().map(|e| &e.id).collect();
+    assert_eq!(ids.len(), batch.edges.len(), "duplicate edge IDs");
+
     // Invocations and rounds are attributes of their run, not nodes.
     let run_a = nodes_of(&batch, "exec-a")
         .into_iter()
@@ -138,7 +144,7 @@ fn populated_fixture_normalizes_to_expected_graph() {
 }
 
 #[test]
-fn only_source_asserted_relations_exist() {
+fn every_edge_traces_to_an_emitted_link_record() {
     let pages = populated_pages();
     let batch = normalize(&WireBatch::new(&pages)).unwrap();
     // Every edge's provenance is a link record the source emitted — the
@@ -407,4 +413,363 @@ fn synthetic_batch() -> ExportPage {
         next_cursor: None,
         checkpoint: Some("done".into()),
     }
+}
+
+fn rev(source_id: &str, revision: &str) -> RevisionRef {
+    RevisionRef {
+        source_id: source_id.into(),
+        revision: revision.into(),
+    }
+}
+
+/// A record with an explicit revision, for multi-revision synthetic cases.
+fn record(
+    seq: u64,
+    work_id: &str,
+    source_id: &str,
+    revision: &str,
+    revision_seq: u64,
+    kind: RecordKind,
+    data: RecordData,
+) -> Record {
+    let body = RecordBody {
+        record_kind: kind,
+        source_id: source_id.into(),
+        revision: revision.into(),
+        revision_seq,
+        work_id: work_id.into(),
+        assertion: Assertion::Observed,
+        source_refs: vec![protocol::SourceRef {
+            artifact_id: "obs".into(),
+            sha256: "0".repeat(64),
+            locator: protocol::Locator::JsonPointer {
+                pointer: format!("/{source_id}/{revision}"),
+            },
+        }],
+        data,
+    };
+    let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+    Record {
+        source_id: source_id.into(),
+        revision: revision.into(),
+        revision_seq,
+        change_seq: seq,
+        body_sha256: sha256(body_json.as_bytes()),
+        body_json,
+    }
+}
+
+fn revision_gap(source_id: &str, revision: &str) -> Gap {
+    Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: rev(source_id, revision),
+        },
+        evidence_class: protocol::EvidenceClass::Body,
+        reason: "test gap".into(),
+    }
+}
+
+#[test]
+fn unconfirmed_head_binding_records_coverage() {
+    let mut page = synthetic_batch();
+    // The check passed but tested a different head than the repair produced.
+    let check = page
+        .entities
+        .iter_mut()
+        .find(|r| r.source_id == "check-m")
+        .unwrap();
+    check.body_json = check
+        .body_json
+        .replace(r#""tested_head":"h1""#, r#""tested_head":"h-other""#);
+    check.body_sha256 = sha256(check.body_json.as_bytes());
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    // No VALIDATES and no derived HasVerification edge, and the link's
+    // coverage explains why.
+    assert!(
+        batch
+            .edges
+            .iter()
+            .all(|e| e.kind != EdgeKind::Validates && e.kind != EdgeKind::HasVerification)
+    );
+    assert!(batch.coverage.iter().any(|c| {
+        c.code == CoverageCode::UnconfirmedHeadBinding
+            && matches!(
+                &c.scope,
+                CoverageScope::Revision { source_id, .. } if source_id.as_str() == "tests-m"
+            )
+    }));
+}
+
+#[test]
+fn gap_coverage_does_not_mask_a_dangling_endpoint() {
+    let mut page = synthetic_batch();
+    // `from` resolves only through a declared gap; `to` is undeclared —
+    // the gap must not mask the dangling endpoint.
+    page.gaps.push(revision_gap("check-x", "r1"));
+    let link = page.links.first_mut().unwrap();
+    link.body_json = link
+        .body_json
+        .replace(r#""source_id":"check-m""#, r#""source_id":"check-x""#)
+        .replace(
+            r#""source_id":"repair-m""#,
+            r#""source_id":"repair-missing""#,
+        );
+    link.body_sha256 = sha256(link.body_json.as_bytes());
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "repair-missing");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn non_node_endpoint_is_rejected() {
+    let mut page = synthetic_batch();
+    // Invocations are emitted records but fold into their run: pointing a
+    // link at one is invalid, not silently absorbed.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "invoke-m",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-m".into(),
+                execution: rev("exec-m", "r1"),
+                process_attempt_id: "p-1".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    let link = page.links.first_mut().unwrap();
+    link.body_json = link
+        .body_json
+        .replace(r#""source_id":"repair-m""#, r#""source_id":"invoke-m""#);
+    link.body_sha256 = sha256(link.body_json.as_bytes());
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::NonNodeEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "invoke-m");
+        }
+        other => panic!("expected NonNodeEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn retracted_revision_resolves_as_endpoint() {
+    let mut page = synthetic_batch();
+    // finding-t r2 is tombstoned; a link may still point at that revision
+    // and resolve to the retracted node.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "finding-t",
+        "r2",
+        2,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::FindingOccurrence,
+            reason: "superseded".into(),
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "addr-t",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RepairAddressesFinding,
+            from: rev("repair-m", "r1"),
+            to: rev("finding-t", "r2"),
+        },
+    ));
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    let edge = batch
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Addresses)
+        .expect("edge to the retracted node");
+    let target = batch
+        .nodes
+        .iter()
+        .find(|n| n.id == edge.to)
+        .expect("endpoint node exists");
+    assert!(matches!(target.data, NodeData::Retracted { .. }));
+}
+
+#[test]
+fn non_node_tombstone_is_not_a_domain_node() {
+    let mut page = synthetic_batch();
+    // A tombstone of a non-node kind (invocation) must not surface as a
+    // retracted node, and a link pointing at it is a non-node endpoint.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "gone-i",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::EntityTombstone {
+            entity_type: EntityType::Invocation,
+            reason: "superseded".into(),
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "addr-i",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RepairAddressesFinding,
+            from: rev("repair-m", "r1"),
+            to: rev("gone-i", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::NonNodeEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "gone-i");
+        }
+        other => panic!("expected NonNodeEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn containment_link_endpoints_are_checked() {
+    let mut page = synthetic_batch();
+    // Containment relations emit no edge, but an undeclared endpoint is
+    // still a dangling reference.
+    page.links.push(record(
+        5,
+        "work-m",
+        "contain-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::ExecutionHasInvocation,
+            from: rev("exec-m", "r1"),
+            to: rev("invoke-missing", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "invoke-missing");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn unplaceable_relations_become_coverage() {
+    let mut page = synthetic_batch();
+    // An invocation whose execution is declared absent is coverage, not an
+    // error and not a fabricated run.
+    page.gaps.push(revision_gap("exec-x", "r1"));
+    page.entities.push(record(
+        5,
+        "work-m",
+        "invoke-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-x".into(),
+                execution: rev("exec-x", "r1"),
+                process_attempt_id: "p-x".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    // A work revision emitted without any exported execution: the
+    // WorkHasRequirement relation cannot be placed on a run.
+    page.entities.push(record(
+        6,
+        "work-x",
+        "work-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Work {
+                work_id: "work-x".into(),
+                version: 1,
+                intent: None,
+                requirements: vec![],
+                constraints: vec![],
+                dispatch_source: None,
+            },
+        },
+    ));
+    page.entities.push(record(
+        7,
+        "work-x",
+        "req-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Requirement {
+                requirement_id: "req-x".into(),
+                text: None,
+                category: None,
+                provenance: protocol::Provenance::Dispatch,
+                source_revision: None,
+            },
+        },
+    ));
+    page.links.push(record(
+        8,
+        "work-x",
+        "work-req-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::WorkHasRequirement,
+            from: rev("work-x", "r1"),
+            to: rev("req-x", "r1"),
+        },
+    ));
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    let unplaceable: Vec<_> = batch
+        .coverage
+        .iter()
+        .filter(|c| c.code == CoverageCode::UnplaceableRelation)
+        .collect();
+    assert_eq!(unplaceable.len(), 2, "coverage: {:?}", batch.coverage);
+    assert!(unplaceable.iter().any(|c| matches!(
+        &c.scope,
+        CoverageScope::Revision { source_id, .. } if source_id.as_str() == "invoke-x"
+    )));
+    assert!(unplaceable.iter().any(|c| matches!(
+        &c.scope,
+        CoverageScope::Revision { source_id, .. } if source_id.as_str() == "work-req-x"
+    )));
+}
+
+#[test]
+fn snapshot_id_mismatch_is_rejected() {
+    let a = synthetic_batch();
+    let mut b = synthetic_batch();
+    b.snapshot_id = "snap-other".into();
+    assert!(matches!(
+        normalize(&WireBatch::new(&[a, b])),
+        Err(NormalizeError::InconsistentSnapshot)
+    ));
+}
+
+#[test]
+fn normalize_error_is_a_std_error() {
+    let err = NormalizeError::EmptyBatch;
+    let display = err.to_string();
+    assert!(!display.is_empty());
+    let _: &dyn std::error::Error = &err;
 }
