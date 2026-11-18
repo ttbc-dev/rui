@@ -1,0 +1,1148 @@
+//! Regenerates the synthetic `rui-evidence/1` fixture corpus under
+//! `tests/fixtures/taisan-evidence-v1/`. All content is invented: no real
+//! execution history, operator paths, or repository names appear anywhere.
+//! Run with `cargo run --example gen_fixtures` from the repository root.
+
+use rui::protocol::*;
+use serde_json::{Map, Value, json};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const INSTALLATION: &str = "install-fixture";
+const EPOCH: &str = "epoch-fixture";
+const WORK: &str = "work-ledger-check";
+const RETAINED_FROM: u64 = 3;
+const SNAPSHOT_ID: &str = "snapshot-populated";
+const SNAPSHOT_SEQ: u64 = 40;
+const DELTA_SNAPSHOT: &str = "snapshot-delta";
+const DELTA_SEQ: u64 = 45;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
+}
+
+fn write_pretty(path: &Path, value: &Value) -> String {
+    let bytes = format!("{}\n", serde_json::to_string_pretty(value).unwrap()).into_bytes();
+    fs::write(path, &bytes).unwrap();
+    sha256(&bytes)
+}
+
+fn doc(request: Value, envelope: Value) -> Value {
+    json!({ "request": request, "envelope": envelope })
+}
+
+fn export_request(after: Option<&str>, cursor: Option<&str>) -> Value {
+    json!({
+        "protocol_version": PROTOCOL,
+        "after": after,
+        "cursor": cursor,
+        "limit": 100,
+    })
+}
+
+fn accepted_export_envelope(page: &ExportPage, observed: i64) -> Value {
+    serde_json::to_value(QueryEnvelope {
+        schema_version: SchemaVersion::V1,
+        status: QueryStatus::Accepted,
+        command: Some(QueryCommand {
+            id: None,
+            kind: CommandKind::EvidenceExport,
+            actor: "rui-fixture".into(),
+            idempotency_key: None,
+        }),
+        work_id: None,
+        execution_id: None,
+        result: Some(page.clone()),
+        reason: None,
+        evidence_refs: vec![],
+        sources: Some(vec![QuerySource {
+            source: "taisan-fixture-source".into(),
+            availability: SourceAvailability::Known,
+            observed_unix_seconds: Some(observed),
+        }]),
+        as_of: Some(page.snapshot_seq),
+    })
+    .unwrap()
+}
+
+fn error_envelope(kind: CommandKind, code: ErrorCode, message: &str) -> Value {
+    serde_json::to_value(QueryEnvelope::<ExportPage> {
+        schema_version: SchemaVersion::V1,
+        status: QueryStatus::Error,
+        command: Some(QueryCommand {
+            id: None,
+            kind,
+            actor: "rui-fixture".into(),
+            idempotency_key: None,
+        }),
+        work_id: None,
+        execution_id: None,
+        result: None,
+        reason: Some(ProtocolError {
+            code,
+            message: message.into(),
+        }),
+        evidence_refs: vec![],
+        sources: None,
+        as_of: None,
+    })
+    .unwrap()
+}
+
+fn revision_ref(source_id: &str, revision: &str) -> RevisionRef {
+    RevisionRef {
+        source_id: source_id.into(),
+        revision: revision.into(),
+    }
+}
+
+fn source_refs(artifact_sha: &str, source_id: &str, revision: &str) -> Vec<SourceRef> {
+    vec![SourceRef {
+        artifact_id: "observations".into(),
+        sha256: artifact_sha.into(),
+        locator: Locator::JsonPointer {
+            pointer: format!("/{source_id}/{revision}"),
+        },
+    }]
+}
+
+/// A source identity plus its revision binding.
+type Rev<'a> = (&'a str, &'a str, u64);
+
+fn make_record(
+    change_seq: u64,
+    rev: Rev,
+    record_kind: RecordKind,
+    assertion: Assertion,
+    artifact_sha: &str,
+    data: RecordData,
+) -> Record {
+    let (source_id, revision, revision_seq) = rev;
+    let body = RecordBody {
+        record_kind,
+        source_id: source_id.into(),
+        revision: revision.into(),
+        revision_seq,
+        work_id: WORK.into(),
+        assertion,
+        source_refs: source_refs(artifact_sha, source_id, revision),
+        data,
+    };
+    let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+    Record {
+        source_id: source_id.into(),
+        revision: revision.into(),
+        revision_seq,
+        change_seq,
+        body_sha256: sha256(body_json.as_bytes()),
+        body_json,
+    }
+}
+
+fn entity(change_seq: u64, source_id: &str, payload: EntityPayload, artifact_sha: &str) -> Record {
+    make_record(
+        change_seq,
+        (source_id, "r1", 1),
+        RecordKind::Entity,
+        Assertion::Observed,
+        artifact_sha,
+        RecordData::Entity { entity: payload },
+    )
+}
+
+fn entity_rev(
+    change_seq: u64,
+    rev: Rev,
+    assertion: Assertion,
+    payload: EntityPayload,
+    artifact_sha: &str,
+) -> Record {
+    make_record(
+        change_seq,
+        rev,
+        RecordKind::Entity,
+        assertion,
+        artifact_sha,
+        RecordData::Entity { entity: payload },
+    )
+}
+
+fn link(
+    change_seq: u64,
+    rev: Rev,
+    relation: Relation,
+    from: (&str, &str),
+    to: (&str, &str),
+    artifact_sha: &str,
+) -> Record {
+    make_record(
+        change_seq,
+        rev,
+        RecordKind::Link,
+        Assertion::Observed,
+        artifact_sha,
+        RecordData::Link {
+            relation,
+            from: revision_ref(from.0, from.1),
+            to: revision_ref(to.0, to.1),
+        },
+    )
+}
+
+fn sort_records(records: &mut [Record]) {
+    records.sort_by(|a, b| {
+        (a.change_seq, &a.source_id, &a.revision).cmp(&(b.change_seq, &b.source_id, &b.revision))
+    });
+}
+
+/// Page metadata: (snapshot_id, snapshot_seq, after_seq).
+type Meta<'a> = (&'a str, u64, Option<u64>);
+/// Page-end tokens: (next_cursor, checkpoint) — exactly one is set.
+type End = (Option<String>, Option<String>);
+
+fn export_page(
+    meta: Meta,
+    mut entities: Vec<Record>,
+    mut links: Vec<Record>,
+    artifacts: Vec<ArtifactDescriptor>,
+    gaps: Vec<Gap>,
+    end: End,
+) -> ExportPage {
+    let (snapshot_id, snapshot_seq, after_seq) = meta;
+    let (next_cursor, checkpoint) = end;
+    sort_records(&mut entities);
+    sort_records(&mut links);
+    ExportPage {
+        protocol_version: ProtocolVersion::V1,
+        installation_id: INSTALLATION.into(),
+        store_epoch: EPOCH.into(),
+        snapshot_id: snapshot_id.into(),
+        snapshot_seq,
+        retained_from_seq: RETAINED_FROM,
+        after_seq,
+        entities,
+        links,
+        artifacts,
+        gaps,
+        next_cursor,
+        checkpoint,
+    }
+}
+
+fn main() {
+    let dir = root();
+    fs::create_dir_all(dir.join("populated")).unwrap();
+    fs::create_dir_all(dir.join("retry")).unwrap();
+    fs::create_dir_all(dir.join("errors")).unwrap();
+    fs::create_dir_all(dir.join("artifacts")).unwrap();
+
+    let mut cases = Vec::new();
+    let mut file_shas: Vec<(String, String)> = Vec::new();
+
+    // The artifact payload every record's source_refs point into.
+    let mut observations = Map::new();
+    for (source_id, revisions) in [
+        ("work", vec!["r1"]),
+        ("req-1", vec!["r1"]),
+        ("inv-1", vec!["r1"]),
+        ("exec-a", vec!["r1"]),
+        ("invoke-a", vec!["r1"]),
+        ("round-a", vec!["r1"]),
+        ("finding-a", vec!["r1", "r2"]),
+        ("repair-a", vec!["r1"]),
+        ("check-a", vec!["r1"]),
+        ("exec-b", vec!["r1"]),
+        ("invoke-b", vec!["r1"]),
+        ("round-b", vec!["r1"]),
+        ("finding-b", vec!["r1", "r2"]),
+        ("repair-b", vec!["r1"]),
+        ("repair-c", vec!["r1"]),
+        ("repair-d", vec!["r1"]),
+        ("check-b", vec!["r1"]),
+        ("outcome-b", vec!["r1"]),
+        ("delta-addresses", vec!["r1"]),
+        ("binding-check-a", vec!["r1"]),
+        ("binding-check-b", vec!["r1"]),
+        ("binding-repair-b", vec!["r1"]),
+        ("binding-repair-c", vec!["r1"]),
+        ("binding-repair-d", vec!["r1"]),
+        ("binding-outcome-b", vec!["r1"]),
+        ("link-round-repair-a", vec!["r1"]),
+        ("link-round-repair-b", vec!["r1"]),
+        ("link-round-repair-c", vec!["r1", "r2"]),
+        ("link-work-exec-a", vec!["r1"]),
+        ("link-work-exec-b", vec!["r1"]),
+        ("link-exec-invoke-a", vec!["r1"]),
+        ("link-exec-invoke-b", vec!["r1"]),
+        ("link-exec-round-a", vec!["r1"]),
+        ("link-exec-round-b", vec!["r1"]),
+        ("link-round-finding-a", vec!["r1"]),
+        ("link-round-finding-b", vec!["r1"]),
+        ("link-exec-repair-a", vec!["r1"]),
+        ("link-exec-repair-b", vec!["r1"]),
+        ("link-exec-repair-c", vec!["r1"]),
+        ("link-exec-repair-d", vec!["r1"]),
+        ("link-work-req", vec!["r1"]),
+        ("link-work-inv", vec!["r1"]),
+        ("binding-finding-inv", vec!["r1"]),
+    ] {
+        let mut revs = Map::new();
+        for revision in revisions {
+            revs.insert(
+                revision.into(),
+                Value::String(format!(
+                    "Synthetic retained observation for {source_id} {revision}."
+                )),
+            );
+        }
+        observations.insert(source_id.into(), Value::Object(revs));
+    }
+    let payload_sha = write_pretty(
+        &dir.join("artifacts/observations.json"),
+        &Value::Object(observations),
+    );
+    file_shas.push(("artifacts/observations.json".into(), payload_sha.clone()));
+    let payload_len = fs::metadata(dir.join("artifacts/observations.json"))
+        .unwrap()
+        .len();
+
+    let observations_descriptor = ArtifactDescriptor {
+        artifact_id: "observations".into(),
+        identity: ArtifactIdentity {
+            installation_id: INSTALLATION.into(),
+            store_epoch: EPOCH.into(),
+            source_id: "observation-bundle".into(),
+            revision: "r1".into(),
+            revision_seq: 1,
+        },
+        sha256: payload_sha.clone(),
+        byte_length: payload_len,
+        media_type: "application/json".into(),
+        availability: Availability::Available,
+    };
+    // An artifact the source cannot currently serve; page-level descriptor
+    // plus a declared gap, exercising the declared-absent path.
+    let raw_log_descriptor = ArtifactDescriptor {
+        artifact_id: "raw-log".into(),
+        identity: ArtifactIdentity {
+            installation_id: INSTALLATION.into(),
+            store_epoch: EPOCH.into(),
+            source_id: "raw-log-source".into(),
+            revision: "r1".into(),
+            revision_seq: 1,
+        },
+        sha256: sha256(b"unavailable raw log placeholder"),
+        byte_length: 0,
+        media_type: "application/octet-stream".into(),
+        availability: Availability::Unavailable,
+    };
+
+    let sha = payload_sha.as_str();
+
+    // --- populated export, page 1: earlier work and the failed repair ---
+    let entities_1 = vec![
+        entity(
+            3,
+            "work",
+            EntityPayload::Work {
+                work_id: WORK.into(),
+                version: 1,
+                intent: Some("Reconcile the synthetic ledger.".into()),
+                requirements: vec![revision_ref("req-1", "r1")],
+                constraints: vec![revision_ref("inv-1", "r1")],
+                dispatch_source: None,
+            },
+            sha,
+        ),
+        entity(
+            3,
+            "req-1",
+            EntityPayload::Requirement {
+                requirement_id: "req-1".into(),
+                text: Some("Keep the ledger consistent.".into()),
+                category: None,
+                provenance: Provenance::Dispatch,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            3,
+            "inv-1",
+            EntityPayload::Invariant {
+                invariant_id: "inv-1".into(),
+                text: Some("One entry per ledger event.".into()),
+                category: Some("ledger".into()),
+                provenance: Provenance::Annotation,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            4,
+            "exec-a",
+            EntityPayload::Execution {
+                execution_id: "exec-a".into(),
+                work: revision_ref("work", "r1"),
+                state: State::Failed,
+                outcome: None,
+                base_head: Some("head-a0".into()),
+                result_head: Some("head-a1".into()),
+                started_at: None,
+                finished_at: None,
+            },
+            sha,
+        ),
+        entity(
+            4,
+            "invoke-a",
+            EntityPayload::Invocation {
+                invocation_id: "invoke-a".into(),
+                execution: revision_ref("exec-a", "r1"),
+                process_attempt_id: "process-a-1".into(),
+                state: State::Failed,
+            },
+            sha,
+        ),
+        entity(
+            5,
+            "round-a",
+            EntityPayload::ReviewRound {
+                round_id: "round-a".into(),
+                execution: revision_ref("exec-a", "r1"),
+                change_id: "change-a".into(),
+                reviewed_head: Some("head-a0".into()),
+                completeness: Completeness::Complete,
+                observation_id: Some("observation-a".into()),
+            },
+            sha,
+        ),
+        entity(
+            6,
+            "finding-a",
+            EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-a".into(),
+                source_finding_key: "rule-ledger-dup".into(),
+                round: revision_ref("round-a", "r1"),
+                reviewed_head: Some("head-a0".into()),
+                body: Some("Possible duplicate ledger entry.".into()),
+                disposition: Disposition::Open,
+                category: None,
+                invariants: vec![revision_ref("inv-1", "r1")],
+            },
+            sha,
+        ),
+        entity(
+            7,
+            "repair-a",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-a".into(),
+                execution: revision_ref("exec-a", "r1"),
+                round: Some(revision_ref("round-a", "r1")),
+                target_head: Some("head-a0".into()),
+                result_head: Some("head-a1".into()),
+                state: State::Failed,
+                sequence: Some(1),
+            },
+            sha,
+        ),
+        entity(
+            8,
+            "check-a",
+            EntityPayload::Verification {
+                check_id: "check-a".into(),
+                name: "ledger check".into(),
+                tested_head: Some("head-a1".into()),
+                state: State::Failed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(1),
+            },
+            sha,
+        ),
+        entity(
+            9,
+            "exec-b",
+            EntityPayload::Execution {
+                execution_id: "exec-b".into(),
+                work: revision_ref("work", "r1"),
+                state: State::Passed,
+                outcome: Some(revision_ref("outcome-b", "r1")),
+                base_head: Some("head-b0".into()),
+                result_head: Some("head-b1".into()),
+                started_at: None,
+                finished_at: None,
+            },
+            sha,
+        ),
+        entity(
+            9,
+            "invoke-b",
+            EntityPayload::Invocation {
+                invocation_id: "invoke-b".into(),
+                execution: revision_ref("exec-b", "r1"),
+                process_attempt_id: "process-b-1".into(),
+                state: State::Passed,
+            },
+            sha,
+        ),
+        entity(
+            10,
+            "round-b",
+            EntityPayload::ReviewRound {
+                round_id: "round-b".into(),
+                execution: revision_ref("exec-b", "r1"),
+                change_id: "change-b".into(),
+                reviewed_head: Some("head-b0".into()),
+                completeness: Completeness::Partial,
+                observation_id: None,
+            },
+            sha,
+        ),
+        entity(
+            10,
+            "finding-b",
+            EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-b".into(),
+                source_finding_key: "rule-ledger-gap".into(),
+                round: revision_ref("round-b", "r1"),
+                reviewed_head: Some("head-b0".into()),
+                body: None,
+                disposition: Disposition::Unknown,
+                category: None,
+                invariants: vec![],
+            },
+            sha,
+        ),
+        entity(
+            11,
+            "repair-b",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-b".into(),
+                execution: revision_ref("exec-b", "r1"),
+                round: Some(revision_ref("round-b", "r1")),
+                target_head: Some("head-b0".into()),
+                result_head: Some("head-b1".into()),
+                state: State::Passed,
+                sequence: Some(1),
+            },
+            sha,
+        ),
+    ];
+    // finding-b r1 was reported by the source rather than observed locally.
+    let mut entities_1 = entities_1;
+    for record in &mut entities_1 {
+        if record.source_id == "finding-b" {
+            record.body_json = record
+                .body_json
+                .replace(r#""kind":"observed""#, r#""kind":"source_claim""#);
+            record.body_sha256 = sha256(record.body_json.as_bytes());
+        }
+    }
+    let links_1 = vec![
+        link(
+            4,
+            ("link-exec-invoke-a", "r1", 1),
+            Relation::ExecutionHasInvocation,
+            ("exec-a", "r1"),
+            ("invoke-a", "r1"),
+            sha,
+        ),
+        link(
+            5,
+            ("link-exec-round-a", "r1", 1),
+            Relation::ExecutionHasRound,
+            ("exec-a", "r1"),
+            ("round-a", "r1"),
+            sha,
+        ),
+        link(
+            6,
+            ("link-round-finding-a", "r1", 1),
+            Relation::RoundHasFinding,
+            ("round-a", "r1"),
+            ("finding-a", "r1"),
+            sha,
+        ),
+        link(
+            6,
+            ("binding-finding-inv", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("finding-a", "r1"),
+            ("inv-1", "r1"),
+            sha,
+        ),
+        link(
+            7,
+            ("link-exec-repair-a", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-a", "r1"),
+            ("repair-a", "r1"),
+            sha,
+        ),
+        link(
+            7,
+            ("link-round-repair-a", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-a", "r1"),
+            ("repair-a", "r1"),
+            sha,
+        ),
+        link(
+            8,
+            ("binding-check-a", "r1", 1),
+            Relation::VerificationTestsRepair,
+            ("check-a", "r1"),
+            ("repair-a", "r1"),
+            sha,
+        ),
+        link(
+            9,
+            ("link-work-exec-a", "r1", 1),
+            Relation::WorkHasExecution,
+            ("work", "r1"),
+            ("exec-a", "r1"),
+            sha,
+        ),
+        link(
+            9,
+            ("link-work-exec-b", "r1", 1),
+            Relation::WorkHasExecution,
+            ("work", "r1"),
+            ("exec-b", "r1"),
+            sha,
+        ),
+        link(
+            9,
+            ("link-exec-invoke-b", "r1", 1),
+            Relation::ExecutionHasInvocation,
+            ("exec-b", "r1"),
+            ("invoke-b", "r1"),
+            sha,
+        ),
+        link(
+            10,
+            ("link-exec-round-b", "r1", 1),
+            Relation::ExecutionHasRound,
+            ("exec-b", "r1"),
+            ("round-b", "r1"),
+            sha,
+        ),
+        link(
+            10,
+            ("link-round-finding-b", "r1", 1),
+            Relation::RoundHasFinding,
+            ("round-b", "r1"),
+            ("finding-b", "r1"),
+            sha,
+        ),
+        link(
+            11,
+            ("link-exec-repair-b", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-b", "r1"),
+            ("repair-b", "r1"),
+            sha,
+        ),
+        link(
+            11,
+            ("link-round-repair-b", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-b", "r1"),
+            ("repair-b", "r1"),
+            sha,
+        ),
+        link(
+            11,
+            ("link-work-req", "r1", 1),
+            Relation::WorkHasRequirement,
+            ("work", "r1"),
+            ("req-1", "r1"),
+            sha,
+        ),
+        link(
+            11,
+            ("link-work-inv", "r1", 1),
+            Relation::WorkHasInvariant,
+            ("work", "r1"),
+            ("inv-1", "r1"),
+            sha,
+        ),
+    ];
+    let page_1 = export_page(
+        (SNAPSHOT_ID, SNAPSHOT_SEQ, None),
+        entities_1,
+        links_1,
+        vec![observations_descriptor.clone()],
+        vec![Gap {
+            code: GapCode::RetentionExpired,
+            scope: GapScope::History {
+                before_seq: RETAINED_FROM,
+            },
+            evidence_class: EvidenceClass::History,
+            reason: "History before the retention boundary was purged.".into(),
+        }],
+        (Some("cursor-page-2".into()), None),
+    );
+
+    // --- populated export, page 2: verified repair, correction, tombstone ---
+    let entities_2 = vec![
+        entity(
+            12,
+            "check-b",
+            EntityPayload::Verification {
+                check_id: "check-b".into(),
+                name: "ledger check".into(),
+                tested_head: Some("head-b1".into()),
+                state: State::Passed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(0),
+            },
+            sha,
+        ),
+        entity(
+            13,
+            "repair-c",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-c".into(),
+                execution: revision_ref("exec-b", "r1"),
+                round: None,
+                target_head: Some("head-b1".into()),
+                result_head: None,
+                state: State::Running,
+                sequence: Some(2),
+            },
+            sha,
+        ),
+        entity(
+            14,
+            "repair-d",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-d".into(),
+                execution: revision_ref("exec-b", "r1"),
+                round: None,
+                target_head: Some("head-b1".into()),
+                result_head: Some("head-b2".into()),
+                state: State::Passed,
+                sequence: Some(3),
+            },
+            sha,
+        ),
+        entity_rev(
+            15,
+            ("finding-a", "r2", 2),
+            Assertion::HumanInference {
+                author: "operator-a".into(),
+                tool: "taisan-review".into(),
+                version: "1.0.0".into(),
+                rationale: "Operator reconciled duplicate ledger entries.".into(),
+            },
+            EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-a".into(),
+                source_finding_key: "rule-ledger-dup".into(),
+                round: revision_ref("round-a", "r1"),
+                reviewed_head: Some("head-a0".into()),
+                body: Some("Confirmed duplicate ledger entry.".into()),
+                disposition: Disposition::Accepted,
+                category: Some("ledger".into()),
+                invariants: vec![revision_ref("inv-1", "r1")],
+            },
+            sha,
+        ),
+        make_record(
+            16,
+            ("finding-b", "r2", 2),
+            RecordKind::Entity,
+            Assertion::Observed,
+            sha,
+            RecordData::EntityTombstone {
+                entity_type: EntityType::FindingOccurrence,
+                reason: "Duplicate source entry.".into(),
+            },
+        ),
+        entity(
+            16,
+            "outcome-b",
+            EntityPayload::Outcome {
+                outcome_id: "outcome-b".into(),
+                execution: revision_ref("exec-b", "r1"),
+                scope: OutcomeScope::Execution,
+                state: State::Passed,
+                head: Some("head-b1".into()),
+            },
+            sha,
+        ),
+    ];
+    // outcome-b asserts a model interpretation of the recorded outcome.
+    let mut entities_2 = entities_2;
+    for record in &mut entities_2 {
+        if record.source_id == "outcome-b" {
+            let body: Value = serde_json::from_str(&record.body_json).unwrap();
+            let mut body = body;
+            body["assertion"] = json!({
+                "kind": "model_interpretation",
+                "author": "operator-a",
+                "tool": "taisan-export",
+                "version": "1.0.0",
+                "rationale": "Model summarized the recorded execution outcome.",
+            });
+            record.body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+            record.body_sha256 = sha256(record.body_json.as_bytes());
+        }
+    }
+    let links_2 = vec![
+        link(
+            12,
+            ("binding-check-b", "r1", 1),
+            Relation::VerificationTestsRepair,
+            ("check-b", "r1"),
+            ("repair-b", "r1"),
+            sha,
+        ),
+        link(
+            12,
+            ("binding-repair-b", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-b", "r1"),
+            ("finding-a", "r1"),
+            sha,
+        ),
+        link(
+            13,
+            ("link-exec-repair-c", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-b", "r1"),
+            ("repair-c", "r1"),
+            sha,
+        ),
+        link(
+            14,
+            ("link-exec-repair-d", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-b", "r1"),
+            ("repair-d", "r1"),
+            sha,
+        ),
+        link(
+            15,
+            ("binding-repair-d", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-d", "r1"),
+            ("finding-b", "r1"),
+            sha,
+        ),
+        link(
+            16,
+            ("binding-outcome-b", "r1", 1),
+            Relation::ExecutionHasOutcome,
+            ("exec-b", "r1"),
+            ("outcome-b", "r1"),
+            sha,
+        ),
+        // The running repair claims to address a finding the source reported
+        // but never emitted: this endpoint resolves only through the declared
+        // revision gap for finding-c, exercising the gap-resolution path.
+        link(
+            17,
+            ("binding-repair-c", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-c", "r1"),
+            ("finding-c", "r1"),
+            sha,
+        ),
+        // The source first attributed repair-c to round-b, then withdrew the
+        // relation: the tombstone is a successor revision of the link record
+        // itself, so selecting current revisions by revision_seq retires it.
+        link(
+            17,
+            ("link-round-repair-c", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-b", "r1"),
+            ("repair-c", "r1"),
+            sha,
+        ),
+        make_record(
+            18,
+            ("link-round-repair-c", "r2", 2),
+            RecordKind::Link,
+            Assertion::Observed,
+            sha,
+            RecordData::LinkTombstone {
+                relation: Relation::RoundHasRepair,
+                from: revision_ref("round-b", "r1"),
+                to: revision_ref("repair-c", "r1"),
+                reason: "Source withdrew the relation.".into(),
+            },
+        ),
+    ];
+    let page_2 = export_page(
+        (SNAPSHOT_ID, SNAPSHOT_SEQ, None),
+        entities_2,
+        links_2,
+        vec![raw_log_descriptor],
+        vec![
+            Gap {
+                code: GapCode::NotRecorded,
+                scope: GapScope::Revision {
+                    record: revision_ref("finding-c", "r1"),
+                },
+                evidence_class: EvidenceClass::Body,
+                reason: "Source reported a finding revision it never emitted.".into(),
+            },
+            Gap {
+                code: GapCode::SourceUnavailable,
+                scope: GapScope::Artifact {
+                    artifact_id: "raw-log".into(),
+                    sha256: sha256(b"unavailable raw log placeholder"),
+                },
+                evidence_class: EvidenceClass::Artifact,
+                reason: "Raw log artifact is unavailable from the source.".into(),
+            },
+        ],
+        (None, Some("checkpoint-populated".into())),
+    );
+
+    let page_1_file = write_pretty(
+        &dir.join("populated/export-page-01.json"),
+        &doc(
+            export_request(None, None),
+            accepted_export_envelope(&page_1, 1_700_000_000),
+        ),
+    );
+    let page_2_file = write_pretty(
+        &dir.join("populated/export-page-02.json"),
+        &doc(
+            export_request(None, Some("cursor-page-2")),
+            accepted_export_envelope(&page_2, 1_700_000_600),
+        ),
+    );
+    file_shas.push(("populated/export-page-01.json".into(), page_1_file.clone()));
+    file_shas.push(("populated/export-page-02.json".into(), page_2_file.clone()));
+    cases.push(json!({
+        "id": "populated-export",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Two-page populated export pinned to one snapshot_seq while the source keeps changing; the second page's observed timestamp is later than the first's. Covers a failed repair, a separately verified repair, an unconverged repair, an unverified repair, a corrected finding, a tombstone, missing evidence and declared-absent artifact/history gaps.",
+        "files": [
+            {"path": "populated/export-page-01.json", "sha256": page_1_file},
+            {"path": "populated/export-page-02.json", "sha256": page_2_file},
+        ],
+        "expect": {"outcome": "accept"},
+        "coverage": [
+            "success", "failure", "unconverged", "unverified", "correction",
+            "tombstone", "missing_evidence", "source_unavailable",
+            "retention_gap", "pagination"
+        ]
+    }));
+
+    // --- delta retry: resume after the populated checkpoint ---
+    // The endpoint resolves in retained history (finding-a r2 was emitted in
+    // the populated export), which is exactly what delta pagination permits.
+    let delta_links = vec![link(
+        45,
+        ("delta-addresses", "r1", 1),
+        Relation::RepairAddressesFinding,
+        ("repair-c", "r1"),
+        ("finding-a", "r2"),
+        sha,
+    )];
+    let delta_page = export_page(
+        (DELTA_SNAPSHOT, DELTA_SEQ, Some(SNAPSHOT_SEQ)),
+        vec![],
+        delta_links,
+        vec![],
+        vec![],
+        (None, Some("checkpoint-delta".into())),
+    );
+    let delta_file = write_pretty(
+        &dir.join("retry/delta-after-checkpoint.json"),
+        &doc(
+            export_request(Some("checkpoint-populated"), None),
+            accepted_export_envelope(&delta_page, 1_700_001_200),
+        ),
+    );
+    file_shas.push((
+        "retry/delta-after-checkpoint.json".into(),
+        delta_file.clone(),
+    ));
+    cases.push(json!({
+        "id": "delta-retry",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Resume export after the populated checkpoint. The link endpoint may resolve in retained history, exercising the delta path the populated checkpoint enables.",
+        "files": [{"path": "retry/delta-after-checkpoint.json", "sha256": delta_file}],
+        "expect": {"outcome": "accept"},
+        "coverage": ["retry"]
+    }));
+
+    // --- error envelopes ---
+    for (file, code, message) in [
+        (
+            "errors/snapshot-expired.json",
+            ErrorCode::SnapshotExpired,
+            "Snapshot expired.",
+        ),
+        (
+            "errors/checkpoint-expired.json",
+            ErrorCode::CheckpointExpired,
+            "Checkpoint expired.",
+        ),
+    ] {
+        let sha = write_pretty(
+            &dir.join(file),
+            &error_envelope(CommandKind::EvidenceExport, code, message),
+        );
+        file_shas.push((file.into(), sha.clone()));
+        cases.push(json!({
+            "id": file.trim_start_matches("errors/").trim_end_matches(".json"),
+            "kind": "export",
+            "shape": "envelope",
+            "description": "Typed error envelope for an expired export token.",
+            "files": [{"path": file, "sha256": sha}],
+            "expect": {"outcome": "error", "code": serde_json::to_value(code).unwrap()},
+            "coverage": ["expired_token"]
+        }));
+    }
+    for (file, code, message) in [
+        (
+            "errors/artifact-unavailable.json",
+            ErrorCode::ArtifactUnavailable,
+            "Artifact unavailable.",
+        ),
+        (
+            "errors/artifact-too-large.json",
+            ErrorCode::ArtifactTooLarge,
+            "Artifact too large.",
+        ),
+        (
+            "errors/digest-mismatch.json",
+            ErrorCode::DigestMismatch,
+            "Digest mismatch.",
+        ),
+    ] {
+        let sha = write_pretty(
+            &dir.join(file),
+            &error_envelope(CommandKind::EvidenceArtifact, code, message),
+        );
+        file_shas.push((file.into(), sha.clone()));
+        cases.push(json!({
+            "id": file.trim_start_matches("errors/").trim_end_matches(".json"),
+            "kind": "artifact",
+            "shape": "envelope",
+            "description": "Typed error envelope for an artifact request failure.",
+            "files": [{"path": file, "sha256": sha}],
+            "expect": {"outcome": "error", "code": serde_json::to_value(code).unwrap()},
+            "coverage": ["artifact_error"]
+        }));
+    }
+
+    // --- artifact fetch: accepted receipt plus payload bytes ---
+    let artifact_request = json!({
+        "protocol_version": PROTOCOL,
+        "artifact_id": "observations",
+        "sha256": payload_sha,
+    });
+    let artifact_result = ArtifactResult {
+        protocol_version: ProtocolVersion::V1,
+        descriptor: observations_descriptor.clone(),
+        bytes_written: payload_len,
+    };
+    let artifact_doc = doc(
+        artifact_request,
+        serde_json::to_value(QueryEnvelope {
+            schema_version: SchemaVersion::V1,
+            status: QueryStatus::Accepted,
+            command: Some(QueryCommand {
+                id: None,
+                kind: CommandKind::EvidenceArtifact,
+                actor: "rui-fixture".into(),
+                idempotency_key: None,
+            }),
+            work_id: None,
+            execution_id: None,
+            result: Some(artifact_result),
+            reason: None,
+            evidence_refs: vec![],
+            sources: Some(vec![QuerySource {
+                source: "taisan-fixture-source".into(),
+                availability: SourceAvailability::Known,
+                observed_unix_seconds: Some(1_700_000_600),
+            }]),
+            as_of: Some(SNAPSHOT_SEQ),
+        })
+        .unwrap(),
+    );
+    let artifact_file = write_pretty(
+        &dir.join("artifacts/fetch-observations.json"),
+        &artifact_doc,
+    );
+    file_shas.push((
+        "artifacts/fetch-observations.json".into(),
+        artifact_file.clone(),
+    ));
+    cases.push(json!({
+        "id": "artifact-fetch",
+        "kind": "artifact",
+        "shape": "request_envelope",
+        "description": "Artifact request returning the observations payload; descriptor digests verify against the literal payload bytes.",
+        "files": [{"path": "artifacts/fetch-observations.json", "sha256": artifact_file}],
+        "payload": {"path": "artifacts/observations.json", "sha256": payload_sha},
+        "expect": {"outcome": "accept"},
+        "coverage": ["artifact_success", "present_valid"]
+    }));
+
+    // --- tampered evidence: a valid page with one corrupted body digest ---
+    let mut tampered: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("populated/export-page-02.json")).unwrap(),
+    )
+    .unwrap();
+    {
+        let record = &mut tampered["envelope"]["result"]["entities"][0];
+        let digest = record["body_sha256"].as_str().unwrap();
+        let flipped = if digest.starts_with('0') { '1' } else { '0' };
+        record["body_sha256"] = Value::String(format!("{flipped}{}", &digest[1..]));
+    }
+    let tampered_sha = write_pretty(&dir.join("errors/tampered-body.json"), &tampered);
+    file_shas.push(("errors/tampered-body.json".into(), tampered_sha.clone()));
+    cases.push(json!({
+        "id": "tampered-body",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Present-but-invalid evidence: a well-formed page whose first record digest does not match its literal body bytes.",
+        "files": [{"path": "errors/tampered-body.json", "sha256": tampered_sha}],
+        "expect": {"outcome": "reject", "error": "BodyDigest"},
+        "coverage": ["present_invalid", "tampered_digest"]
+    }));
+
+    // --- unknown major protocol version: a bare page document ---
+    let mut unknown: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("populated/export-page-01.json")).unwrap(),
+    )
+    .unwrap();
+    unknown["envelope"]["result"]["protocol_version"] = json!("rui-evidence/9");
+    let unknown = unknown["envelope"]["result"].clone();
+    let unknown_sha = write_pretty(&dir.join("errors/unknown-version.json"), &unknown);
+    file_shas.push(("errors/unknown-version.json".into(), unknown_sha.clone()));
+    cases.push(json!({
+        "id": "unknown-version",
+        "kind": "page",
+        "shape": "page",
+        "description": "A bare export page carrying an unknown major protocol version.",
+        "files": [{"path": "errors/unknown-version.json", "sha256": unknown_sha}],
+        "expect": {"outcome": "reject", "error": "UnsupportedProtocol"},
+        "coverage": ["unknown_version"]
+    }));
+
+    let manifest = json!({
+        "manifest_version": "rui-fixtures/1",
+        "protocol_version": PROTOCOL,
+        "generated_by": "cargo run --example gen_fixtures",
+        "cases": cases,
+    });
+    write_pretty(&dir.join("manifest.json"), &manifest);
+    let mut summary = String::new();
+    for (path, _) in &file_shas {
+        let _ = writeln!(summary, "  {path}");
+    }
+    println!("wrote {} fixture files:\n{summary}", file_shas.len() + 1);
+}

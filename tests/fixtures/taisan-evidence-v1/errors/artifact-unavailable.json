@@ -1,0 +1,18 @@
+{
+  "command": {
+    "actor": "rui-fixture",
+    "id": null,
+    "idempotency_key": null,
+    "kind": "evidence_artifact"
+  },
+  "evidence_refs": [],
+  "execution_id": null,
+  "reason": {
+    "code": "artifact_unavailable",
+    "message": "Artifact unavailable."
+  },
+  "result": null,
+  "schema_version": "1",
+  "status": "error",
+  "work_id": null
+}

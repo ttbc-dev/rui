@@ -1,0 +1,134 @@
+{
+  "binding-check-a": {
+    "r1": "Synthetic retained observation for binding-check-a r1."
+  },
+  "binding-check-b": {
+    "r1": "Synthetic retained observation for binding-check-b r1."
+  },
+  "binding-finding-inv": {
+    "r1": "Synthetic retained observation for binding-finding-inv r1."
+  },
+  "binding-outcome-b": {
+    "r1": "Synthetic retained observation for binding-outcome-b r1."
+  },
+  "binding-repair-b": {
+    "r1": "Synthetic retained observation for binding-repair-b r1."
+  },
+  "binding-repair-c": {
+    "r1": "Synthetic retained observation for binding-repair-c r1."
+  },
+  "binding-repair-d": {
+    "r1": "Synthetic retained observation for binding-repair-d r1."
+  },
+  "check-a": {
+    "r1": "Synthetic retained observation for check-a r1."
+  },
+  "check-b": {
+    "r1": "Synthetic retained observation for check-b r1."
+  },
+  "delta-addresses": {
+    "r1": "Synthetic retained observation for delta-addresses r1."
+  },
+  "exec-a": {
+    "r1": "Synthetic retained observation for exec-a r1."
+  },
+  "exec-b": {
+    "r1": "Synthetic retained observation for exec-b r1."
+  },
+  "finding-a": {
+    "r1": "Synthetic retained observation for finding-a r1.",
+    "r2": "Synthetic retained observation for finding-a r2."
+  },
+  "finding-b": {
+    "r1": "Synthetic retained observation for finding-b r1.",
+    "r2": "Synthetic retained observation for finding-b r2."
+  },
+  "inv-1": {
+    "r1": "Synthetic retained observation for inv-1 r1."
+  },
+  "invoke-a": {
+    "r1": "Synthetic retained observation for invoke-a r1."
+  },
+  "invoke-b": {
+    "r1": "Synthetic retained observation for invoke-b r1."
+  },
+  "link-exec-invoke-a": {
+    "r1": "Synthetic retained observation for link-exec-invoke-a r1."
+  },
+  "link-exec-invoke-b": {
+    "r1": "Synthetic retained observation for link-exec-invoke-b r1."
+  },
+  "link-exec-repair-a": {
+    "r1": "Synthetic retained observation for link-exec-repair-a r1."
+  },
+  "link-exec-repair-b": {
+    "r1": "Synthetic retained observation for link-exec-repair-b r1."
+  },
+  "link-exec-repair-c": {
+    "r1": "Synthetic retained observation for link-exec-repair-c r1."
+  },
+  "link-exec-repair-d": {
+    "r1": "Synthetic retained observation for link-exec-repair-d r1."
+  },
+  "link-exec-round-a": {
+    "r1": "Synthetic retained observation for link-exec-round-a r1."
+  },
+  "link-exec-round-b": {
+    "r1": "Synthetic retained observation for link-exec-round-b r1."
+  },
+  "link-round-finding-a": {
+    "r1": "Synthetic retained observation for link-round-finding-a r1."
+  },
+  "link-round-finding-b": {
+    "r1": "Synthetic retained observation for link-round-finding-b r1."
+  },
+  "link-round-repair-a": {
+    "r1": "Synthetic retained observation for link-round-repair-a r1."
+  },
+  "link-round-repair-b": {
+    "r1": "Synthetic retained observation for link-round-repair-b r1."
+  },
+  "link-round-repair-c": {
+    "r1": "Synthetic retained observation for link-round-repair-c r1.",
+    "r2": "Synthetic retained observation for link-round-repair-c r2."
+  },
+  "link-work-exec-a": {
+    "r1": "Synthetic retained observation for link-work-exec-a r1."
+  },
+  "link-work-exec-b": {
+    "r1": "Synthetic retained observation for link-work-exec-b r1."
+  },
+  "link-work-inv": {
+    "r1": "Synthetic retained observation for link-work-inv r1."
+  },
+  "link-work-req": {
+    "r1": "Synthetic retained observation for link-work-req r1."
+  },
+  "outcome-b": {
+    "r1": "Synthetic retained observation for outcome-b r1."
+  },
+  "repair-a": {
+    "r1": "Synthetic retained observation for repair-a r1."
+  },
+  "repair-b": {
+    "r1": "Synthetic retained observation for repair-b r1."
+  },
+  "repair-c": {
+    "r1": "Synthetic retained observation for repair-c r1."
+  },
+  "repair-d": {
+    "r1": "Synthetic retained observation for repair-d r1."
+  },
+  "req-1": {
+    "r1": "Synthetic retained observation for req-1 r1."
+  },
+  "round-a": {
+    "r1": "Synthetic retained observation for round-a r1."
+  },
+  "round-b": {
+    "r1": "Synthetic retained observation for round-b r1."
+  },
+  "work": {
+    "r1": "Synthetic retained observation for work r1."
+  }
+}
