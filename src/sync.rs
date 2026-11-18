@@ -1,0 +1,1475 @@
+//! Sync boundary: normalize a verified wire batch into domain evidence.
+//!
+//! `normalize` consumes pages that already passed `validate_page_sequence`
+//! and emits the domain graph (plan §6). It creates only relations the source
+//! explicitly states; declared gaps are preserved as coverage and never
+//! completed into edges.
+
+use crate::model::*;
+use crate::protocol::{
+    self, ExportPage, Record, RecordBody, RecordData, Relation, ValidationError,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Revisions already held by the local store from earlier syncs. Delta
+/// pages reference retained history that is not re-emitted; these entries
+/// let endpoints resolve to previously stored nodes (plan §7) without
+/// fabricating them.
+#[derive(Debug, Default)]
+pub struct StoredIndex {
+    /// Revisions stored as domain nodes, keyed by (source_id, revision).
+    pub nodes: BTreeMap<(String, String), NodeId>,
+    /// Revisions the store holds that are not domain nodes (works,
+    /// invocations, rounds, links) — existence checks only.
+    pub non_nodes: BTreeSet<(String, String)>,
+}
+
+/// A verified export batch plus the time it was fetched (`envelope.as_of`).
+pub struct WireBatch<'a> {
+    pub pages: &'a [ExportPage],
+    pub fetched_at: Option<i64>,
+    /// Revisions already in the local store; delta endpoints may resolve
+    /// into them. `None` on a first sync.
+    pub stored: Option<&'a StoredIndex>,
+}
+
+impl<'a> WireBatch<'a> {
+    pub fn new(pages: &'a [ExportPage]) -> Self {
+        Self {
+            pages,
+            fetched_at: None,
+            stored: None,
+        }
+    }
+
+    pub fn fetched_at(mut self, fetched_at: Option<i64>) -> Self {
+        self.fetched_at = fetched_at;
+        self
+    }
+
+    pub fn stored(mut self, index: &'a StoredIndex) -> Self {
+        self.stored = Some(index);
+        self
+    }
+}
+
+#[derive(Debug)]
+pub enum NormalizeError {
+    EmptyBatch,
+    /// Pages in one batch disagree on installation identity.
+    InconsistentInstallation,
+    InconsistentEpoch,
+    InconsistentSnapshot,
+    /// A record body failed the wire-level parse (the batch should already
+    /// be validated, so this indicates the precondition was skipped).
+    Wire(ValidationError),
+    /// A source-asserted relation endpoint is neither emitted nor declared
+    /// absent. Undeclared dangling references are invalid.
+    DanglingEndpoint {
+        record: SourceRevision,
+        endpoint: SourceRevision,
+    },
+    /// The endpoint revision was emitted but does not map to a domain node
+    /// (e.g. a link pointing at a work or review round where a finding is
+    /// expected).
+    NonNodeEndpoint {
+        record: SourceRevision,
+        endpoint: SourceRevision,
+    },
+    /// The endpoint resolves to a domain node of the wrong kind for this
+    /// relation (e.g. a verification link emitted as targeting a finding).
+    WrongKindEndpoint {
+        record: SourceRevision,
+        endpoint: SourceRevision,
+    },
+}
+
+impl std::fmt::Display for NormalizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyBatch => f.write_str("export batch contains no pages"),
+            Self::InconsistentInstallation => f.write_str("pages disagree on installation_id"),
+            Self::InconsistentEpoch => f.write_str("pages disagree on store_epoch"),
+            Self::InconsistentSnapshot => f.write_str("pages disagree on snapshot identity"),
+            Self::Wire(e) => write!(f, "record body failed wire parse: {e}"),
+            Self::DanglingEndpoint { record, endpoint } => write!(
+                f,
+                "record {}/{} references undeclared dangling endpoint {}/{}",
+                record.source_id, record.revision, endpoint.source_id, endpoint.revision
+            ),
+            Self::NonNodeEndpoint { record, endpoint } => write!(
+                f,
+                "record {}/{} endpoint {}/{} is emitted but not a domain node",
+                record.source_id, record.revision, endpoint.source_id, endpoint.revision
+            ),
+            Self::WrongKindEndpoint { record, endpoint } => write!(
+                f,
+                "record {}/{} endpoint {}/{} is a node of the wrong kind for this relation",
+                record.source_id, record.revision, endpoint.source_id, endpoint.revision
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NormalizeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+type RecordKey = (String, String);
+
+/// How an endpoint revision resolves inside the batch.
+#[derive(Clone)]
+enum Resolution {
+    /// Emitted entity revision that maps to a domain node.
+    Node(NodeId),
+    /// Revision held by the local store as a domain node from an earlier
+    /// sync — a valid edge endpoint whose kind is unknown locally.
+    Stored(NodeId),
+    /// Declared absent by a source gap — the edge stays out of the graph.
+    CoveredByGap,
+    /// Neither emitted nor declared: invalid.
+    Dangling,
+    /// Emitted but not a domain node kind (e.g. a round used as a link `to`).
+    NotANode,
+}
+
+/// References embedded in an entity payload that normalize keeps as
+/// provenance. Invocation/ReviewRound `execution` is excluded — it is the
+/// fold container and is checked strictly (hard error on failure).
+fn embedded_refs(entity: &protocol::EntityPayload) -> Vec<(&'static str, &protocol::RevisionRef)> {
+    use protocol::EntityPayload as E;
+    let mut out: Vec<(&'static str, &protocol::RevisionRef)> = Vec::new();
+    match entity {
+        E::Work {
+            requirements,
+            constraints,
+            dispatch_source,
+            ..
+        } => {
+            for r in requirements {
+                out.push(("work.requirements", r));
+            }
+            for r in constraints {
+                out.push(("work.constraints", r));
+            }
+            if let Some(r) = dispatch_source {
+                out.push(("work.dispatch_source", r));
+            }
+        }
+        E::Execution { work, outcome, .. } => {
+            out.push(("execution.work", work));
+            if let Some(o) = outcome {
+                out.push(("execution.outcome", o));
+            }
+        }
+        E::Invocation { .. } | E::ReviewRound { .. } | E::Verification { .. } => {}
+        E::FindingOccurrence {
+            round, invariants, ..
+        } => {
+            out.push(("finding.round", round));
+            for i in invariants {
+                out.push(("finding.invariants", i));
+            }
+        }
+        E::RepairAttempt {
+            execution, round, ..
+        } => {
+            out.push(("repair.execution", execution));
+            if let Some(r) = round {
+                out.push(("repair.round", r));
+            }
+        }
+        E::Outcome { execution, .. } => out.push(("outcome.execution", execution)),
+        E::Requirement {
+            source_revision, ..
+        }
+        | E::Invariant {
+            source_revision, ..
+        } => {
+            if let Some(r) = source_revision {
+                out.push(("source_revision", r));
+            }
+        }
+    }
+    out
+}
+
+/// Which domain node payload a wire entity maps to, if any.
+fn node_payload(body: &RecordBody) -> Option<NodeData> {
+    let RecordData::Entity { entity } = &body.data else {
+        return None;
+    };
+    let head = |h: &Option<String>| h.clone().map(Head);
+    let rev = |r: &protocol::RevisionRef| SourceRevision {
+        source_id: SourceId(r.source_id.clone()),
+        revision: Revision(r.revision.clone()),
+    };
+    let prov = |p: &protocol::Provenance| match p {
+        protocol::Provenance::Dispatch => Attribution::Dispatch,
+        protocol::Provenance::Annotation => Attribution::Annotation,
+    };
+    Some(match entity {
+        protocol::EntityPayload::Execution {
+            execution_id,
+            work,
+            state,
+            base_head,
+            result_head,
+            started_at,
+            finished_at,
+            ..
+        } => NodeData::Run(RunData {
+            work: rev(work),
+            work_retracted: false,
+            execution_id: execution_id.clone(),
+            state: RunState::from(*state),
+            base_head: head(base_head),
+            result_head: head(result_head),
+            started_at: started_at.clone(),
+            finished_at: finished_at.clone(),
+            invocations: Vec::new(),
+            rounds: Vec::new(),
+        }),
+        protocol::EntityPayload::FindingOccurrence {
+            occurrence_id,
+            source_finding_key,
+            round,
+            reviewed_head,
+            body: finding_body,
+            disposition,
+            category,
+            invariants,
+        } => NodeData::Finding(FindingData {
+            occurrence_id: occurrence_id.clone(),
+            source_finding_key: source_finding_key.clone(),
+            round: rev(round),
+            reviewed_head: head(reviewed_head),
+            body: finding_body.clone(),
+            status: match disposition {
+                protocol::Disposition::Open => FindingStatus::Open,
+                protocol::Disposition::Accepted => FindingStatus::Accepted,
+                protocol::Disposition::Dismissed => FindingStatus::Dismissed,
+                protocol::Disposition::Resolved => FindingStatus::Resolved,
+                protocol::Disposition::Unknown => FindingStatus::Unknown,
+            },
+            category: category.clone(),
+            invariants: invariants.iter().map(rev).collect(),
+        }),
+        protocol::EntityPayload::RepairAttempt {
+            attempt_id,
+            execution,
+            round,
+            target_head,
+            result_head,
+            state,
+            sequence,
+        } => NodeData::Remediation(RemediationData {
+            attempt_id: attempt_id.clone(),
+            execution: rev(execution),
+            round: round.as_ref().map(rev),
+            target_head: head(target_head),
+            result_head: head(result_head),
+            status: RemediationStatus::from(*state),
+            sequence: *sequence,
+        }),
+        protocol::EntityPayload::Verification {
+            check_id,
+            name,
+            tested_head,
+            state,
+            scope,
+            exit_code,
+        } => NodeData::Verification(VerificationData {
+            check_id: check_id.clone(),
+            name: name.clone(),
+            tested_head: head(tested_head),
+            status: VerificationStatus::from(*state),
+            scope: match scope {
+                protocol::VerificationScope::Targeted => VerificationScope::Targeted,
+                protocol::VerificationScope::Workspace => VerificationScope::Workspace,
+                protocol::VerificationScope::Integration => VerificationScope::Integration,
+                protocol::VerificationScope::Unknown => VerificationScope::Unknown,
+            },
+            exit_code: *exit_code,
+        }),
+        protocol::EntityPayload::Outcome {
+            outcome_id,
+            execution,
+            scope,
+            state,
+            head: outcome_head,
+        } => NodeData::Outcome(OutcomeData {
+            outcome_id: outcome_id.clone(),
+            execution: rev(execution),
+            scope: match scope {
+                protocol::OutcomeScope::Execution => OutcomeScope::Execution,
+                protocol::OutcomeScope::Review => OutcomeScope::Review,
+                protocol::OutcomeScope::Publication => OutcomeScope::Publication,
+            },
+            status: OutcomeStatus::from(*state),
+            head: head(outcome_head),
+        }),
+        protocol::EntityPayload::Requirement {
+            requirement_id,
+            text,
+            category,
+            provenance,
+            source_revision,
+        } => NodeData::Requirement(RequirementData {
+            requirement_id: requirement_id.clone(),
+            text: text.clone(),
+            category: category.clone(),
+            provenance: prov(provenance),
+            source_revision: source_revision.as_ref().map(rev),
+        }),
+        protocol::EntityPayload::Invariant {
+            invariant_id,
+            text,
+            category,
+            provenance,
+            source_revision,
+        } => NodeData::Invariant(InvariantData {
+            invariant_id: invariant_id.clone(),
+            text: text.clone(),
+            category: category.clone(),
+            provenance: prov(provenance),
+            source_revision: source_revision.as_ref().map(rev),
+        }),
+        // Work collapses to Run.work; Invocation and ReviewRound fold into
+        // the run they belong to (an invocation is not an independent run).
+        protocol::EntityPayload::Work { .. }
+        | protocol::EntityPayload::Invocation { .. }
+        | protocol::EntityPayload::ReviewRound { .. } => return None,
+    })
+}
+
+fn provenance(
+    installation: &str,
+    epoch: &str,
+    record: &Record,
+    body: &RecordBody,
+    fetched_at: Option<i64>,
+) -> Provenance {
+    let assertion = match &body.assertion {
+        protocol::Assertion::Observed => Assertion::Observed,
+        protocol::Assertion::SourceClaim => Assertion::SourceClaim,
+        protocol::Assertion::HumanInference {
+            author,
+            tool,
+            version,
+            rationale,
+        } => Assertion::HumanInference {
+            author: author.clone(),
+            tool: tool.clone(),
+            version: version.clone(),
+            rationale: rationale.clone(),
+        },
+        protocol::Assertion::ModelInterpretation {
+            author,
+            tool,
+            version,
+            rationale,
+        } => Assertion::ModelInterpretation {
+            author: author.clone(),
+            tool: tool.clone(),
+            version: version.clone(),
+            rationale: rationale.clone(),
+        },
+    };
+    Provenance {
+        identity: SourceIdentity {
+            installation: InstallationId(installation.into()),
+            epoch: StoreEpoch(epoch.into()),
+            source_id: SourceId(record.source_id.clone()),
+            revision: Revision(record.revision.clone()),
+            revision_seq: record.revision_seq,
+        },
+        body_sha256: Digest(record.body_sha256.clone()),
+        source_seq: record.change_seq,
+        assertion,
+        source_refs: body
+            .source_refs
+            .iter()
+            .map(|r| SourceReference {
+                artifact_id: r.artifact_id.clone(),
+                sha256: Digest(r.sha256.clone()),
+                locator: match &r.locator {
+                    protocol::Locator::JsonPointer { pointer } => {
+                        Locator::JsonPointer(pointer.clone())
+                    }
+                    protocol::Locator::ByteRange { start, end } => Locator::ByteRange {
+                        start: *start,
+                        end: *end,
+                    },
+                },
+            })
+            .collect(),
+        fetched_at,
+        mapping_version: MAPPING_VERSION,
+    }
+}
+
+fn source_revision(r: &protocol::RevisionRef) -> SourceRevision {
+    SourceRevision {
+        source_id: SourceId(r.source_id.clone()),
+        revision: Revision(r.revision.clone()),
+    }
+}
+
+/// Normalize a verified wire batch into domain nodes, edges and coverage.
+///
+/// `batch.pages` must have passed `validate_page_sequence` and share one
+/// snapshot. Endpoint revisions resolve against the whole batch plus
+/// `batch.stored` (revisions held by the local store from earlier syncs —
+/// required for delta pages, plan §7). Endpoints that resolve only through
+/// a declared gap produce no edge, undeclared dangling endpoints are
+/// rejected, emitted-but-non-node endpoints or containers are rejected as
+/// `NonNodeEndpoint`, and endpoints resolving to a node of the wrong kind
+/// for the relation are rejected as `WrongKindEndpoint`.
+pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
+    let first = batch.pages.first().ok_or(NormalizeError::EmptyBatch)?;
+    for page in batch.pages {
+        if page.installation_id != first.installation_id {
+            return Err(NormalizeError::InconsistentInstallation);
+        }
+        if page.store_epoch != first.store_epoch {
+            return Err(NormalizeError::InconsistentEpoch);
+        }
+        if page.snapshot_id != first.snapshot_id || page.snapshot_seq != first.snapshot_seq {
+            return Err(NormalizeError::InconsistentSnapshot);
+        }
+    }
+    let installation = first.installation_id.as_str();
+    let epoch = first.store_epoch.as_str();
+
+    // Parse every record body once, keyed by (source_id, revision).
+    let mut bodies: BTreeMap<RecordKey, (&Record, RecordBody)> = BTreeMap::new();
+    for page in batch.pages {
+        for record in &page.entities {
+            let body = protocol::parse_record(record, protocol::RecordKind::Entity)
+                .map_err(NormalizeError::Wire)?;
+            bodies.insert(
+                (record.source_id.clone(), record.revision.clone()),
+                (record, body),
+            );
+        }
+        for record in &page.links {
+            let body = protocol::parse_record(record, protocol::RecordKind::Link)
+                .map_err(NormalizeError::Wire)?;
+            bodies.insert(
+                (record.source_id.clone(), record.revision.clone()),
+                (record, body),
+            );
+        }
+    }
+
+    // Declared gaps: coverage entries plus the set of revisions a link
+    // endpoint may resolve through.
+    let mut coverage: Vec<Coverage> = Vec::new();
+    let mut declared: BTreeSet<RecordKey> = BTreeSet::new();
+    for page in batch.pages {
+        for gap in &page.gaps {
+            let scope = match &gap.scope {
+                protocol::GapScope::Revision { record } => {
+                    declared.insert((record.source_id.clone(), record.revision.clone()));
+                    CoverageScope::Revision {
+                        source_id: SourceId(record.source_id.clone()),
+                        revision: Revision(record.revision.clone()),
+                    }
+                }
+                protocol::GapScope::Artifact {
+                    artifact_id,
+                    sha256,
+                } => CoverageScope::Artifact {
+                    artifact_id: artifact_id.clone(),
+                    sha256: Digest(sha256.clone()),
+                },
+                protocol::GapScope::History { before_seq } => CoverageScope::History {
+                    before_seq: *before_seq,
+                },
+            };
+            let code = match gap.code {
+                protocol::GapCode::NotRecorded => CoverageCode::NotRecorded,
+                protocol::GapCode::NotYetObserved => CoverageCode::NotYetObserved,
+                protocol::GapCode::RetentionExpired => CoverageCode::RetentionExpired,
+                protocol::GapCode::SourceUnavailable => CoverageCode::SourceUnavailable,
+            };
+            let class = match gap.evidence_class {
+                protocol::EvidenceClass::Body => EvidenceClass::Body,
+                protocol::EvidenceClass::Relation => EvidenceClass::Relation,
+                protocol::EvidenceClass::Artifact => EvidenceClass::Artifact,
+                protocol::EvidenceClass::History => EvidenceClass::History,
+                protocol::EvidenceClass::Intent => EvidenceClass::Intent,
+            };
+            coverage.push(Coverage {
+                class,
+                code,
+                scope,
+                reason: gap.reason.clone(),
+            });
+        }
+    }
+
+    let identity = |record: &Record| SourceIdentity {
+        installation: InstallationId(installation.into()),
+        epoch: StoreEpoch(epoch.into()),
+        source_id: SourceId(record.source_id.clone()),
+        revision: Revision(record.revision.clone()),
+        revision_seq: record.revision_seq,
+    };
+
+    let entity_at = |r: &protocol::RevisionRef| -> Option<&RecordBody> {
+        bodies
+            .get(&(r.source_id.clone(), r.revision.clone()))
+            .map(|(_, b)| b)
+    };
+
+    // Which domain node kind a wire entity type maps to; a tombstone of a
+    // non-node type retires a folded attribute instead of a node (work,
+    // invocations and rounds fold into runs). Kept exhaustive so a new
+    // EntityType variant is a compile error here.
+    let node_kind_of = |t: &protocol::EntityType| -> Option<NodeKind> {
+        Some(match t {
+            protocol::EntityType::Execution => NodeKind::Run,
+            protocol::EntityType::FindingOccurrence => NodeKind::Finding,
+            protocol::EntityType::RepairAttempt => NodeKind::Remediation,
+            protocol::EntityType::Verification => NodeKind::Verification,
+            protocol::EntityType::Outcome => NodeKind::Outcome,
+            protocol::EntityType::Requirement => NodeKind::Requirement,
+            protocol::EntityType::Invariant => NodeKind::Invariant,
+            protocol::EntityType::Work
+            | protocol::EntityType::Invocation
+            | protocol::EntityType::ReviewRound => return None,
+        })
+    };
+
+    // Pass 1: entities → nodes; collect run attachments declared by entity
+    // fields (invocation.execution, round.execution). `node_ids` records
+    // exactly which source revisions produced a node so endpoint resolution
+    // below can never disagree with the emitted graph.
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut node_ids: BTreeMap<RecordKey, NodeId> = BTreeMap::new();
+    let mut invocations: Vec<(SourceRevision, protocol::RevisionRef, InvocationData)> = Vec::new();
+    let mut rounds: Vec<(SourceRevision, protocol::RevisionRef, u64)> = Vec::new();
+    // Tombstones of non-node records: they retire a folded attribute
+    // (run.work / run.invocations / run.rounds), not a domain node.
+    let mut container_retractions: Vec<(String, String, protocol::EntityType, String)> = Vec::new();
+    for page in batch.pages {
+        for record in &page.entities {
+            let (_, body) = &bodies[&(record.source_id.clone(), record.revision.clone())];
+            let prov = provenance(installation, epoch, record, body, batch.fetched_at);
+            let self_rev = || SourceRevision {
+                source_id: SourceId(record.source_id.clone()),
+                revision: Revision(record.revision.clone()),
+            };
+            // Embedded payload references are provenance, not edges —
+            // but a reference outside the batch, the store and declared
+            // gaps is recorded so an unverifiable attribute never goes
+            // silently unchecked.
+            if let RecordData::Entity { entity } = &body.data {
+                for (field, r) in embedded_refs(entity) {
+                    let key = (r.source_id.clone(), r.revision.clone());
+                    let stored = batch
+                        .stored
+                        .is_some_and(|s| s.nodes.contains_key(&key) || s.non_nodes.contains(&key));
+                    if !bodies.contains_key(&key) && !declared.contains(&key) && !stored {
+                        coverage.push(Coverage {
+                            class: EvidenceClass::Relation,
+                            code: CoverageCode::UnplaceableRelation,
+                            scope: CoverageScope::Revision {
+                                source_id: SourceId(record.source_id.clone()),
+                                revision: Revision(record.revision.clone()),
+                            },
+                            reason: format!(
+                                "{field} references {}/{} which is outside the exported history.",
+                                r.source_id, r.revision
+                            ),
+                        });
+                    }
+                }
+            }
+            let data = match &body.data {
+                RecordData::Entity { entity } => match entity {
+                    protocol::EntityPayload::Invocation {
+                        execution,
+                        process_attempt_id,
+                        state,
+                        ..
+                    } => {
+                        invocations.push((
+                            self_rev(),
+                            execution.clone(),
+                            InvocationData {
+                                source: self_rev(),
+                                revision_seq: record.revision_seq,
+                                process_attempt_id: process_attempt_id.clone(),
+                                state: InvocationState::from(*state),
+                                retracted: false,
+                            },
+                        ));
+                        continue;
+                    }
+                    protocol::EntityPayload::ReviewRound { execution, .. } => {
+                        rounds.push((self_rev(), execution.clone(), record.revision_seq));
+                        continue;
+                    }
+                    protocol::EntityPayload::Work { .. } => continue,
+                    _ => match node_payload(body) {
+                        Some(d) => d,
+                        None => continue,
+                    },
+                },
+                RecordData::EntityTombstone {
+                    entity_type,
+                    reason,
+                } => match node_kind_of(entity_type) {
+                    Some(of) => NodeData::Retracted {
+                        of,
+                        reason: reason.clone(),
+                    },
+                    None => {
+                        container_retractions.push((
+                            record.source_id.clone(),
+                            record.revision.clone(),
+                            *entity_type,
+                            reason.clone(),
+                        ));
+                        continue;
+                    }
+                },
+                _ => continue, // link data (never present in the entities array)
+            };
+            let id = identity(record).node_id();
+            node_ids.insert(
+                (record.source_id.clone(), record.revision.clone()),
+                id.clone(),
+            );
+            nodes.push(Node {
+                id,
+                provenance: prov,
+                data,
+            });
+        }
+    }
+
+    // Resolve a revision ref exactly as pass 1 or an earlier sync recorded
+    // it: emitted node revisions (including retracted ones) resolve;
+    // stored node revisions resolve; emitted/stored non-node records
+    // report NonNode; declared gaps cover; anything else dangles.
+    let resolve = |r: &protocol::RevisionRef| -> Resolution {
+        let key = (r.source_id.clone(), r.revision.clone());
+        if let Some(id) = node_ids.get(&key) {
+            return Resolution::Node(id.clone());
+        }
+        if bodies.contains_key(&key) {
+            return Resolution::NotANode;
+        }
+        if let Some(stored) = batch.stored {
+            if let Some(id) = stored.nodes.get(&key) {
+                return Resolution::Stored(id.clone());
+            }
+            if stored.non_nodes.contains(&key) {
+                return Resolution::NotANode;
+            }
+        }
+        if declared.contains(&key) {
+            Resolution::CoveredByGap
+        } else {
+            Resolution::Dangling
+        }
+    };
+    // Existence for endpoints that need not be nodes: emitted, declared
+    // absent, or already held by the store.
+    let stored_has = |key: &RecordKey| -> bool {
+        batch
+            .stored
+            .is_some_and(|s| s.nodes.contains_key(key) || s.non_nodes.contains(key))
+    };
+
+    // Apply non-node tombstones to folded attributes: a run keeps its
+    // work reference but flags it retracted when the source retired the
+    // work record.
+    for node in &mut nodes {
+        if let NodeData::Run(run) = &mut node.data
+            && container_retractions.iter().any(|(s, _, t, _)| {
+                *t == protocol::EntityType::Work && s == run.work.source_id.as_str()
+            })
+        {
+            run.work_retracted = true;
+        }
+    }
+
+    // Fold invocations and rounds into their run. A container outside the
+    // exported history is coverage, never a fabricated edge; a container
+    // that resolves to a non-node is invalid, same as for link endpoints.
+    let is_retracted = |sid: &SourceId, t: protocol::EntityType| -> bool {
+        container_retractions
+            .iter()
+            .any(|(s, _, ty, _)| *ty == t && s == sid.as_str())
+    };
+    for (iref, exec_ref, mut invocation) in invocations {
+        invocation.retracted = is_retracted(&iref.source_id, protocol::EntityType::Invocation);
+        match resolve(&exec_ref) {
+            Resolution::Node(run_id) => {
+                match nodes.iter_mut().find(|n| n.id == run_id) {
+                    Some(Node {
+                        data: NodeData::Run(run),
+                        ..
+                    }) => run.invocations.push(invocation),
+                    // Resolved to a node of a different kind (e.g. a
+                    // retracted execution revision): coverage, never a
+                    // silent drop.
+                    _ => coverage.push(Coverage {
+                        class: EvidenceClass::Relation,
+                        code: CoverageCode::UnplaceableRelation,
+                        scope: CoverageScope::Revision {
+                            source_id: iref.source_id,
+                            revision: iref.revision,
+                        },
+                        reason: "Invocation's execution is not a run node.".into(),
+                    }),
+                }
+            }
+            // The container lives in stored history; the run node is not
+            // in this batch, so the attachment cannot be written here.
+            Resolution::Stored(_) => coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: iref.source_id,
+                    revision: iref.revision,
+                },
+                reason: "Invocation's execution is in stored history.".into(),
+            }),
+            Resolution::CoveredByGap => coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: iref.source_id,
+                    revision: iref.revision,
+                },
+                reason: "Invocation's execution is outside the exported history.".into(),
+            }),
+            Resolution::NotANode => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    record: iref,
+                    endpoint: source_revision(&exec_ref),
+                });
+            }
+            Resolution::Dangling => {
+                return Err(NormalizeError::DanglingEndpoint {
+                    record: iref,
+                    endpoint: source_revision(&exec_ref),
+                });
+            }
+        }
+    }
+    for (rref, exec_ref, revision_seq) in rounds {
+        let retracted = is_retracted(&rref.source_id, protocol::EntityType::ReviewRound);
+        match resolve(&exec_ref) {
+            Resolution::Node(run_id) => {
+                match nodes.iter_mut().find(|n| n.id == run_id) {
+                    Some(Node {
+                        data: NodeData::Run(run),
+                        ..
+                    }) => run.rounds.push(RoundRef {
+                        source: rref,
+                        revision_seq,
+                        retracted,
+                    }),
+                    // Resolved to a node of a different kind (e.g. a
+                    // retracted execution revision): coverage, never a
+                    // silent drop.
+                    _ => coverage.push(Coverage {
+                        class: EvidenceClass::Relation,
+                        code: CoverageCode::UnplaceableRelation,
+                        scope: CoverageScope::Revision {
+                            source_id: rref.source_id,
+                            revision: rref.revision,
+                        },
+                        reason: "Review round's execution is not a run node.".into(),
+                    }),
+                }
+            }
+            // The container lives in stored history; the run node is not
+            // in this batch, so the attachment cannot be written here.
+            Resolution::Stored(_) => coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: rref.source_id,
+                    revision: rref.revision,
+                },
+                reason: "Review round's execution is in stored history.".into(),
+            }),
+            Resolution::CoveredByGap => coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: rref.source_id,
+                    revision: rref.revision,
+                },
+                reason: "Review round's execution is outside the exported history.".into(),
+            }),
+            Resolution::NotANode => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    record: rref,
+                    endpoint: source_revision(&exec_ref),
+                });
+            }
+            Resolution::Dangling => {
+                return Err(NormalizeError::DanglingEndpoint {
+                    record: rref,
+                    endpoint: source_revision(&exec_ref),
+                });
+            }
+        }
+    }
+
+    // A non-node tombstone that marked nothing (no folded attribute in
+    // this batch) is still recorded — never silently dropped.
+    for (sid, rev, ty, reason) in &container_retractions {
+        let applied = nodes.iter().any(|n| match &n.data {
+            NodeData::Run(run) => match ty {
+                protocol::EntityType::Invocation => run
+                    .invocations
+                    .iter()
+                    .any(|i| i.retracted && i.source.source_id.as_str() == sid),
+                protocol::EntityType::ReviewRound => run
+                    .rounds
+                    .iter()
+                    .any(|r| r.retracted && r.source.source_id.as_str() == sid),
+                protocol::EntityType::Work => {
+                    run.work_retracted && run.work.source_id.as_str() == sid
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+        if !applied {
+            coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code: CoverageCode::UnplaceableRelation,
+                scope: CoverageScope::Revision {
+                    source_id: SourceId(sid.clone()),
+                    revision: Revision(rev.clone()),
+                },
+                reason: format!(
+                    "Tombstone of a folded record has nothing to retire in this batch: {reason}"
+                ),
+            });
+        }
+    }
+
+    // Runs by work revision, for Work→Run edge derivation.
+    let mut runs_by_work: BTreeMap<RecordKey, Vec<NodeId>> = BTreeMap::new();
+    for node in &nodes {
+        if let NodeData::Run(run) = &node.data {
+            runs_by_work
+                .entry((
+                    run.work.source_id.as_str().to_owned(),
+                    run.work.revision.as_str().to_owned(),
+                ))
+                .or_default()
+                .push(node.id.clone());
+        }
+    }
+
+    // The kind of a locally emitted node — including retracted ones,
+    // which carry their original kind. Stored nodes return `None`.
+    let local_kind = |id: &NodeId| -> Option<NodeKind> {
+        nodes
+            .iter()
+            .find(|n| n.id == *id)
+            .and_then(|n| n.data.kind())
+    };
+
+    // Pass 2: links → edges. `emit` resolves both endpoints; a gap-covered
+    // endpoint keeps the edge out of the graph (its declared gap is already
+    // coverage) and an undeclared dangling endpoint is an error.
+    let mut edges: Vec<Edge> = Vec::new();
+    let unplaceable =
+        |coverage: &mut Vec<Coverage>, prov: &Provenance, code: CoverageCode, reason: &str| {
+            coverage.push(Coverage {
+                class: EvidenceClass::Relation,
+                code,
+                scope: CoverageScope::Revision {
+                    source_id: prov.identity.source_id.clone(),
+                    revision: prov.identity.revision.clone(),
+                },
+                reason: reason.into(),
+            });
+        };
+    let emit = |edges: &mut Vec<Edge>,
+                prov: Provenance,
+                kind: EdgeKind,
+                from_ref: &protocol::RevisionRef,
+                to_ref: &protocol::RevisionRef,
+                from: Resolution,
+                to: Resolution,
+                state: EdgeState|
+     -> Result<(), NormalizeError> {
+        let link_rev = || SourceRevision {
+            source_id: prov.identity.source_id.clone(),
+            revision: prov.identity.revision.clone(),
+        };
+        // Invalid endpoints are checked before gap coverage: a declared gap
+        // on one side must not mask an undeclared dangling endpoint on the
+        // other.
+        let (from, to) = match (from, to) {
+            (Resolution::Dangling, _) => {
+                return Err(NormalizeError::DanglingEndpoint {
+                    record: link_rev(),
+                    endpoint: source_revision(from_ref),
+                });
+            }
+            (_, Resolution::Dangling) => {
+                return Err(NormalizeError::DanglingEndpoint {
+                    record: link_rev(),
+                    endpoint: source_revision(to_ref),
+                });
+            }
+            (Resolution::NotANode, _) => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    record: link_rev(),
+                    endpoint: source_revision(from_ref),
+                });
+            }
+            (_, Resolution::NotANode) => {
+                return Err(NormalizeError::NonNodeEndpoint {
+                    record: link_rev(),
+                    endpoint: source_revision(to_ref),
+                });
+            }
+            (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => return Ok(()),
+            (
+                Resolution::Node(f) | Resolution::Stored(f),
+                Resolution::Node(t) | Resolution::Stored(t),
+            ) => (f, t),
+        };
+        // Enforce the closed edge set's endpoint kinds against locally
+        // emitted nodes — including retracted ones, which carry their
+        // original kind. Nodes resolved from stored history have no
+        // locally known kind and are accepted for any relation.
+        let expected = kind.expected_endpoints();
+        let from_kind = local_kind(&from);
+        let to_kind = local_kind(&to);
+        let matches = expected
+            .iter()
+            .any(|(f, t)| from_kind.is_none_or(|k| k == *f) && to_kind.is_none_or(|k| k == *t));
+        if !matches {
+            let endpoint = if from_kind.is_some_and(|k| expected.iter().all(|(f, _)| k != *f)) {
+                from_ref
+            } else {
+                to_ref
+            };
+            return Err(NormalizeError::WrongKindEndpoint {
+                record: link_rev(),
+                endpoint: source_revision(endpoint),
+            });
+        }
+        let id = prov.identity.edge_id(kind, &from, &to);
+        edges.push(Edge {
+            id,
+            provenance: prov,
+            kind,
+            from,
+            to,
+            state,
+        });
+        Ok(())
+    };
+
+    for page in batch.pages {
+        for record in &page.links {
+            let (_, body) = &bodies[&(record.source_id.clone(), record.revision.clone())];
+            let prov = provenance(installation, epoch, record, body, batch.fetched_at);
+            let (relation, from, to, state) = match &body.data {
+                RecordData::Link { relation, from, to } => {
+                    (*relation, from, to, EdgeState::Asserted)
+                }
+                RecordData::LinkTombstone {
+                    relation,
+                    from,
+                    to,
+                    reason,
+                } => (
+                    *relation,
+                    from,
+                    to,
+                    EdgeState::Retracted {
+                        reason: reason.clone(),
+                    },
+                ),
+                _ => continue, // links array never carries entity data
+            };
+            // Resolve the containing run for round-scoped relations: a
+            // round resolves through its execution field, anything else
+            // resolves directly. Returns the resolution plus the ref that
+            // was actually resolved, so errors name the real endpoint.
+            let container_run = |r: &protocol::RevisionRef| -> (Resolution, protocol::RevisionRef) {
+                let resolved = match entity_at(r) {
+                    Some(b) => match &b.data {
+                        RecordData::Entity {
+                            entity: protocol::EntityPayload::ReviewRound { execution, .. },
+                        } => execution,
+                        _ => r,
+                    },
+                    None => r,
+                };
+                (resolve(resolved), resolved.clone())
+            };
+            // Containment/grouping relations emit no edge, but their
+            // endpoints still must exist in the batch or be declared absent.
+            let exists = |r: &protocol::RevisionRef| -> Result<(), NormalizeError> {
+                let key = (r.source_id.clone(), r.revision.clone());
+                if bodies.contains_key(&key) || declared.contains(&key) || stored_has(&key) {
+                    Ok(())
+                } else {
+                    Err(NormalizeError::DanglingEndpoint {
+                        record: SourceRevision {
+                            source_id: prov.identity.source_id.clone(),
+                            revision: prov.identity.revision.clone(),
+                        },
+                        endpoint: source_revision(r),
+                    })
+                }
+            };
+            match relation {
+                // Grouping/containment folded into run attributes or the
+                // run's work key — no domain edge.
+                Relation::WorkHasExecution
+                | Relation::ExecutionHasInvocation
+                | Relation::ExecutionHasRound => {
+                    exists(from)?;
+                    exists(to)?;
+                }
+                Relation::WorkHasRequirement | Relation::WorkHasInvariant => {
+                    let kind = if relation == Relation::WorkHasRequirement {
+                        EdgeKind::Addresses
+                    } else {
+                        EdgeKind::MustPreserve
+                    };
+                    let work_key = (from.source_id.clone(), from.revision.clone());
+                    if !bodies.contains_key(&work_key)
+                        && !declared.contains(&work_key)
+                        && !stored_has(&work_key)
+                    {
+                        return Err(NormalizeError::DanglingEndpoint {
+                            record: SourceRevision {
+                                source_id: prov.identity.source_id.clone(),
+                                revision: prov.identity.revision.clone(),
+                            },
+                            endpoint: source_revision(from),
+                        });
+                    }
+                    // The `to` endpoint is validated independently of run
+                    // fan-out: empty runs or a gap-only work must not mask
+                    // a dangling, non-node or wrong-kind endpoint.
+                    let to_res = resolve(to);
+                    match &to_res {
+                        Resolution::Dangling => {
+                            return Err(NormalizeError::DanglingEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        Resolution::NotANode => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        Resolution::Node(id) => {
+                            let expected = if relation == Relation::WorkHasRequirement {
+                                NodeKind::Requirement
+                            } else {
+                                NodeKind::Invariant
+                            };
+                            if local_kind(id).is_some_and(|k| k != expected) {
+                                return Err(NormalizeError::WrongKindEndpoint {
+                                    record: SourceRevision {
+                                        source_id: prov.identity.source_id.clone(),
+                                        revision: prov.identity.revision.clone(),
+                                    },
+                                    endpoint: source_revision(to),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    // Fan out to every run of that work — including a
+                    // work revision that lives in stored history while
+                    // this batch carries its new executions.
+                    let runs = runs_by_work.get(&work_key).cloned().unwrap_or_default();
+                    let placeable = if bodies.contains_key(&work_key) {
+                        // An emitted `from` that is not a work revision
+                        // cannot place the relation; a work revision only
+                        // declared absent keeps it out of the graph.
+                        let is_work = matches!(
+                            entity_at(from).map(|b| &b.data),
+                            Some(RecordData::Entity {
+                                entity: protocol::EntityPayload::Work { .. }
+                            }) | Some(RecordData::EntityTombstone {
+                                entity_type: protocol::EntityType::Work,
+                                ..
+                            })
+                        );
+                        if !is_work {
+                            unplaceable(
+                                &mut coverage,
+                                &prov,
+                                CoverageCode::UnplaceableRelation,
+                                "The relation's from is not a work revision.",
+                            );
+                            false
+                        } else if runs.is_empty() {
+                            unplaceable(
+                                &mut coverage,
+                                &prov,
+                                CoverageCode::UnplaceableRelation,
+                                "The relation's work has no execution in the exported history.",
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else if stored_has(&work_key) {
+                        if runs.is_empty() {
+                            // The work is held by the store and this
+                            // batch carries no run that places it.
+                            unplaceable(
+                                &mut coverage,
+                                &prov,
+                                CoverageCode::UnplaceableRelation,
+                                "The relation's work is in stored history.",
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    for run in runs {
+                        if placeable {
+                            emit(
+                                &mut edges,
+                                prov.clone(),
+                                kind,
+                                from,
+                                to,
+                                Resolution::Node(run),
+                                to_res.clone(),
+                                state.clone(),
+                            )?;
+                        }
+                    }
+                }
+                Relation::RoundHasFinding | Relation::RoundHasRepair => {
+                    // When the container resolution fails, report the ref
+                    // that actually failed (the round's execution), not the
+                    // round itself.
+                    let (run, resolved_ref) = container_run(from);
+                    let kind = if relation == Relation::RoundHasFinding {
+                        EdgeKind::HasFinding
+                    } else {
+                        EdgeKind::HasRemediation
+                    };
+                    // A round revision held only by the store has no body
+                    // here to resolve its execution through. The `to`
+                    // endpoint is still fully validated before the link
+                    // is recorded as unplaceable coverage.
+                    if matches!(run, Resolution::NotANode)
+                        && batch.stored.is_some_and(|s| {
+                            s.non_nodes
+                                .contains(&(from.source_id.clone(), from.revision.clone()))
+                        })
+                    {
+                        match resolve(to) {
+                            Resolution::Dangling => {
+                                return Err(NormalizeError::DanglingEndpoint {
+                                    record: SourceRevision {
+                                        source_id: prov.identity.source_id.clone(),
+                                        revision: prov.identity.revision.clone(),
+                                    },
+                                    endpoint: source_revision(to),
+                                });
+                            }
+                            Resolution::NotANode => {
+                                return Err(NormalizeError::NonNodeEndpoint {
+                                    record: SourceRevision {
+                                        source_id: prov.identity.source_id.clone(),
+                                        revision: prov.identity.revision.clone(),
+                                    },
+                                    endpoint: source_revision(to),
+                                });
+                            }
+                            Resolution::Node(id) => {
+                                let expected = if relation == Relation::RoundHasFinding {
+                                    NodeKind::Finding
+                                } else {
+                                    NodeKind::Remediation
+                                };
+                                if local_kind(&id).is_some_and(|k| k != expected) {
+                                    return Err(NormalizeError::WrongKindEndpoint {
+                                        record: SourceRevision {
+                                            source_id: prov.identity.source_id.clone(),
+                                            revision: prov.identity.revision.clone(),
+                                        },
+                                        endpoint: source_revision(to),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        unplaceable(
+                            &mut coverage,
+                            &prov,
+                            CoverageCode::UnplaceableRelation,
+                            "The relation's round container is in stored history.",
+                        );
+                        continue;
+                    }
+                    match &run {
+                        Resolution::Dangling => {
+                            return Err(NormalizeError::DanglingEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(&resolved_ref),
+                            });
+                        }
+                        Resolution::NotANode => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(&resolved_ref),
+                            });
+                        }
+                        _ => {}
+                    }
+                    emit(
+                        &mut edges,
+                        prov,
+                        kind,
+                        &resolved_ref,
+                        to,
+                        run,
+                        resolve(to),
+                        state,
+                    )?;
+                }
+                Relation::ExecutionHasRepair => {
+                    emit(
+                        &mut edges,
+                        prov,
+                        EdgeKind::HasRemediation,
+                        from,
+                        to,
+                        resolve(from),
+                        resolve(to),
+                        state,
+                    )?;
+                }
+                Relation::FindingViolatesInvariant => {
+                    emit(
+                        &mut edges,
+                        prov,
+                        EdgeKind::Violates,
+                        from,
+                        to,
+                        resolve(from),
+                        resolve(to),
+                        state,
+                    )?;
+                }
+                Relation::RepairAddressesFinding => {
+                    emit(
+                        &mut edges,
+                        prov,
+                        EdgeKind::Addresses,
+                        from,
+                        to,
+                        resolve(from),
+                        resolve(to),
+                        state,
+                    )?;
+                }
+                Relation::ExecutionHasOutcome => {
+                    emit(
+                        &mut edges,
+                        prov,
+                        EdgeKind::ResultedIn,
+                        from,
+                        to,
+                        resolve(from),
+                        resolve(to),
+                        state,
+                    )?;
+                }
+                Relation::VerificationTestsRepair => {
+                    // Endpoint resolution precedes the head-binding check:
+                    // an undeclared dangling endpoint is invalid, not merely
+                    // an unconfirmed binding.
+                    let from_res = resolve(from);
+                    let to_res = resolve(to);
+                    match (&from_res, &to_res) {
+                        (Resolution::Dangling, _) => {
+                            return Err(NormalizeError::DanglingEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(from),
+                            });
+                        }
+                        (_, Resolution::Dangling) => {
+                            return Err(NormalizeError::DanglingEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        (Resolution::NotANode, _) => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(from),
+                            });
+                        }
+                        (_, Resolution::NotANode) => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        (Resolution::CoveredByGap, _) | (_, Resolution::CoveredByGap) => {
+                            continue;
+                        }
+                        (
+                            Resolution::Node(_) | Resolution::Stored(_),
+                            Resolution::Node(_) | Resolution::Stored(_),
+                        ) => {}
+                    }
+                    // Endpoint kind precedes the head-binding check: a
+                    // resolved node of the wrong kind is malformed, not
+                    // merely an unconfirmed binding.
+                    for (res, r, expected) in [
+                        (&from_res, from, NodeKind::Verification),
+                        (&to_res, to, NodeKind::Remediation),
+                    ] {
+                        if let Resolution::Node(id) = res
+                            && local_kind(id).is_some_and(|k| k != expected)
+                        {
+                            return Err(NormalizeError::WrongKindEndpoint {
+                                record: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(r),
+                            });
+                        }
+                    }
+                    // Run→Verification via the remediation's execution —
+                    // every hop is source-asserted and independent of the
+                    // head binding, so it is emitted even when VALIDATES
+                    // stays unconfirmed.
+                    if let Some(execution) = entity_at(to).and_then(|b| match &b.data {
+                        RecordData::Entity {
+                            entity: protocol::EntityPayload::RepairAttempt { execution, .. },
+                        } => Some(execution.clone()),
+                        _ => None,
+                    }) {
+                        emit(
+                            &mut edges,
+                            prov.clone(),
+                            EdgeKind::HasVerification,
+                            &execution,
+                            from,
+                            resolve(&execution),
+                            resolve(from),
+                            state.clone(),
+                        )?;
+                    } else if matches!(to_res, Resolution::Stored(_)) {
+                        // The remediation lives in stored history; its
+                        // execution hop cannot be derived in this batch.
+                        unplaceable(
+                            &mut coverage,
+                            &prov,
+                            CoverageCode::UnplaceableRelation,
+                            "The remediation is in stored history; its execution hop cannot be derived.",
+                        );
+                    }
+                    // VALIDATES binds only when tested_head equals the
+                    // remediation's resulting head (plan §6).
+                    let tested = entity_at(from).and_then(|b| match &b.data {
+                        RecordData::Entity {
+                            entity: protocol::EntityPayload::Verification { tested_head, .. },
+                        } => tested_head.clone(),
+                        _ => None,
+                    });
+                    let result_head = entity_at(to).and_then(|b| match &b.data {
+                        RecordData::Entity {
+                            entity: protocol::EntityPayload::RepairAttempt { result_head, .. },
+                        } => result_head.clone(),
+                        _ => None,
+                    });
+                    let bound = matches!(
+                        (tested.as_ref(), result_head.as_ref()),
+                        (Some(t), Some(r)) if t == r
+                    );
+                    if !bound {
+                        unplaceable(
+                            &mut coverage,
+                            &prov,
+                            CoverageCode::UnconfirmedHeadBinding,
+                            "tested_head does not match the remediation's resulting head; no VALIDATES edge created.",
+                        );
+                        continue;
+                    }
+                    emit(
+                        &mut edges,
+                        prov,
+                        EdgeKind::Validates,
+                        from,
+                        to,
+                        from_res,
+                        to_res,
+                        state,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(EvidenceBatch {
+        installation: InstallationId(installation.into()),
+        epoch: StoreEpoch(epoch.into()),
+        snapshot_seq: first.snapshot_seq,
+        nodes,
+        edges,
+        coverage,
+    })
+}
