@@ -63,7 +63,7 @@ impl std::fmt::Display for NormalizeError {
             Self::InconsistentInstallation => f.write_str("pages disagree on installation_id"),
             Self::InconsistentEpoch => f.write_str("pages disagree on store_epoch"),
             Self::InconsistentSnapshot => f.write_str("pages disagree on snapshot identity"),
-            Self::Wire(e) => write!(f, "record body failed wire parse: {e:?}"),
+            Self::Wire(e) => write!(f, "record body failed wire parse: {e}"),
             Self::DanglingEndpoint { link, endpoint } => write!(
                 f,
                 "relation {}/{} has an undeclared dangling endpoint {}/{}",
@@ -78,11 +78,19 @@ impl std::fmt::Display for NormalizeError {
     }
 }
 
-impl std::error::Error for NormalizeError {}
+impl std::error::Error for NormalizeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 type RecordKey = (String, String);
 
 /// How an endpoint revision resolves inside the batch.
+#[derive(Clone)]
 enum Resolution {
     /// Emitted entity revision that maps to a domain node.
     Node(NodeId),
@@ -420,18 +428,19 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
     };
 
     // Entity types that map to domain nodes; a tombstone of any other kind
-    // is not a node (work, invocations and rounds fold into runs).
-    let maps_to_node = |t: &protocol::EntityType| {
-        matches!(
-            t,
-            protocol::EntityType::Execution
-                | protocol::EntityType::FindingOccurrence
-                | protocol::EntityType::RepairAttempt
-                | protocol::EntityType::Verification
-                | protocol::EntityType::Outcome
-                | protocol::EntityType::Requirement
-                | protocol::EntityType::Invariant
-        )
+    // is not a node (work, invocations and rounds fold into runs). Kept
+    // exhaustive so a new EntityPayload variant is a compile error here.
+    let maps_to_node = |t: &protocol::EntityType| match t {
+        protocol::EntityType::Execution
+        | protocol::EntityType::FindingOccurrence
+        | protocol::EntityType::RepairAttempt
+        | protocol::EntityType::Verification
+        | protocol::EntityType::Outcome
+        | protocol::EntityType::Requirement
+        | protocol::EntityType::Invariant => true,
+        protocol::EntityType::Work
+        | protocol::EntityType::Invocation
+        | protocol::EntityType::ReviewRound => false,
     };
 
     // Pass 1: entities → nodes; collect run attachments declared by entity
@@ -699,6 +708,20 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     None => resolve(r),
                 }
             };
+            // The ref container_run() actually resolved: a round resolves
+            // through its execution field, anything else resolves directly.
+            // Error paths only, so an owned ref is fine.
+            let failed_container_ref = |r: &protocol::RevisionRef| -> protocol::RevisionRef {
+                match entity_at(r) {
+                    Some(b) => match &b.data {
+                        RecordData::Entity {
+                            entity: protocol::EntityPayload::ReviewRound { execution, .. },
+                        } => execution.clone(),
+                        _ => r.clone(),
+                    },
+                    None => r.clone(),
+                }
+            };
             // Containment/grouping relations emit no edge, but their
             // endpoints still must exist in the batch or be declared absent.
             let exists = |r: &protocol::RevisionRef| -> Result<(), NormalizeError> {
@@ -740,6 +763,31 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                             endpoint: source_revision(from),
                         });
                     }
+                    // The `to` endpoint is validated independently of run
+                    // fan-out: empty runs or a gap-only work must not mask a
+                    // dangling or non-node requirement endpoint.
+                    let to_res = resolve(to);
+                    match &to_res {
+                        Resolution::Dangling => {
+                            return Err(NormalizeError::DanglingEndpoint {
+                                link: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        Resolution::NotANode => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                link: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(to),
+                            });
+                        }
+                        _ => {}
+                    }
                     // A work revision only declared absent keeps the relation
                     // out of the graph; an emitted work with no exported
                     // executions is coverage.
@@ -761,37 +809,53 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                                 from,
                                 to,
                                 Resolution::Node(run),
-                                resolve(to),
+                                to_res.clone(),
                                 state.clone(),
                             )?;
                         }
                     }
                 }
-                Relation::RoundHasFinding => {
-                    emit(
-                        &mut edges,
-                        prov,
-                        EdgeKind::HasFinding,
-                        from,
-                        to,
-                        container_run(from),
-                        resolve(to),
-                        state,
-                    )?;
-                }
-                Relation::RoundHasRepair | Relation::ExecutionHasRepair => {
-                    let run = if relation == Relation::RoundHasRepair {
-                        container_run(from)
+                Relation::RoundHasFinding | Relation::RoundHasRepair => {
+                    // When the container resolution fails, report the ref
+                    // that actually failed (the round's execution), not the
+                    // round itself.
+                    let run = container_run(from);
+                    let kind = if relation == Relation::RoundHasFinding {
+                        EdgeKind::HasFinding
                     } else {
-                        resolve(from)
+                        EdgeKind::HasRemediation
                     };
+                    match &run {
+                        Resolution::Dangling => {
+                            return Err(NormalizeError::DanglingEndpoint {
+                                link: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(&failed_container_ref(from)),
+                            });
+                        }
+                        Resolution::NotANode => {
+                            return Err(NormalizeError::NonNodeEndpoint {
+                                link: SourceRevision {
+                                    source_id: prov.identity.source_id.clone(),
+                                    revision: prov.identity.revision.clone(),
+                                },
+                                endpoint: source_revision(&failed_container_ref(from)),
+                            });
+                        }
+                        _ => {}
+                    }
+                    emit(&mut edges, prov, kind, from, to, run, resolve(to), state)?;
+                }
+                Relation::ExecutionHasRepair => {
                     emit(
                         &mut edges,
                         prov,
                         EdgeKind::HasRemediation,
                         from,
                         to,
-                        run,
+                        resolve(from),
                         resolve(to),
                         state,
                     )?;
@@ -880,6 +944,27 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         }
                         (Resolution::Node(_), Resolution::Node(_)) => {}
                     }
+                    // Run→Verification via the remediation's execution —
+                    // every hop is source-asserted and independent of the
+                    // head binding, so it is emitted even when VALIDATES
+                    // stays unconfirmed.
+                    if let Some(execution) = entity_at(to).and_then(|b| match &b.data {
+                        RecordData::Entity {
+                            entity: protocol::EntityPayload::RepairAttempt { execution, .. },
+                        } => Some(execution.clone()),
+                        _ => None,
+                    }) {
+                        emit(
+                            &mut edges,
+                            prov.clone(),
+                            EdgeKind::HasVerification,
+                            &execution,
+                            from,
+                            resolve(&execution),
+                            resolve(from),
+                            state.clone(),
+                        )?;
+                    }
                     // VALIDATES binds only when tested_head equals the
                     // remediation's resulting head (plan §6).
                     let tested = entity_at(from).and_then(|b| match &b.data {
@@ -909,33 +994,14 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                     }
                     emit(
                         &mut edges,
-                        prov.clone(),
+                        prov,
                         EdgeKind::Validates,
                         from,
                         to,
                         from_res,
                         to_res,
-                        state.clone(),
+                        state,
                     )?;
-                    // Run→Verification via the tested remediation's
-                    // execution — every hop is source-asserted.
-                    if let Some(execution) = entity_at(to).and_then(|b| match &b.data {
-                        RecordData::Entity {
-                            entity: protocol::EntityPayload::RepairAttempt { execution, .. },
-                        } => Some(execution.clone()),
-                        _ => None,
-                    }) {
-                        emit(
-                            &mut edges,
-                            prov,
-                            EdgeKind::HasVerification,
-                            &execution,
-                            from,
-                            resolve(&execution),
-                            resolve(from),
-                            state,
-                        )?;
-                    }
                 }
             }
         }

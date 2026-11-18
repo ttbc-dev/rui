@@ -32,12 +32,13 @@ newtype!(Digest);
 newtype!(NodeId);
 newtype!(EdgeId);
 
-/// Deterministic local ID for `(installation, epoch, source_id, revision)`.
-/// Never derived from body text, PR numbers, or timestamps (plan §6).
-/// The tuple is serialized so components cannot collide across the
-/// separator boundary.
+/// Deterministic local ID from an ordered tuple of identity components
+/// (installation, epoch, source_id, revision, plus kind/endpoints for
+/// edges). Never derived from body text, PR numbers, or timestamps
+/// (plan §6). The tuple is serialized so components cannot collide
+/// across a separator boundary.
 fn derive_id(parts: &[&str]) -> String {
-    let joined = serde_json::to_string(parts).unwrap();
+    let joined = serde_json::to_string(parts).expect("string tuple is always serializable");
     protocol::sha256(joined.as_bytes())
 }
 

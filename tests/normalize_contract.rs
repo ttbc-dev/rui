@@ -484,13 +484,17 @@ fn unconfirmed_head_binding_records_coverage() {
         .replace(r#""tested_head":"h1""#, r#""tested_head":"h-other""#);
     check.body_sha256 = sha256(check.body_json.as_bytes());
     let batch = normalize(&WireBatch::new(&[page])).unwrap();
-    // No VALIDATES and no derived HasVerification edge, and the link's
-    // coverage explains why.
-    assert!(
+    // VALIDATES stays unconfirmed, but the source-asserted
+    // Run→Verification hop is independent of the head binding and is
+    // still emitted; the link's coverage explains the missing VALIDATES.
+    assert!(batch.edges.iter().all(|e| e.kind != EdgeKind::Validates));
+    assert_eq!(
         batch
             .edges
             .iter()
-            .all(|e| e.kind != EdgeKind::Validates && e.kind != EdgeKind::HasVerification)
+            .filter(|e| e.kind == EdgeKind::HasVerification)
+            .count(),
+        1
     );
     assert!(batch.coverage.iter().any(|c| {
         c.code == CoverageCode::UnconfirmedHeadBinding
@@ -753,6 +757,182 @@ fn unplaceable_relations_become_coverage() {
         &c.scope,
         CoverageScope::Revision { source_id, .. } if source_id.as_str() == "work-req-x"
     )));
+}
+
+#[test]
+fn work_fanout_does_not_mask_a_dangling_endpoint() {
+    // (a) An emitted work with no exported runs must not mask a dangling
+    // `to` endpoint: UnplaceableRelation is coverage, not a mask.
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-x",
+        "work-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Work {
+                work_id: "work-x".into(),
+                version: 1,
+                intent: None,
+                requirements: vec![],
+                constraints: vec![],
+                dispatch_source: None,
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "work-req-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::WorkHasRequirement,
+            from: rev("work-x", "r1"),
+            to: rev("req-missing", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "req-missing");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
+
+    // (b) A work that is only declared absent must not mask a dangling
+    // `to` either.
+    let mut page = synthetic_batch();
+    page.gaps.push(revision_gap("work-x", "r1"));
+    page.links.push(record(
+        5,
+        "work-m",
+        "work-req-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::WorkHasRequirement,
+            from: rev("work-x", "r1"),
+            to: rev("req-missing", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "req-missing");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn from_side_non_node_endpoint_is_rejected() {
+    let mut page = synthetic_batch();
+    page.entities.push(record(
+        5,
+        "work-m",
+        "invoke-m",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::Invocation {
+                invocation_id: "invoke-m".into(),
+                execution: rev("exec-m", "r1"),
+                process_attempt_id: "p-1".into(),
+                state: State::Passed,
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "addr-i",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RepairAddressesFinding,
+            from: rev("invoke-m", "r1"),
+            to: rev("repair-m", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::NonNodeEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "invoke-m");
+        }
+        other => panic!("expected NonNodeEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn containment_from_endpoint_is_checked() {
+    let mut page = synthetic_batch();
+    page.links.push(record(
+        5,
+        "work-m",
+        "contain-x",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::ExecutionHasRound,
+            from: rev("exec-missing", "r1"),
+            to: rev("round-x", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "exec-missing");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn round_container_dangling_reports_the_execution() {
+    let mut page = synthetic_batch();
+    // The round is emitted but its execution is undeclared: the error must
+    // name the execution ref that failed, not the round.
+    page.entities.push(record(
+        5,
+        "work-m",
+        "round-x",
+        "r1",
+        1,
+        RecordKind::Entity,
+        RecordData::Entity {
+            entity: EntityPayload::ReviewRound {
+                round_id: "round-x".into(),
+                execution: rev("exec-missing", "r1"),
+                change_id: "chg-x".into(),
+                reviewed_head: None,
+                completeness: protocol::Completeness::Complete,
+                observation_id: None,
+            },
+        },
+    ));
+    page.links.push(record(
+        6,
+        "work-m",
+        "round-link",
+        "r1",
+        1,
+        RecordKind::Link,
+        RecordData::Link {
+            relation: Relation::RoundHasFinding,
+            from: rev("round-x", "r1"),
+            to: rev("repair-m", "r1"),
+        },
+    ));
+    match normalize(&WireBatch::new(&[page])) {
+        Err(NormalizeError::DanglingEndpoint { endpoint, .. }) => {
+            assert_eq!(endpoint.source_id.as_str(), "exec-missing");
+        }
+        other => panic!("expected DanglingEndpoint, got {other:?}"),
+    }
 }
 
 #[test]
