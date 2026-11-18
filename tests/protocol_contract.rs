@@ -544,7 +544,9 @@ fn artifact_envelope(result: Value) -> Value {
         "execution_id": null,
         "result": result,
         "reason": null,
-        "evidence_refs": []
+        "evidence_refs": [],
+        "sources": [{"source": "taisan-local", "availability": "known", "observed_unix_seconds": null}],
+        "as_of": 10
     })
 }
 
@@ -795,4 +797,639 @@ fn page_rejects_revision_seq_rebinding() {
         validate_page(&request(), &p),
         Err(ValidationError::ArtifactIdentityMismatch)
     );
+}
+
+#[test]
+fn page_accepts_documented_shape_without_retention_boundary() {
+    let mut v = serde_json::to_value(page()).unwrap();
+    v.as_object_mut().unwrap().remove("retained_from_seq");
+    let decoded = decode_page(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(decoded.retained_from_seq, 0);
+    assert_eq!(validate_page(&request(), &decoded), Ok(()));
+}
+
+#[test]
+fn page_binds_source_ref_digest_to_descriptor() {
+    let mut link = RecordBody {
+        record_kind: RecordKind::Link,
+        source_id: "link-1".into(),
+        revision: "rev-1".into(),
+        revision_seq: 1,
+        work_id: "work-1".into(),
+        assertion: Assertion::SourceClaim,
+        source_refs: vec![SourceRef {
+            artifact_id: "art-1".into(),
+            sha256: sha256(b"payload"),
+            locator: Locator::ByteRange { start: 0, end: 7 },
+        }],
+        data: RecordData::Link {
+            relation: Relation::WorkHasExecution,
+            from: RevisionRef {
+                source_id: "work-1".into(),
+                revision: "rev-1".into(),
+            },
+            to: RevisionRef {
+                source_id: "exec-1".into(),
+                revision: "rev-1".into(),
+            },
+        },
+    };
+    let mut p = page();
+    p.artifacts.push(descriptor());
+    p.links.push(wrap(&link, 5));
+    assert_eq!(validate_page(&request(), &p), Ok(()));
+
+    // A citation of art-1 carrying a different digest than the descriptor
+    // is a provenance binding conflict, not a fetch-time detail.
+    link.source_refs[0].sha256 = sha256(b"other");
+    p.links[0] = wrap(&link, 5);
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::ArtifactIdentityMismatch)
+    );
+
+    // An artifact with no descriptor on the page stays fetch-only.
+    link.source_refs[0].artifact_id = "art-9".into();
+    p.links[0] = wrap(&link, 5);
+    assert_eq!(validate_page(&request(), &p), Ok(()));
+}
+
+#[test]
+fn artifact_envelope_keeps_shared_watermark_fields() {
+    let result = serde_json::to_value(ArtifactResult {
+        protocol_version: ProtocolVersion::V1,
+        descriptor: descriptor(),
+        bytes_written: 7,
+    })
+    .unwrap();
+    let env = artifact_envelope(result.clone());
+    assert!(decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()).is_ok());
+
+    let mut env = artifact_envelope(result.clone());
+    env["sources"] = Value::Null;
+    assert_eq!(
+        decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
+        Err(ValidationError::InvalidField)
+    );
+    let mut env = artifact_envelope(result);
+    env["as_of"] = Value::Null;
+    assert_eq!(
+        decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
+        Err(ValidationError::InvalidField)
+    );
+}
+
+fn revision_ref(source_id: &str, revision: &str) -> RevisionRef {
+    RevisionRef {
+        source_id: source_id.into(),
+        revision: revision.into(),
+    }
+}
+
+fn entity_record(
+    source_id: &str,
+    revision: &str,
+    revision_seq: u64,
+    change_seq: u64,
+    entity: EntityPayload,
+) -> Record {
+    wrap(
+        &RecordBody {
+            record_kind: RecordKind::Entity,
+            source_id: source_id.into(),
+            revision: revision.into(),
+            revision_seq,
+            work_id: "work-1".into(),
+            assertion: Assertion::Observed,
+            source_refs: vec![],
+            data: RecordData::Entity { entity },
+        },
+        change_seq,
+    )
+}
+
+fn link_record(
+    source_id: &str,
+    change_seq: u64,
+    relation: Relation,
+    from: RevisionRef,
+    to: RevisionRef,
+) -> Record {
+    wrap(
+        &RecordBody {
+            record_kind: RecordKind::Link,
+            source_id: source_id.into(),
+            revision: "rev-1".into(),
+            revision_seq: 1,
+            work_id: "work-1".into(),
+            assertion: Assertion::SourceClaim,
+            source_refs: vec![SourceRef {
+                artifact_id: "art-1".into(),
+                sha256: sha256(b"payload"),
+                locator: Locator::ByteRange { start: 0, end: 7 },
+            }],
+            data: RecordData::Link { relation, from, to },
+        },
+        change_seq,
+    )
+}
+
+/// Synthetic full export pinned at snapshot_seq 10 with retained history
+/// from change_seq 4. Covers the R1 fixture cases: a failed and a passed
+/// repair each bound to a verification, an unverified repair, an
+/// unconverged execution, a correcting revision, an unsupported link
+/// endpoint declared by a revision gap, a source-unavailable artifact gap
+/// and a retention-boundary history gap.
+fn pinned_fixture_pages() -> Vec<ExportPage> {
+    use EntityPayload::*;
+    let r = |id: &str| revision_ref(id, "rev-1");
+    let entities_a = vec![
+        entity_record(
+            "work-1",
+            "rev-1",
+            1,
+            4,
+            Work {
+                work_id: "work-1".into(),
+                version: 1,
+                intent: None,
+                requirements: vec![r("req-1")],
+                constraints: vec![],
+                dispatch_source: None,
+            },
+        ),
+        entity_record(
+            "exec-1",
+            "rev-1",
+            1,
+            5,
+            Execution {
+                execution_id: "exec-1".into(),
+                work: r("work-1"),
+                state: State::Running,
+                outcome: None,
+                base_head: None,
+                result_head: None,
+                started_at: None,
+                finished_at: None,
+            },
+        ),
+        entity_record(
+            "exec-2",
+            "rev-1",
+            1,
+            5,
+            Execution {
+                execution_id: "exec-2".into(),
+                work: r("work-1"),
+                state: State::Passed,
+                outcome: Some(r("out-1")),
+                base_head: Some("head-1".into()),
+                result_head: Some("head-3".into()),
+                started_at: None,
+                finished_at: None,
+            },
+        ),
+        entity_record(
+            "round-1",
+            "rev-1",
+            1,
+            6,
+            ReviewRound {
+                round_id: "round-1".into(),
+                execution: r("exec-2"),
+                change_id: "chg-1".into(),
+                reviewed_head: Some("head-1".into()),
+                completeness: Completeness::Complete,
+                observation_id: Some("obs-1".into()),
+            },
+        ),
+        entity_record(
+            "finding-1",
+            "rev-1",
+            1,
+            7,
+            FindingOccurrence {
+                occurrence_id: "finding-1".into(),
+                source_finding_key: "sfk-1".into(),
+                round: r("round-1"),
+                reviewed_head: Some("head-1".into()),
+                body: Some("finding body".into()),
+                disposition: Disposition::Open,
+                category: Some("contract-mismatch".into()),
+                invariants: vec![r("invariant-1")],
+            },
+        ),
+    ];
+    let entities_b = vec![
+        entity_record(
+            "finding-1",
+            "rev-2",
+            2,
+            8,
+            FindingOccurrence {
+                occurrence_id: "finding-1".into(),
+                source_finding_key: "sfk-1".into(),
+                round: r("round-1"),
+                reviewed_head: Some("head-1".into()),
+                body: Some("finding body".into()),
+                disposition: Disposition::Resolved,
+                category: Some("contract-mismatch".into()),
+                invariants: vec![r("invariant-1")],
+            },
+        ),
+        entity_record(
+            "repair-1",
+            "rev-1",
+            1,
+            8,
+            RepairAttempt {
+                attempt_id: "repair-1".into(),
+                execution: r("exec-2"),
+                round: Some(r("round-1")),
+                target_head: Some("head-1".into()),
+                result_head: Some("head-2".into()),
+                state: State::Failed,
+                sequence: Some(1),
+            },
+        ),
+        entity_record(
+            "repair-2",
+            "rev-1",
+            1,
+            8,
+            RepairAttempt {
+                attempt_id: "repair-2".into(),
+                execution: r("exec-2"),
+                round: Some(r("round-1")),
+                target_head: Some("head-1".into()),
+                result_head: Some("head-3".into()),
+                state: State::Passed,
+                sequence: Some(2),
+            },
+        ),
+        entity_record(
+            "invariant-1",
+            "rev-1",
+            1,
+            9,
+            Invariant {
+                invariant_id: "invariant-1".into(),
+                text: Some("invariant text".into()),
+                category: Some("contract".into()),
+                provenance: Provenance::Dispatch,
+                source_revision: Some(r("req-1")),
+            },
+        ),
+        entity_record(
+            "invocation-1",
+            "rev-1",
+            1,
+            9,
+            Invocation {
+                invocation_id: "invocation-1".into(),
+                execution: r("exec-2"),
+                process_attempt_id: "pa-1".into(),
+                state: State::Passed,
+            },
+        ),
+        entity_record(
+            "out-1",
+            "rev-1",
+            1,
+            9,
+            Outcome {
+                outcome_id: "out-1".into(),
+                execution: r("exec-2"),
+                scope: OutcomeScope::Execution,
+                state: State::Passed,
+                head: Some("head-3".into()),
+            },
+        ),
+        entity_record(
+            "repair-3",
+            "rev-1",
+            1,
+            9,
+            RepairAttempt {
+                attempt_id: "repair-3".into(),
+                execution: r("exec-2"),
+                round: None,
+                target_head: Some("head-1".into()),
+                result_head: Some("head-4".into()),
+                state: State::Passed,
+                sequence: Some(3),
+            },
+        ),
+        entity_record(
+            "ver-1",
+            "rev-1",
+            1,
+            9,
+            Verification {
+                check_id: "ver-1".into(),
+                name: "cargo test".into(),
+                tested_head: Some("head-2".into()),
+                state: State::Failed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(1),
+            },
+        ),
+        entity_record(
+            "ver-2",
+            "rev-1",
+            1,
+            9,
+            Verification {
+                check_id: "ver-2".into(),
+                name: "cargo test".into(),
+                tested_head: Some("head-3".into()),
+                state: State::Passed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(0),
+            },
+        ),
+    ];
+    let links = vec![
+        link_record(
+            "link-01",
+            10,
+            Relation::WorkHasExecution,
+            r("work-1"),
+            r("exec-1"),
+        ),
+        link_record(
+            "link-02",
+            10,
+            Relation::WorkHasExecution,
+            r("work-1"),
+            r("exec-2"),
+        ),
+        link_record(
+            "link-03",
+            10,
+            Relation::ExecutionHasInvocation,
+            r("exec-2"),
+            r("invocation-1"),
+        ),
+        link_record(
+            "link-04",
+            10,
+            Relation::ExecutionHasRound,
+            r("exec-2"),
+            r("round-1"),
+        ),
+        link_record(
+            "link-05",
+            10,
+            Relation::ExecutionHasRepair,
+            r("exec-2"),
+            r("repair-1"),
+        ),
+        link_record(
+            "link-06",
+            10,
+            Relation::ExecutionHasRepair,
+            r("exec-2"),
+            r("repair-2"),
+        ),
+        link_record(
+            "link-07",
+            10,
+            Relation::ExecutionHasRepair,
+            r("exec-2"),
+            r("repair-3"),
+        ),
+        link_record(
+            "link-08",
+            10,
+            Relation::ExecutionHasOutcome,
+            r("exec-2"),
+            r("out-1"),
+        ),
+        link_record(
+            "link-09",
+            10,
+            Relation::RoundHasFinding,
+            r("round-1"),
+            revision_ref("finding-1", "rev-2"),
+        ),
+        link_record(
+            "link-10",
+            10,
+            Relation::RoundHasFinding,
+            r("round-1"),
+            r("finding-9"),
+        ),
+        link_record(
+            "link-11",
+            10,
+            Relation::RepairAddressesFinding,
+            r("repair-1"),
+            r("finding-1"),
+        ),
+        link_record(
+            "link-12",
+            10,
+            Relation::RepairAddressesFinding,
+            r("repair-2"),
+            revision_ref("finding-1", "rev-2"),
+        ),
+        link_record(
+            "link-13",
+            10,
+            Relation::VerificationTestsRepair,
+            r("ver-1"),
+            r("repair-1"),
+        ),
+        link_record(
+            "link-14",
+            10,
+            Relation::VerificationTestsRepair,
+            r("ver-2"),
+            r("repair-2"),
+        ),
+    ];
+    let mut unavailable = descriptor();
+    unavailable.artifact_id = "art-2".into();
+    unavailable.identity.source_id = "obs-2".into();
+    unavailable.availability = Availability::Unavailable;
+
+    let mut first = page();
+    first.retained_from_seq = 4;
+    first.checkpoint = None;
+    first.next_cursor = Some("cursor-1".into());
+    first.entities = entities_a;
+    let mut second = first.clone();
+    second.next_cursor = Some("cursor-2".into());
+    second.entities = entities_b;
+    let mut final_page = page();
+    final_page.retained_from_seq = 4;
+    final_page.links = links;
+    final_page.artifacts = vec![descriptor(), unavailable];
+    final_page.gaps = vec![
+        Gap {
+            code: GapCode::RetentionExpired,
+            scope: GapScope::History { before_seq: 4 },
+            evidence_class: EvidenceClass::History,
+            reason: "history before change 4 was purged".into(),
+        },
+        Gap {
+            code: GapCode::RetentionExpired,
+            scope: GapScope::Revision {
+                record: r("finding-9"),
+            },
+            evidence_class: EvidenceClass::Body,
+            reason: "finding-9 body was purged".into(),
+        },
+        Gap {
+            code: GapCode::SourceUnavailable,
+            scope: GapScope::Artifact {
+                artifact_id: "art-2".into(),
+                sha256: sha256(b"payload"),
+            },
+            evidence_class: EvidenceClass::Artifact,
+            reason: "host observation unavailable".into(),
+        },
+    ];
+    vec![first, second, final_page]
+}
+
+#[test]
+fn pinned_snapshot_sequence_covers_fixture_cases() {
+    let pages = pinned_fixture_pages();
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+
+    // The source keeps recording while the consumer is still paging; a
+    // post-watermark change must never leak into the pinned sequence.
+    let mut leaked = pages[2].clone();
+    leaked
+        .entities
+        .push(wrap(&work_body("work-late", "rev-1", 1), 11));
+    assert_eq!(
+        validate_page(&request(), &leaked),
+        Err(ValidationError::Watermark)
+    );
+
+    // Correction: finding-1 is emitted at two revisions.
+    assert_eq!(
+        pages
+            .iter()
+            .flat_map(|p| &p.entities)
+            .filter(|r| r.source_id == "finding-1")
+            .count(),
+        2
+    );
+    // Unverified: no verification_tests_repair link targets repair-3.
+    let link_bodies: Vec<RecordBody> = pages
+        .iter()
+        .flat_map(|p| {
+            p.links
+                .iter()
+                .map(|r| parse_record(r, RecordKind::Link).unwrap())
+        })
+        .collect();
+    assert!(link_bodies.iter().all(|b| match &b.data {
+        RecordData::Link {
+            relation: Relation::VerificationTestsRepair,
+            to,
+            ..
+        } => to.source_id != "repair-3",
+        _ => true,
+    }));
+    // Unconverged execution, plus retention and source-unavailable gaps.
+    let entity_bodies: Vec<RecordBody> = pages
+        .iter()
+        .flat_map(|p| {
+            p.entities
+                .iter()
+                .map(|r| parse_record(r, RecordKind::Entity).unwrap())
+        })
+        .collect();
+    assert!(entity_bodies.iter().any(|b| matches!(
+        &b.data,
+        RecordData::Entity {
+            entity: EntityPayload::Execution {
+                state: State::Running,
+                ..
+            }
+        }
+    )));
+    let codes: Vec<GapCode> = pages
+        .iter()
+        .flat_map(|p| p.gaps.iter().map(|g| g.code))
+        .collect();
+    assert!(codes.contains(&GapCode::RetentionExpired));
+    assert!(codes.contains(&GapCode::SourceUnavailable));
+}
+
+#[test]
+fn sequence_rejects_endpoint_missing_without_declared_gap() {
+    let mut pages = pinned_fixture_pages();
+    pages[2]
+        .gaps
+        .retain(|g| !matches!(g.scope, GapScope::Revision { .. }));
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::UnresolvedEndpoint)
+    );
+}
+
+#[test]
+fn sequence_rejects_snapshot_drift_or_early_checkpoint() {
+    let mut pages = pinned_fixture_pages();
+    pages[1].snapshot_seq = 11;
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::Watermark)
+    );
+
+    let mut pages = pinned_fixture_pages();
+    pages[0].next_cursor = None;
+    pages[0].checkpoint = Some("ckpt-early".into());
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::PageTokens)
+    );
+}
+
+#[test]
+fn sequence_rejects_duplicate_or_contradicted_revision() {
+    let mut pages = pinned_fixture_pages();
+    let duplicated = pages[0].entities[0].clone();
+    pages[2].entities.push(duplicated);
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::DuplicateRevision)
+    );
+
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Body,
+        reason: "declares an emitted record missing".into(),
+    });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+}
+
+#[test]
+fn delta_sequence_defers_endpoint_resolution_to_checkpoint_history() {
+    let mut pages = pinned_fixture_pages();
+    pages[2]
+        .gaps
+        .retain(|g| !matches!(g.scope, GapScope::Revision { .. }));
+    for p in &mut pages {
+        p.after_seq = Some(3);
+    }
+    let mut req = request();
+    req.after = Some("ckpt".into());
+    // The finding-9 endpoint may live in retained history preceding the
+    // checkpoint, so the wire-level check cannot reject it.
+    assert_eq!(validate_page_sequence(&req, &pages), Ok(()));
 }

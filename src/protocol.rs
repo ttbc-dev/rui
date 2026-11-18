@@ -2,8 +2,10 @@
 //!
 //! These types mirror the frozen producer contract. They describe wire
 //! shapes only; domain types are a separate concern (see the project plan).
-//! Cross-page snapshot validation (endpoint resolution, gap bookkeeping)
-//! is deliberately out of scope here; it is part of consumer sync.
+//! Per-page checks live in `validate_page`; cross-page checks — snapshot
+//! pinning, link endpoint resolution and gap consistency — live in
+//! `validate_page_sequence`. Resolution against the retained history
+//! preceding a delta checkpoint stays with consumer sync.
 mod validate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -349,6 +351,9 @@ pub struct ExportPage {
     pub store_epoch: String,
     pub snapshot_id: String,
     pub snapshot_seq: u64,
+    /// Retained-history boundary. Additive to the documented page shape, so
+    /// producers may omit it; an absent boundary means nothing was purged.
+    #[serde(default)]
     pub retained_from_seq: u64,
     pub after_seq: Option<u64>,
     pub entities: Vec<Record>,

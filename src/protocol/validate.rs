@@ -16,6 +16,7 @@ pub enum ValidationError {
     BodyDigest,
     BodyIdentity,
     RecordKindMismatch,
+    UnresolvedEndpoint,
     ArtifactIdentityMismatch,
     ArtifactUnavailable,
     ArtifactTooLarge,
@@ -128,6 +129,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
     )?;
     let mut seen_revisions = std::collections::BTreeSet::new();
     let mut revision_bindings = RevisionBindings::default();
+    let mut source_refs = Vec::new();
     for (kind, records) in [
         (RecordKind::Entity, &page.entities),
         (RecordKind::Link, &page.links),
@@ -150,7 +152,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
                 DuplicateRevision,
             )?;
             revision_bindings.check(&record.source_id, &record.revision, record.revision_seq)?;
-            parse_record(record, kind)?;
+            source_refs.extend(parse_record(record, kind)?.source_refs);
         }
     }
     let mut seen_descriptors = std::collections::BTreeMap::new();
@@ -170,6 +172,14 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
         }
         validate_descriptor(a)?;
     }
+    for source_ref in &source_refs {
+        if let Some(descriptor) = seen_descriptors.get(&source_ref.artifact_id) {
+            require(
+                descriptor.sha256 == source_ref.sha256,
+                ArtifactIdentityMismatch,
+            )?;
+        }
+    }
     for gap in &page.gaps {
         require(
             token(&gap.reason)
@@ -187,6 +197,106 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
                 },
             InvalidField,
         )?;
+    }
+    Ok(())
+}
+
+/// Validates a complete page sequence: every page against the shared
+/// request, identical snapshot pinning across pages, the checkpoint on the
+/// final page only, no revision repeated across pages, repeated artifact
+/// descriptors identical, no revision gap declaring an emitted record
+/// missing, and — for a full export — every link endpoint resolving to a
+/// record in the sequence or to a declared revision gap. Endpoints that
+/// may resolve in the retained history preceding a delta checkpoint are
+/// unknowable from the wire; consumer sync owns that check.
+pub fn validate_page_sequence(
+    request: &ExportRequest,
+    pages: &[ExportPage],
+) -> Result<(), ValidationError> {
+    require(!pages.is_empty(), PageTokens)?;
+    let first = &pages[0];
+    let mut revisions = std::collections::BTreeSet::new();
+    let mut revision_gaps = std::collections::BTreeSet::new();
+    let mut revision_bindings = RevisionBindings::default();
+    let mut descriptors: std::collections::BTreeMap<&str, &ArtifactDescriptor> =
+        std::collections::BTreeMap::new();
+    let mut source_refs = Vec::new();
+    let mut endpoints = Vec::new();
+    for (i, page) in pages.iter().enumerate() {
+        validate_page(request, page)?;
+        require(
+            page.installation_id == first.installation_id
+                && page.store_epoch == first.store_epoch
+                && page.snapshot_id == first.snapshot_id,
+            InvalidField,
+        )?;
+        require(
+            page.snapshot_seq == first.snapshot_seq
+                && page.retained_from_seq == first.retained_from_seq
+                && page.after_seq == first.after_seq,
+            Watermark,
+        )?;
+        require(
+            page.checkpoint.is_some() == (i + 1 == pages.len()),
+            PageTokens,
+        )?;
+        for (kind, records) in [
+            (RecordKind::Entity, &page.entities),
+            (RecordKind::Link, &page.links),
+        ] {
+            for record in records {
+                require(
+                    revisions.insert((record.source_id.clone(), record.revision.clone())),
+                    DuplicateRevision,
+                )?;
+                revision_bindings.check(
+                    &record.source_id,
+                    &record.revision,
+                    record.revision_seq,
+                )?;
+                let body = parse_record(record, kind)?;
+                if let RecordData::Link { from, to, .. } = &body.data {
+                    for endpoint in [from, to] {
+                        endpoints.push((endpoint.source_id.clone(), endpoint.revision.clone()));
+                    }
+                }
+                source_refs.extend(body.source_refs);
+            }
+        }
+        for gap in &page.gaps {
+            if let GapScope::Revision { record } = &gap.scope {
+                revision_gaps.insert((record.source_id.clone(), record.revision.clone()));
+            }
+        }
+        for a in &page.artifacts {
+            revision_bindings.check(
+                &a.identity.source_id,
+                &a.identity.revision,
+                a.identity.revision_seq,
+            )?;
+            if let Some(previous) = descriptors.insert(a.artifact_id.as_str(), a) {
+                require(previous == a, ArtifactIdentityMismatch)?;
+            }
+        }
+    }
+    for source_ref in &source_refs {
+        if let Some(descriptor) = descriptors.get(source_ref.artifact_id.as_str()) {
+            require(
+                descriptor.sha256 == source_ref.sha256,
+                ArtifactIdentityMismatch,
+            )?;
+        }
+    }
+    for gapped in &revision_gaps {
+        require(!revisions.contains(gapped), InvalidField)?;
+    }
+    if first.after_seq.is_none() {
+        for endpoint in &endpoints {
+            require(
+                revisions.contains(endpoint) || revision_gaps.contains(endpoint),
+                UnresolvedEndpoint,
+            )?;
+        }
     }
     Ok(())
 }
@@ -504,8 +614,9 @@ impl<T> QueryEnvelope<T> {
                 self.result.is_some()
                     && self.reason.is_none()
                     && self.command.as_ref().is_some_and(identity)
-                    && self.as_of == watermark
-                    && self.sources.is_some() == watermark.is_some(),
+                    && self.as_of.is_some()
+                    && watermark.is_none_or(|w| self.as_of == Some(w))
+                    && self.sources.is_some(),
                 InvalidField,
             ),
             QueryStatus::Error => require(
