@@ -64,6 +64,12 @@
   "link-exec-repair-b": {
     "r1": "Synthetic retained observation for link-exec-repair-b r1."
   },
+  "link-exec-repair-c": {
+    "r1": "Synthetic retained observation for link-exec-repair-c r1."
+  },
+  "link-exec-repair-d": {
+    "r1": "Synthetic retained observation for link-exec-repair-d r1."
+  },
   "link-exec-round-a": {
     "r1": "Synthetic retained observation for link-exec-round-a r1."
   },

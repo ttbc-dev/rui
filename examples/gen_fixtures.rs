@@ -279,6 +279,8 @@ fn main() {
         ("link-round-finding-b", vec!["r1"]),
         ("link-exec-repair-a", vec!["r1"]),
         ("link-exec-repair-b", vec!["r1"]),
+        ("link-exec-repair-c", vec!["r1"]),
+        ("link-exec-repair-d", vec!["r1"]),
         ("link-work-req", vec!["r1"]),
         ("link-work-inv", vec!["r1"]),
         ("binding-finding-inv", vec!["r1"]),
@@ -820,6 +822,17 @@ fn main() {
             ("outcome-b", "r1"),
             sha,
         ),
+        // The running repair claims to address a finding the source reported
+        // but never emitted: this endpoint resolves only through the declared
+        // revision gap for finding-c, exercising the gap-resolution path.
+        link(
+            17,
+            ("binding-repair-c", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-c", "r1"),
+            ("finding-c", "r1"),
+            sha,
+        ),
         make_record(
             17,
             ("stale-round-repair", "r1", 1),
@@ -895,12 +908,14 @@ fn main() {
     }));
 
     // --- delta retry: resume after the populated checkpoint ---
+    // The endpoint resolves in retained history (finding-a r2 was emitted in
+    // the populated export), which is exactly what delta pagination permits.
     let delta_links = vec![link(
         45,
         ("delta-addresses", "r1", 1),
         Relation::RepairAddressesFinding,
         ("repair-c", "r1"),
-        ("finding-c", "r1"),
+        ("finding-a", "r2"),
         sha,
     )];
     let delta_page = export_page(

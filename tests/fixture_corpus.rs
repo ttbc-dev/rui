@@ -246,6 +246,42 @@ fn fixture_corpus_matches_manifest() {
     }
 }
 
+/// Every JsonPointer source_ref must resolve into the artifact payload it
+/// names, and every ByteRange must fit inside it: the corpus would otherwise
+/// accept records whose evidence locators point outside the payload.
+#[test]
+fn source_ref_locators_resolve_into_payload() {
+    let payload_bytes = fs::read(dir().join("artifacts/observations.json")).unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+    let mut resolved = 0usize;
+    for path in [
+        "populated/export-page-01.json",
+        "populated/export-page-02.json",
+        "retry/delta-after-checkpoint.json",
+    ] {
+        let (_, envelope) = decode_doc(&fs::read(dir().join(path)).unwrap());
+        let page: ExportPage = serde_json::from_value(envelope["result"].clone()).unwrap();
+        for record in page.entities.iter().chain(&page.links) {
+            let body: RecordBody = serde_json::from_str(&record.body_json).unwrap();
+            for source_ref in body.source_refs {
+                assert_eq!(source_ref.artifact_id, "observations");
+                match source_ref.locator {
+                    Locator::JsonPointer { pointer } => assert!(
+                        payload.pointer(&pointer).is_some(),
+                        "{pointer} does not resolve into the payload"
+                    ),
+                    Locator::ByteRange { start, end } => assert!(
+                        start <= end && end as usize <= payload_bytes.len(),
+                        "byte range {start}..{end} exceeds the payload"
+                    ),
+                }
+                resolved += 1;
+            }
+        }
+    }
+    assert!(resolved > 0, "no source_refs were resolved");
+}
+
 #[test]
 fn manifest_declares_required_coverage() {
     let bytes = fs::read(dir().join("manifest.json")).unwrap();
