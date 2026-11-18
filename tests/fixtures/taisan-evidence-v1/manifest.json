@@ -1,0 +1,213 @@
+{
+  "cases": [
+    {
+      "coverage": [
+        "success",
+        "failure",
+        "unconverged",
+        "unverified",
+        "correction",
+        "tombstone",
+        "missing_evidence",
+        "source_unavailable",
+        "retention_gap",
+        "pagination"
+      ],
+      "description": "Two-page populated export pinned to one snapshot_seq while the source keeps changing; the second page's observed timestamp is later than the first's. Covers a failed repair, a separately verified repair, an unconverged repair, an unverified repair, a corrected finding, a tombstone, missing evidence and declared-absent artifact/history gaps.",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "populated/export-page-01.json",
+          "sha256": "f19baf1b2006e176c7d0946c0b551d985359a29c5b53b05900593d160ebad0ed"
+        },
+        {
+          "path": "populated/export-page-02.json",
+          "sha256": "d490fadee7e981e56c27065e3085991bf5622b25a74d9a6c0bcdb20e51242e7d"
+        }
+      ],
+      "id": "populated-export",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
+        "retry"
+      ],
+      "description": "Resume export after the populated checkpoint. The link endpoint may resolve in retained history, exercising the delta path the populated checkpoint enables.",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "retry/delta-after-checkpoint.json",
+          "sha256": "15e35fe570fda100034ee1077d2d3318ec1883e8f815d822018a58fcb92ed102"
+        }
+      ],
+      "id": "delta-retry",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
+        "expired_token"
+      ],
+      "description": "Typed error envelope for an expired export token.",
+      "expect": {
+        "code": "snapshot_expired",
+        "outcome": "error"
+      },
+      "files": [
+        {
+          "path": "errors/snapshot-expired.json",
+          "sha256": "f64b64e37c5ad1f8171e0948aeaaa56d55bca5c5e0b194565aa5ac5e17f63b1e"
+        }
+      ],
+      "id": "snapshot-expired",
+      "kind": "export",
+      "shape": "envelope"
+    },
+    {
+      "coverage": [
+        "expired_token"
+      ],
+      "description": "Typed error envelope for an expired export token.",
+      "expect": {
+        "code": "checkpoint_expired",
+        "outcome": "error"
+      },
+      "files": [
+        {
+          "path": "errors/checkpoint-expired.json",
+          "sha256": "3cd31048ec451e59ec35056608e0dcff20ee4c4f7d060ea210ac80abd0c011a1"
+        }
+      ],
+      "id": "checkpoint-expired",
+      "kind": "export",
+      "shape": "envelope"
+    },
+    {
+      "coverage": [
+        "artifact_error"
+      ],
+      "description": "Typed error envelope for an artifact request failure.",
+      "expect": {
+        "code": "artifact_unavailable",
+        "outcome": "error"
+      },
+      "files": [
+        {
+          "path": "errors/artifact-unavailable.json",
+          "sha256": "f46f5667edd11d0895691d33eeea70e90450c0807879d754d658cb397f4ab1fb"
+        }
+      ],
+      "id": "artifact-unavailable",
+      "kind": "artifact",
+      "shape": "envelope"
+    },
+    {
+      "coverage": [
+        "artifact_error"
+      ],
+      "description": "Typed error envelope for an artifact request failure.",
+      "expect": {
+        "code": "artifact_too_large",
+        "outcome": "error"
+      },
+      "files": [
+        {
+          "path": "errors/artifact-too-large.json",
+          "sha256": "8bc851c77fa3c747494a459545b6c934bdcb1d17c7fffd3a87477133f757818f"
+        }
+      ],
+      "id": "artifact-too-large",
+      "kind": "artifact",
+      "shape": "envelope"
+    },
+    {
+      "coverage": [
+        "artifact_error"
+      ],
+      "description": "Typed error envelope for an artifact request failure.",
+      "expect": {
+        "code": "digest_mismatch",
+        "outcome": "error"
+      },
+      "files": [
+        {
+          "path": "errors/digest-mismatch.json",
+          "sha256": "3e793aad29116b35c09c32c329421baa770c95569410a15418bf25dc65efad76"
+        }
+      ],
+      "id": "digest-mismatch",
+      "kind": "artifact",
+      "shape": "envelope"
+    },
+    {
+      "coverage": [
+        "artifact_success",
+        "present_valid"
+      ],
+      "description": "Artifact request returning the observations payload; descriptor digests verify against the literal payload bytes.",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "artifacts/fetch-observations.json",
+          "sha256": "7581a0335b7324cc2714d3b0ea994cd8f59f671da1243d56533c1e71f66a08fd"
+        }
+      ],
+      "id": "artifact-fetch",
+      "kind": "artifact",
+      "payload": {
+        "path": "artifacts/observations.json",
+        "sha256": "dbed58f0d74675cb6b77ef6ee49a1705ab82fce2b3f0e63df66e3b546c62ad85"
+      },
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
+        "present_invalid",
+        "tampered_digest"
+      ],
+      "description": "Present-but-invalid evidence: a well-formed page whose first record digest does not match its literal body bytes.",
+      "expect": {
+        "error": "BodyDigest",
+        "outcome": "reject"
+      },
+      "files": [
+        {
+          "path": "errors/tampered-body.json",
+          "sha256": "e45af0e15bd4f26ce867a2de5408e8399a19443603e3d87a65492d8b8849ead5"
+        }
+      ],
+      "id": "tampered-body",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
+        "unknown_version"
+      ],
+      "description": "A bare export page carrying an unknown major protocol version.",
+      "expect": {
+        "error": "UnsupportedProtocol",
+        "outcome": "reject"
+      },
+      "files": [
+        {
+          "path": "errors/unknown-version.json",
+          "sha256": "847ae3df10320098f71f2c4a2c90613e347f53c6c6550f39c682f85f0491545e"
+        }
+      ],
+      "id": "unknown-version",
+      "kind": "page",
+      "shape": "page"
+    }
+  ],
+  "generated_by": "cargo run --example gen_fixtures",
+  "manifest_version": "rui-fixtures/1",
+  "protocol_version": "rui-evidence/1"
+}

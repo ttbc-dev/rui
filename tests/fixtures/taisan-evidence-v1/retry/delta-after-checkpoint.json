@@ -1,0 +1,54 @@
+{
+  "envelope": {
+    "as_of": 45,
+    "command": {
+      "actor": "rui-fixture",
+      "id": null,
+      "idempotency_key": null,
+      "kind": "evidence_export"
+    },
+    "evidence_refs": [],
+    "execution_id": null,
+    "reason": null,
+    "result": {
+      "after_seq": 40,
+      "artifacts": [],
+      "checkpoint": "checkpoint-delta",
+      "entities": [],
+      "gaps": [],
+      "installation_id": "install-fixture",
+      "links": [
+        {
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"delta-addresses\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"dbed58f0d74675cb6b77ef6ee49a1705ab82fce2b3f0e63df66e3b546c62ad85\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/delta-addresses/r1\"}}],\"operation\":\"link\",\"relation\":\"repair_addresses_finding\",\"from\":{\"source_id\":\"repair-c\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-c\",\"revision\":\"r1\"}}\n",
+          "body_sha256": "bb401349bde49d4259fc6fd247f4afd8ae9699c9ff9e714eed45395c062e5a14",
+          "change_seq": 45,
+          "revision": "r1",
+          "revision_seq": 1,
+          "source_id": "delta-addresses"
+        }
+      ],
+      "next_cursor": null,
+      "protocol_version": "rui-evidence/1",
+      "retained_from_seq": 3,
+      "snapshot_id": "snapshot-delta",
+      "snapshot_seq": 45,
+      "store_epoch": "epoch-fixture"
+    },
+    "schema_version": "1",
+    "sources": [
+      {
+        "availability": "known",
+        "observed_unix_seconds": 1700001200,
+        "source": "taisan-fixture-source"
+      }
+    ],
+    "status": "accepted",
+    "work_id": null
+  },
+  "request": {
+    "after": "checkpoint-populated",
+    "cursor": null,
+    "limit": 100,
+    "protocol_version": "rui-evidence/1"
+  }
+}

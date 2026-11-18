@@ -1,0 +1,18 @@
+{
+  "command": {
+    "actor": "rui-fixture",
+    "id": null,
+    "idempotency_key": null,
+    "kind": "evidence_export"
+  },
+  "evidence_refs": [],
+  "execution_id": null,
+  "reason": {
+    "code": "checkpoint_expired",
+    "message": "Checkpoint expired."
+  },
+  "result": null,
+  "schema_version": "1",
+  "status": "error",
+  "work_id": null
+}

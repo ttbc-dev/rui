@@ -1,0 +1,47 @@
+{
+  "envelope": {
+    "as_of": 40,
+    "command": {
+      "actor": "rui-fixture",
+      "id": null,
+      "idempotency_key": null,
+      "kind": "evidence_artifact"
+    },
+    "evidence_refs": [],
+    "execution_id": null,
+    "reason": null,
+    "result": {
+      "bytes_written": 3622,
+      "descriptor": {
+        "artifact_id": "observations",
+        "availability": "available",
+        "byte_length": 3622,
+        "identity": {
+          "installation_id": "install-fixture",
+          "revision": "r1",
+          "revision_seq": 1,
+          "source_id": "observation-bundle",
+          "store_epoch": "epoch-fixture"
+        },
+        "media_type": "application/json",
+        "sha256": "dbed58f0d74675cb6b77ef6ee49a1705ab82fce2b3f0e63df66e3b546c62ad85"
+      },
+      "protocol_version": "rui-evidence/1"
+    },
+    "schema_version": "1",
+    "sources": [
+      {
+        "availability": "known",
+        "observed_unix_seconds": 1700000600,
+        "source": "taisan-fixture-source"
+      }
+    ],
+    "status": "accepted",
+    "work_id": null
+  },
+  "request": {
+    "artifact_id": "observations",
+    "protocol_version": "rui-evidence/1",
+    "sha256": "dbed58f0d74675cb6b77ef6ee49a1705ab82fce2b3f0e63df66e3b546c62ad85"
+  }
+}
