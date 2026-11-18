@@ -160,7 +160,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
         require(
             a.identity.installation_id == page.installation_id
                 && a.identity.store_epoch == page.store_epoch,
-            ArtifactIdentityMismatch,
+            InvalidField,
         )?;
         revision_bindings.check(
             &a.identity.source_id,
@@ -168,7 +168,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
             a.identity.revision_seq,
         )?;
         if let Some(previous) = seen_descriptors.insert(&a.artifact_id, a) {
-            require(previous == a, ArtifactIdentityMismatch)?;
+            require(previous == a, repeated_descriptor_error(previous, a))?;
         }
         validate_descriptor(a)?;
     }
@@ -275,7 +275,7 @@ pub fn validate_page_sequence(
                 a.identity.revision_seq,
             )?;
             if let Some(previous) = descriptors.insert(a.artifact_id.as_str(), a) {
-                require(previous == a, ArtifactIdentityMismatch)?;
+                require(previous == a, repeated_descriptor_error(previous, a))?;
             }
         }
     }
@@ -516,6 +516,21 @@ fn validate_payload(body: &RecordBody) -> Result<(), ValidationError> {
     require(valid, InvalidField)
 }
 
+/// Repeated artifact descriptors must be identical. RM-5 makes a
+/// non-identical repeat a schema violation, while RM-7 makes the same
+/// identity with two digests an integrity conflict
+/// (`docs/source-contract.md:76,79`).
+fn repeated_descriptor_error(
+    previous: &ArtifactDescriptor,
+    current: &ArtifactDescriptor,
+) -> ValidationError {
+    if previous.sha256 != current.sha256 {
+        ArtifactDigest
+    } else {
+        InvalidField
+    }
+}
+
 pub fn validate_descriptor(a: &ArtifactDescriptor) -> Result<(), ValidationError> {
     let i = &a.identity;
     require(
@@ -531,7 +546,7 @@ pub fn validate_descriptor(a: &ArtifactDescriptor) -> Result<(), ValidationError
         .all(|s| token(s))
             && i.revision_seq > 0
             && digest(&a.sha256),
-        ArtifactIdentityMismatch,
+        InvalidField,
     )?;
     require(
         a.availability != Availability::Available || a.byte_length <= MAX_ARTIFACT_BYTES as u64,
