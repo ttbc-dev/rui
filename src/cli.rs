@@ -784,7 +784,6 @@ fn sync_command(
     let mut process = source::ProcessSource::new(
         registered.bin.clone(),
         registered.config.clone(),
-        config.limits.source_call_timeout,
         config.limits.export_json_bytes,
     );
     let report = sync::sync(home, &mut process, &config.limits)?;
