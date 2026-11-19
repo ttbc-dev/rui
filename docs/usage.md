@@ -43,15 +43,12 @@ a partially provisioned home. Home resolution order is `--home`, then
 
 Both `--bin` and `--config` must exist at registration time — create a
 placeholder executable and config first (only the executable needs the
-execute bit). The examples below keep `$DEMO` throughout:
+execute bit), in the same shell since the next command reuses `$DEMO`:
 
 ```sh
 DEMO=/tmp/rui-demo-taisan && mkdir -p "$DEMO"
 printf '#!/bin/sh\necho "not-json"\n' > "$DEMO/taisan" && chmod +x "$DEMO/taisan"
 : > "$DEMO/taisan.toml"
-```
-
-```sh
 rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --home /tmp/rui-demo
 ```
 
@@ -173,9 +170,10 @@ an answer always carries the committed checkpoint string it was
 computed from (`null` only when no sync has ever committed). `coverage`
 names the declared gaps in the committed evidence so partial history
 stays partial — its shape is per-scope: commands that never open the
-store (`init`, `source add`) emit `"coverage": {}`, while answers that
-read (or commit) the index carry `"coverage": {"rows": [...]}` — a
-`sync` report likewise carries the committed coverage rows.
+store (`init`, `source add`, `sync`) emit `"coverage": {}`, while
+answers that read the committed index (`history`, `recall`, `explain`,
+`status`) carry `"coverage": {"rows": [...]}` — a `sync` report
+summarizes them as a count inside its own bundle.
 `missing_conditions` lists why a claim could not be made;
 `warnings` carries non-fatal notes (unresolvable artifacts, other
 records' gaps). A truncated answer reports `truncated: true` and

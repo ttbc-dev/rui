@@ -95,10 +95,10 @@ child runs: captured stdout may not exceed `export_json_bytes` and the
 artifact output may not exceed the 8 MiB contractual cap — a breach is
 a bound violation (exit 2) regardless of the child's exit state. A
 stderr breach kills the child to bound the disk — the call is then
-classified by the normal exit-status plus stdout rules (a killed
-producer leaves partial undecodable output on a non-zero exit, which is
-a source failure, exit 3); stderr content itself never decides the
-answer. After exit, stdout is read under
+classified by the normal decode-first rules (a complete decodable
+envelope stays authoritative; a killed producer that left undecodable
+partial output on a non-zero exit is a source failure, exit 3); stderr
+content itself never decides the answer. After exit, stdout is read under
 the same cap before any parse, so a bound violation is reported rather
 than truncated into a decode.
 
@@ -180,7 +180,7 @@ transaction over the pinned revision; a failure injected inside the
 transaction leaves the prior graph and checkpoint byte-identical
 (`tests/graph_contract.rs::injected_failure_inside_the_transaction_leaves_prior_state_unchanged`,
 `tests/sync_recovery.rs::a_commit_abort_rolls_back_the_transaction`),
-and a failure staged before the commit publishes nothing
+and a sync that fails before the commit publishes nothing
 (`tests/source_process.rs::failed_sync_commits_nothing`).
 
 Commit behavior by record class (acceptance: these are specified
@@ -225,19 +225,23 @@ one JSON document, errors are never converted into empty success).
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
 | RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging discarded | Source/fixture must be fixed |
-| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the normal exit-status + stdout rules — a killed producer leaves undecodable partial output on a non-zero exit, which is a source failure (exit 3). stderr content itself never decides the answer | Nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
+| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the normal decode-first rules — a complete decodable envelope stays authoritative; undecodable partial output on a non-zero exit is a source failure (exit 3). stderr content itself never decides the answer | Nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
 "passing" implementation cannot smuggle in duplicates, rebinding, or
 silent re-fetch behavior.
 
-Two exit-class asymmetries are deliberate. The 30 s **per-call** deadline
-is a source timeout — the source did not answer — so it maps to exit 3
-like any other timeout (RM-2). The 180 s **sync** deadline is a local work
-bound: a sync that outgrows it will outgrow it again on a bare retry, so
-it maps to `limit_exceeded` like the volume limits (RM-13). And RM-22 is a
-contract violation (exit 2), not a transport failure, because the producer
-returned a terminally-malformed sequence rather than losing a call.
+Some exit-class asymmetries are deliberate. The 30 s **per-call**
+deadline is a source timeout — the source did not answer — so it maps
+to exit 3 like any other timeout (RM-2). The 180 s **sync** deadline is
+a local work bound: a sync that outgrows it will outgrow it again on a
+bare retry, so it maps to `limit_exceeded` like the volume limits
+(RM-13). RM-22 is a contract violation (exit 2), not a transport
+failure, because the producer returned a terminally-malformed sequence
+rather than losing a call. And RM-23 is a local disk guard whose
+outcome lands on the source class (exit 3) — the guard kills the
+producer, so the observed non-zero exit and partial output classify
+exactly like a source fault.
 
 ## Checkpoint and cursor rules
 
@@ -253,7 +257,7 @@ returned a terminally-malformed sequence rather than losing a call.
 
 ## Limits
 
-Two kinds of bound appear here. **rui-configured limits** (plan §7) are
+Three kinds of bound appear here. **rui-configured limits** (plan §7) are
 typed, positive-validated values in `config.toml`; exceeding one is an
 explicit error (RM-13), never silent truncation published as a complete
 sync. **Contractual bounds** (proposal) are fixed by the wire contract —
