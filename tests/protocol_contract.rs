@@ -488,6 +488,39 @@ fn accepted_envelope_rejects_missing_result_or_stale_as_of() {
 }
 
 #[test]
+fn accepted_export_requires_snapshot_fields() {
+    let p = page();
+    let env = export_envelope(serde_json::to_value(&p).unwrap());
+    let decoded = decode_export_envelope(&serde_json::to_vec(&env).unwrap()).unwrap();
+    assert_eq!(decoded.result.unwrap(), p);
+    assert_eq!(decoded.as_of, Some(10));
+
+    for key in ["sources", "as_of"] {
+        let mut env = export_envelope(serde_json::to_value(&p).unwrap());
+        env.as_object_mut().unwrap().remove(key);
+        assert_eq!(
+            decode_export_envelope(&serde_json::to_vec(&env).unwrap()),
+            Err(ValidationError::InvalidField),
+            "missing {key}"
+        );
+        let mut env = export_envelope(serde_json::to_value(&p).unwrap());
+        env[key] = Value::Null;
+        assert_eq!(
+            decode_export_envelope(&serde_json::to_vec(&env).unwrap()),
+            Err(ValidationError::InvalidField),
+            "null {key}"
+        );
+    }
+    let mut env = export_envelope(serde_json::to_value(&p).unwrap());
+    env.as_object_mut().unwrap().remove("sources");
+    env.as_object_mut().unwrap().remove("as_of");
+    assert_eq!(
+        decode_export_envelope(&serde_json::to_vec(&env).unwrap()),
+        Err(ValidationError::InvalidField)
+    );
+}
+
+#[test]
 fn error_envelope_rejects_missing_reason() {
     let env = json!({
         "schema_version": "1",
@@ -1695,6 +1728,32 @@ fn sequence_requires_intent_gap_for_null_work_intent() {
                 if record.source_id == "work-1" && record.revision == "rev-1"
         )
     });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+}
+
+#[test]
+fn sequence_rejects_intent_gap_when_work_intent_is_present() {
+    let mut pages = pinned_fixture_pages();
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+    let record = pages[0]
+        .entities
+        .iter_mut()
+        .find(|r| r.source_id == "work-1" && r.revision == "rev-1")
+        .unwrap();
+    let mut body: RecordBody = serde_json::from_str(&record.body_json).unwrap();
+    let RecordData::Entity { entity } = &mut body.data else {
+        panic!("expected entity record")
+    };
+    let EntityPayload::Work { intent, .. } = entity else {
+        panic!("expected work payload")
+    };
+    *intent = Some("retained intent".into());
+    let body_json = serde_json::to_string(&body).unwrap();
+    record.body_sha256 = sha256(body_json.as_bytes());
+    record.body_json = body_json;
     assert_eq!(
         validate_page_sequence(&request(), &pages),
         Err(ValidationError::InvalidField)
