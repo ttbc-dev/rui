@@ -929,7 +929,12 @@ pub fn recall_bounded(
                 }
             }
         }
-        let status = if anchor_absent {
+        let status = if truncated {
+            // The matching scan exceeded its bound — an empty result is
+            // an incomplete observation, not evidence of absence
+            // (plan §8; same rule as history's truncated empty path).
+            AnswerStatus::Incomplete
+        } else if anchor_absent {
             if record_gaps || interpretation_only > 0 || anchor_interpreted {
                 AnswerStatus::Abstained
             } else {

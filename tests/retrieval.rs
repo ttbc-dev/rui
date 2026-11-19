@@ -808,6 +808,28 @@ fn recall_absent_anchor_is_unanswerable() {
 }
 
 #[test]
+fn recall_truncated_scan_with_no_match_is_incomplete_not_abstained() {
+    // A bounded scan that exceeds its row budget cannot claim "nothing
+    // matched" — the empty result is an incomplete observation
+    // (plan §8), the same rule history applies to its truncated empty
+    // path. inv-3 is declared but violated by nothing.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let store = reader(&home);
+    let report = query::recall_bounded(
+        &store,
+        &query::RecallQuery {
+            target: query::RecallTarget::Invariant("inv-3"),
+            limit: query::DEFAULT_BUNDLES,
+        },
+        1,
+    )
+    .unwrap();
+    assert!(report.truncated);
+    assert!(report.bundles.is_empty());
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
 fn recall_category_matches_truncate_with_dropped_count() {
     // contract-mismatch matches twenty observed findings plus the
     // human-inference f-hc; the model-interpretation f-mi2 is excluded.
