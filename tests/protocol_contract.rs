@@ -960,6 +960,35 @@ fn artifact_envelope_omits_receipt_provenance_fields() {
     );
 }
 
+#[test]
+fn error_envelope_tolerates_additive_provenance_fields() {
+    // An error carries no result to watermark, so `as_of`/`sources` are
+    // meaningless additives a reader may ignore — rejecting them would
+    // mask the source's reason code as a schema failure. Both export
+    // and artifact error envelopes tolerate their presence.
+    for kind in ["evidence_export", "evidence_artifact"] {
+        let env = json!({
+            "schema_version": "1",
+            "status": "error",
+            "command": {"id": null, "kind": kind, "actor": "rui", "idempotency_key": null},
+            "work_id": null,
+            "execution_id": null,
+            "result": null,
+            "reason": {"code": "artifact_unavailable", "message": "not retained"},
+            "evidence_refs": [],
+            "as_of": 10,
+            "sources": [{"source": "taisan-local", "availability": "known", "observed_unix_seconds": null}]
+        });
+        let raw = serde_json::to_vec(&env).unwrap();
+        let reason = if kind == "evidence_export" {
+            decode_export_envelope(&raw).unwrap().reason.unwrap().code
+        } else {
+            decode_artifact_envelope(&raw).unwrap().reason.unwrap().code
+        };
+        assert_eq!(reason, ErrorCode::ArtifactUnavailable);
+    }
+}
+
 fn revision_ref(source_id: &str, revision: &str) -> RevisionRef {
     RevisionRef {
         source_id: source_id.into(),
@@ -1521,9 +1550,24 @@ fn sequence_rejects_duplicate_revision() {
 fn revision_gap_may_name_a_delivered_record() {
     // The frozen producer contract requires a revision gap of the
     // matching evidence class for a delivered record with missing
-    // evidence (e.g. a finding whose `body` is null carries a `body`
-    // gap naming that exact revision). A gap declares missing evidence
-    // of a class, not a missing record, so coexistence is legal.
+    // evidence — the fixture work-1 carries `intent: None`, so an
+    // `intent` gap naming it is the contract case, not a contradiction.
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("work-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Intent,
+        reason: "dispatch-time intent snapshot is not retained".into(),
+    });
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+}
+
+#[test]
+fn revision_gap_contradicted_by_delivered_evidence_is_rejected() {
+    // finding-1@rev-1 is delivered with `body: Some(..)` — a `body` gap
+    // claiming that evidence missing contradicts the record itself.
     let mut pages = pinned_fixture_pages();
     pages[2].gaps.push(Gap {
         code: GapCode::NotRecorded,
@@ -1533,7 +1577,10 @@ fn revision_gap_may_name_a_delivered_record() {
         evidence_class: EvidenceClass::Body,
         reason: "finding body text is not retained".into(),
     });
-    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
 }
 
 #[test]
