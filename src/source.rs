@@ -87,8 +87,11 @@ pub(crate) fn classify_validation(error: &ValidationError) -> RuiError {
         ValidationError::BodyDigest => RuiError::hash_mismatch(detail),
         // RM-12: fetched artifact bytes fail SHA-256 verification.
         ValidationError::ArtifactDigest => RuiError::hash_mismatch(detail),
-        // RM-7: same identity with two revisions is an identity conflict.
-        ValidationError::ArtifactIdentityMismatch => RuiError::conflict(detail),
+        // RM-7: same identity with two revisions or two digests is an
+        // identity conflict.
+        ValidationError::ArtifactIdentityMismatch | ValidationError::ConflictingRevision => {
+            RuiError::conflict(detail)
+        }
         // RM-11: an available descriptor the source could not serve.
         ValidationError::ArtifactUnavailable => RuiError::source_unavailable(detail),
         // RM-10: the 8 MiB artifact cap is contractual.
@@ -1008,6 +1011,7 @@ mod tests {
             (ValidationError::Watermark, 2),                // RM-5
             (ValidationError::Ordering, 2),                 // RM-5
             (ValidationError::DuplicateRevision, 2),        // RM-5
+            (ValidationError::ConflictingRevision, 5),      // RM-7
             (ValidationError::BodyIdentity, 2),             // RM-5
             (ValidationError::RecordKindMismatch, 2),       // RM-5
             (ValidationError::UnresolvedEndpoint, 2),       // RM-8

@@ -13,6 +13,7 @@ pub enum ValidationError {
     Watermark,
     Ordering,
     DuplicateRevision,
+    ConflictingRevision,
     BodyDigest,
     BodyIdentity,
     RecordKindMismatch,
@@ -127,7 +128,7 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
         request.cursor.is_some() || (request.after.is_some() == page.after_seq.is_some()),
         InvalidRequest,
     )?;
-    let mut seen_revisions = std::collections::BTreeSet::new();
+    let mut seen_revisions = std::collections::BTreeMap::new();
     let mut revision_bindings = RevisionBindings::default();
     let mut source_refs = Vec::new();
     for (kind, records) in [
@@ -147,10 +148,17 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
                     && page.after_seq.is_none_or(|seq| record.change_seq > seq),
                 Watermark,
             )?;
-            require(
-                seen_revisions.insert((&record.source_id, &record.revision)),
-                DuplicateRevision,
-            )?;
+            if let Some(previous) =
+                seen_revisions.insert((&record.source_id, &record.revision), &record.body_sha256)
+            {
+                // RM-7: same identity with two digests is a conflict;
+                // an identical redelivery is still a duplicate.
+                return Err(if previous == &record.body_sha256 {
+                    ValidationError::DuplicateRevision
+                } else {
+                    ValidationError::ConflictingRevision
+                });
+            }
             revision_bindings.check(&record.source_id, &record.revision, record.revision_seq)?;
             source_refs.extend(parse_record(record, kind)?.source_refs);
         }
@@ -215,7 +223,7 @@ pub fn validate_page_sequence(
 ) -> Result<(), ValidationError> {
     require(!pages.is_empty(), PageTokens)?;
     let first = &pages[0];
-    let mut revisions = std::collections::BTreeSet::new();
+    let mut revisions = std::collections::BTreeMap::new();
     let mut revision_gaps = std::collections::BTreeSet::new();
     let mut revision_bindings = RevisionBindings::default();
     let mut descriptors: std::collections::BTreeMap<&str, &ArtifactDescriptor> =
@@ -245,10 +253,18 @@ pub fn validate_page_sequence(
             (RecordKind::Link, &page.links),
         ] {
             for record in records {
-                require(
-                    revisions.insert((record.source_id.clone(), record.revision.clone())),
-                    DuplicateRevision,
-                )?;
+                if let Some(previous) = revisions.insert(
+                    (record.source_id.clone(), record.revision.clone()),
+                    record.body_sha256.as_str(),
+                ) {
+                    // RM-7: same identity with two digests is a
+                    // conflict; an identical redelivery is a duplicate.
+                    return Err(if previous == record.body_sha256 {
+                        ValidationError::DuplicateRevision
+                    } else {
+                        ValidationError::ConflictingRevision
+                    });
+                }
                 revision_bindings.check(
                     &record.source_id,
                     &record.revision,
@@ -288,12 +304,12 @@ pub fn validate_page_sequence(
         }
     }
     for gapped in &revision_gaps {
-        require(!revisions.contains(gapped), InvalidField)?;
+        require(!revisions.contains_key(gapped), InvalidField)?;
     }
     if first.after_seq.is_none() {
         for endpoint in &endpoints {
             require(
-                revisions.contains(endpoint) || revision_gaps.contains(endpoint),
+                revisions.contains_key(endpoint) || revision_gaps.contains(endpoint),
                 UnresolvedEndpoint,
             )?;
         }
