@@ -61,7 +61,7 @@ refer to them.
 | P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. |
 | P4 | `normalize` | Run `normalize` over the full batch (read from `receipts/<sync-id>/pages/`) plus the store's retained-revision index (`StoredIndex`). Output is domain nodes/edges plus coverage, in memory only. |
 | P5 | `commit` | One graph transaction (see Commit boundary). The only phase that mutates published state. |
-| P6 | `report` | Emit exactly one sync-report JSON document on stdout, remove `staging/<sync-id>/`. |
+| P6 | `report` | Emit exactly one sync-report JSON document on stdout, remove `staging/<sync-id>/` — the success path only; a failed sync keeps its staging for diagnosis. |
 
 A `<sync-id>` is an opaque unique directory name
 (`<utc-timestamp>-<random>`), used only for staging naming and diagnostics.
@@ -164,8 +164,10 @@ Outside the transaction (durable but unpublished):
   directory: never searched, like orphan objects, and needing no GC in the
   initial version. The committed source-state row's `receipt_id` is what
   makes a receipt directory referenced.
-- staged scratch under `staging/<sync-id>/` — deleted wholesale on success
-  and on failure; orphan staging from a crash is removed at the next P1.
+- staged scratch under `staging/<sync-id>/` — deleted on success; kept on
+  failure for diagnosis (the failed export's raw pages are the only copy —
+  receipts promote only on a completed sequence) and swept at the next
+  sync's P1 like a crash orphan.
 
 The checkpoint is a field of this transaction. It is never written outside
 it, never advanced alone, and never persisted when the transaction aborts.
@@ -203,10 +205,10 @@ one JSON document, errors are never converted into empty success).
 | Row | Phase | Trigger | User-observable outcome | Persisted state | Recovery on next run |
 | --- | --- | --- | --- | --- | --- |
 | RM-1 | P0 | Another `rui` holds an incompatible lock | Exit 4 `busy`; stderr diagnostic | Nothing published; no staging created | Retry manually |
-| RM-2 | P2 | Source error or call timeout on any page — a non-zero exit whose output fails decode or wire validation, or an unreachable/hanging call (a valid envelope stays authoritative per the decode-first rules) | Exit 3 `source`; stderr names the failed request | Nothing published; staging discarded | Re-runs `sync`; export restarts from the stored checkpoint |
-| RM-3 | P2 | `snapshot_expired` mid-sequence | Staged pages discarded; one transparent restart inside the same invocation (`--after` the stored checkpoint, or a tokenless initial export when none exists; same budgets). A second expiry: exit 3 with reason `snapshot_expired` | Nothing published; staging discarded on failure | Re-runs `sync` |
+| RM-2 | P2 | Source error or call timeout on any page — a non-zero exit whose output fails decode or wire validation, or an unreachable/hanging call (a valid envelope stays authoritative per the decode-first rules) | Exit 3 `source`; stderr names the failed request | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Re-runs `sync`; export restarts from the stored checkpoint |
+| RM-3 | P2 | `snapshot_expired` mid-sequence | Staged pages discarded; one transparent restart inside the same invocation (`--after` the stored checkpoint, or a tokenless initial export when none exists; same budgets). A second expiry: exit 3 with reason `snapshot_expired` | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Re-runs `sync` |
 | RM-4 | P2 | `checkpoint_expired`, `installation_mismatch`, or `epoch_mismatch` | Exit 5 `conflict`; stderr states the identity/epoch conflict and that a separate home is required (plan §5: no auto-reset) | Nothing published | Human provisions a new home and runs a first sync there |
-| RM-5 | P2 | Wire/schema violation on a completed call (a non-zero exit whose output fails decode or wire validation is RM-2 instead): malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging discarded | Source/fixture must be fixed; retry reproduces |
+| RM-5 | P2 | Wire/schema violation on a completed call (a non-zero exit whose output fails decode or wire validation is RM-2 instead): malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Source/fixture must be fixed; retry reproduces |
 | RM-6 | P2 | Record `body_sha256` does not match `body_json` bytes | Exit 5 `conflict` | Nothing published | Source data is corrupt or hostile; do not retry blindly |
 | RM-7 | P4 | Revision conflict: same `(source_id, revision_seq)` with two revisions, or same identity with a different digest | Exit 5 `conflict` | Nothing published | Producer error; report upstream |
 | RM-8 | P4 | Normalize failure: endpoint resolves in neither the staged batch nor retained history and no gap declares it (`DanglingEndpoint`), endpoint resolves to a non-node (`NonNodeEndpoint`), or endpoint kind violates the closed edge table (`WrongKindEndpoint`) | Exit 2 `schema` — a malformed export | Nothing published | Source must emit the missing record or a declared gap |
@@ -223,7 +225,7 @@ one JSON document, errors are never converted into empty success).
 | RM-19 | P2 | Source snapshot advances between page requests | Exit 0; pages stay pinned to the sequence's `snapshot_seq` — post-watermark records are not in this export | Committed normally | The next `sync` picks up the newer records as a delta |
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
-| RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging discarded | Source/fixture must be fixed |
+| RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Source/fixture must be fixed |
 | RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the decode-first rules (a typical killed producer leaves output that fails decode or wire validation on a non-zero exit → exit 3). stderr content itself never decides the answer | A validated envelope proceeds normally; otherwise nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
