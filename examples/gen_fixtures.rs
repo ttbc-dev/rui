@@ -2173,12 +2173,8 @@ fn main() {
             result: Some(artifact_result),
             reason: None,
             evidence_refs: vec![],
-            sources: Some(vec![QuerySource {
-                source: "taisan-fixture-source".into(),
-                availability: SourceAvailability::Known,
-                observed_unix_seconds: Some(1_700_000_600),
-            }]),
-            as_of: Some(SNAPSHOT_SEQ),
+            sources: None,
+            as_of: None,
         })
         .unwrap(),
     );

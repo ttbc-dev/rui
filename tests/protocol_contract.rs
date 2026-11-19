@@ -545,9 +545,7 @@ fn artifact_envelope(result: Value) -> Value {
         "execution_id": null,
         "result": result,
         "reason": null,
-        "evidence_refs": [],
-        "sources": [{"source": "taisan-local", "availability": "known", "observed_unix_seconds": null}],
-        "as_of": 10
+        "evidence_refs": []
     })
 }
 
@@ -934,7 +932,7 @@ fn page_binds_source_ref_digest_to_descriptor() {
 }
 
 #[test]
-fn artifact_envelope_keeps_shared_watermark_fields() {
+fn artifact_envelope_omits_snapshot_fields() {
     let result = serde_json::to_value(ArtifactResult {
         protocol_version: ProtocolVersion::V1,
         descriptor: descriptor(),
@@ -944,14 +942,17 @@ fn artifact_envelope_keeps_shared_watermark_fields() {
     let env = artifact_envelope(result.clone());
     assert!(decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()).is_ok());
 
+    // The frozen protocol: artifact receipts omit `sources`/`as_of`;
+    // a receipt carrying either is malformed.
     let mut env = artifact_envelope(result.clone());
-    env["sources"] = Value::Null;
+    env["sources"] =
+        json!([{"source": "taisan-local", "availability": "known", "observed_unix_seconds": null}]);
     assert_eq!(
         decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
         Err(ValidationError::InvalidField)
     );
     let mut env = artifact_envelope(result);
-    env["as_of"] = Value::Null;
+    env["as_of"] = json!(10);
     assert_eq!(
         decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
         Err(ValidationError::InvalidField)
@@ -1501,6 +1502,84 @@ fn sequence_rejects_snapshot_drift_or_early_checkpoint() {
     assert_eq!(
         validate_page_sequence(&request(), &pages),
         Err(ValidationError::PageTokens)
+    );
+}
+
+#[test]
+fn sequence_accepts_revision_gap_on_emitted_record_with_absent_evidence() {
+    let mut pages = pinned_fixture_pages();
+    // work-1@rev-1 carries intent: null; the frozen protocol requires an
+    // exact intent gap, which legitimately names the emitted record.
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("work-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Intent,
+        reason: "dispatch-time spec snapshot was not recorded".into(),
+    });
+    // finding-1@rev-2 rewritten with body: null requires a body gap.
+    let record = pages[1]
+        .entities
+        .iter_mut()
+        .find(|r| r.source_id == "finding-1" && r.revision == "rev-2")
+        .unwrap();
+    let mut body: RecordBody = serde_json::from_str(&record.body_json).unwrap();
+    let RecordData::Entity { entity } = &mut body.data else {
+        panic!("expected entity record")
+    };
+    let EntityPayload::FindingOccurrence {
+        body: finding_body, ..
+    } = entity
+    else {
+        panic!("expected finding occurrence")
+    };
+    *finding_body = None;
+    let body_json = serde_json::to_string(&body).unwrap();
+    record.body_sha256 = sha256(body_json.as_bytes());
+    record.body_json = body_json;
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-2"),
+        },
+        evidence_class: EvidenceClass::Body,
+        reason: "finding body text is not retained".into(),
+    });
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+}
+
+#[test]
+fn sequence_rejects_revision_gap_contradicting_emitted_record() {
+    // An intent gap on an emitted finding names no absent aspect.
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Intent,
+        reason: "contradicts the emitted record".into(),
+    });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+
+    // A body gap on the intent-less work record is equally contradictory:
+    // the work payload carries no body field at all.
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("work-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Body,
+        reason: "contradicts the emitted record".into(),
+    });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
     );
 }
 

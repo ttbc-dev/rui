@@ -238,7 +238,7 @@
       "files": [
         {
           "path": "artifacts/fetch-observations.json",
-          "sha256": "2b04a60d1e71c2f92cda6d5ee7e8fb058a5d7cbe00e43c950ff152e82b31d202"
+          "sha256": "60aac9b12e5d50216bceb34fc32eaee1252a1a30e092c930461a864b44acf1fd"
         }
       ],
       "id": "artifact-fetch",
