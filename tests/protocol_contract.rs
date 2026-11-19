@@ -1363,6 +1363,14 @@ fn pinned_fixture_pages() -> Vec<ExportPage> {
             reason: "finding-9 body was purged".into(),
         },
         Gap {
+            code: GapCode::NotRecorded,
+            scope: GapScope::Revision {
+                record: revision_ref("work-1", "rev-1"),
+            },
+            evidence_class: EvidenceClass::Intent,
+            reason: "dispatch-time spec snapshot was not recorded".into(),
+        },
+        Gap {
             code: GapCode::SourceUnavailable,
             scope: GapScope::Artifact {
                 artifact_id: "art-2".into(),
@@ -1478,9 +1486,9 @@ fn sequence_rejects_repeated_descriptor_with_differing_identity_as_schema() {
 #[test]
 fn sequence_rejects_endpoint_missing_without_declared_gap() {
     let mut pages = pinned_fixture_pages();
-    pages[2]
-        .gaps
-        .retain(|g| !matches!(g.scope, GapScope::Revision { .. }));
+    pages[2].gaps.retain(
+        |g| !matches!(&g.scope, GapScope::Revision { record } if record.source_id == "finding-9"),
+    );
     assert_eq!(
         validate_page_sequence(&request(), &pages),
         Err(ValidationError::UnresolvedEndpoint)
@@ -1508,16 +1516,9 @@ fn sequence_rejects_snapshot_drift_or_early_checkpoint() {
 #[test]
 fn sequence_accepts_revision_gap_on_emitted_record_with_absent_evidence() {
     let mut pages = pinned_fixture_pages();
-    // work-1@rev-1 carries intent: null; the frozen protocol requires an
-    // exact intent gap, which legitimately names the emitted record.
-    pages[2].gaps.push(Gap {
-        code: GapCode::NotRecorded,
-        scope: GapScope::Revision {
-            record: revision_ref("work-1", "rev-1"),
-        },
-        evidence_class: EvidenceClass::Intent,
-        reason: "dispatch-time spec snapshot was not recorded".into(),
-    });
+    // work-1@rev-1 carries intent: null; the fixture declares the exact
+    // intent gap the frozen protocol requires, which legitimately names
+    // the emitted record.
     // finding-1@rev-2 rewritten with body: null requires a body gap.
     let record = pages[1]
         .entities
@@ -1609,11 +1610,176 @@ fn sequence_rejects_duplicate_or_contradicted_revision() {
 }
 
 #[test]
+fn sequence_requires_body_gap_for_null_finding_body() {
+    // finding-1@rev-2 rewritten with body: null must carry an exact
+    // revision body gap somewhere in the sequence; the consumer does not
+    // synthesize missing producer evidence.
+    let mut pages = pinned_fixture_pages();
+    let record = pages[1]
+        .entities
+        .iter_mut()
+        .find(|r| r.source_id == "finding-1" && r.revision == "rev-2")
+        .unwrap();
+    let mut body: RecordBody = serde_json::from_str(&record.body_json).unwrap();
+    let RecordData::Entity { entity } = &mut body.data else {
+        panic!("expected entity record")
+    };
+    let EntityPayload::FindingOccurrence {
+        body: finding_body, ..
+    } = entity
+    else {
+        panic!("expected finding occurrence")
+    };
+    *finding_body = None;
+    let body_json = serde_json::to_string(&body).unwrap();
+    record.body_sha256 = sha256(body_json.as_bytes());
+    record.body_json = body_json;
+
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+
+    // A body gap on a different revision does not satisfy the requirement.
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Body,
+        reason: "names the wrong revision".into(),
+    });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+
+    // The wrong evidence class on the exact revision does not satisfy it.
+    pages[2].gaps.pop();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-2"),
+        },
+        evidence_class: EvidenceClass::Intent,
+        reason: "names the wrong evidence class".into(),
+    });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+
+    // The exact revision body gap — on a later page than the record —
+    // satisfies it.
+    pages[2].gaps.pop();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-2"),
+        },
+        evidence_class: EvidenceClass::Body,
+        reason: "finding body text is not retained".into(),
+    });
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+}
+
+#[test]
+fn sequence_requires_intent_gap_for_null_work_intent() {
+    // work-1@rev-1 emits intent: null and the fixture declares the exact
+    // revision intent gap on the final page; removing it must fail.
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.retain(|g| {
+        !matches!(
+            &g.scope,
+            GapScope::Revision { record }
+                if record.source_id == "work-1" && record.revision == "rev-1"
+        )
+    });
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
+    );
+}
+
+#[test]
+fn artifact_envelope_rejects_present_or_null_snapshot_fields() {
+    let result = serde_json::to_value(ArtifactResult {
+        protocol_version: ProtocolVersion::V1,
+        descriptor: descriptor(),
+        bytes_written: 7,
+    })
+    .unwrap();
+    // An explicit null is still "carrying the field": the producer must
+    // omit `sources`/`as_of` from artifact receipts entirely.
+    for key in ["sources", "as_of"] {
+        let mut env = artifact_envelope(result.clone());
+        env[key] = Value::Null;
+        assert_eq!(
+            decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
+            Err(ValidationError::InvalidField),
+            "explicit null {key}"
+        );
+    }
+    let mut env = artifact_envelope(result);
+    env["sources"] = Value::Null;
+    env["as_of"] = Value::Null;
+    assert_eq!(
+        decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
+        Err(ValidationError::InvalidField)
+    );
+}
+
+#[test]
+fn error_envelopes_reject_present_or_null_snapshot_fields() {
+    let error_envelope = || {
+        json!({
+            "schema_version": "1",
+            "status": "error",
+            "command": null,
+            "work_id": null,
+            "execution_id": null,
+            "result": null,
+            "reason": {"code": "snapshot_expired", "message": "snapshot gone"},
+            "evidence_refs": []
+        })
+    };
+    // Omission is valid for both command kinds.
+    let env = error_envelope();
+    let raw = serde_json::to_vec(&env).unwrap();
+    assert!(decode_export_envelope(&raw).is_ok());
+    assert!(decode_artifact_envelope(&raw).is_ok());
+
+    for (key, value) in [
+        ("sources", json!(null)),
+        ("as_of", json!(null)),
+        (
+            "sources",
+            json!([{"source": "taisan-local", "availability": "known", "observed_unix_seconds": null}]),
+        ),
+        ("as_of", json!(10)),
+    ] {
+        let mut env = error_envelope();
+        env[key] = value.clone();
+        let raw = serde_json::to_vec(&env).unwrap();
+        assert_eq!(
+            decode_export_envelope(&raw),
+            Err(ValidationError::InvalidField),
+            "export: {key} = {value}"
+        );
+        assert_eq!(
+            decode_artifact_envelope(&raw),
+            Err(ValidationError::InvalidField),
+            "artifact: {key} = {value}"
+        );
+    }
+}
+
+#[test]
 fn delta_sequence_defers_endpoint_resolution_to_checkpoint_history() {
     let mut pages = pinned_fixture_pages();
-    pages[2]
-        .gaps
-        .retain(|g| !matches!(g.scope, GapScope::Revision { .. }));
+    pages[2].gaps.retain(
+        |g| !matches!(&g.scope, GapScope::Revision { record } if record.source_id == "finding-9"),
+    );
     for p in &mut pages {
         p.after_seq = Some(3);
     }

@@ -936,6 +936,14 @@ fn main() {
             Gap {
                 code: GapCode::NotRecorded,
                 scope: GapScope::Revision {
+                    record: revision_ref("finding-b", "r1"),
+                },
+                evidence_class: EvidenceClass::Body,
+                reason: "Source does not retain finding body text.".into(),
+            },
+            Gap {
+                code: GapCode::NotRecorded,
+                scope: GapScope::Revision {
                     record: revision_ref("finding-c", "r1"),
                 },
                 evidence_class: EvidenceClass::Body,

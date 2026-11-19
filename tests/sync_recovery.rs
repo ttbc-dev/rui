@@ -255,6 +255,17 @@ fn redelivering_committed_content_is_unchanged_and_refetches_nothing() {
     let page01: serde_json::Value =
         serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
     let mut result = page01["envelope"]["result"].clone();
+    // The finding-b@r1 body gap is declared on populated page 2; a
+    // producer redelivering the record must re-declare its required gap.
+    let page02: serde_json::Value =
+        serde_json::from_slice(&doc("populated/export-page-02.json")).unwrap();
+    let finding_b_gap = page02["envelope"]["result"]["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["scope"]["record"]["source_id"] == "finding-b")
+        .unwrap()
+        .clone();
     // The source re-emits the retained window under fresh change
     // sequences: identical bodies, so every record is already held.
     // Shifting every change_seq by the same offset preserves the
@@ -274,6 +285,10 @@ fn redelivering_committed_content_is_unchanged_and_refetches_nothing() {
             page["entities"] = result["entities"].clone();
             page["links"] = result["links"].clone();
             page["gaps"] = result["gaps"].clone();
+            page["gaps"]
+                .as_array_mut()
+                .unwrap()
+                .push(finding_b_gap.clone());
             page["artifacts"] = result["artifacts"].clone();
         },
     ));

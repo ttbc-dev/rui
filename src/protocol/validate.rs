@@ -216,7 +216,9 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
 /// (a gap on an emitted revision is valid only when it names evidence the
 /// record actually lacks — the frozen protocol requires a `body` gap on a
 /// finding whose `body` is null and an `intent` gap on a work whose
-/// `intent` is null), and — for a full export — every link endpoint
+/// `intent` is null), every emitted record carrying the exact revision gap
+/// its absent evidence requires, and — for a full export — every link
+/// endpoint
 /// resolving to a record in the sequence or to a declared revision gap.
 /// Endpoints that may resolve in the retained history preceding a delta
 /// checkpoint are unknowable from the wire; consumer sync owns that check.
@@ -318,8 +320,21 @@ pub fn validate_page_sequence(
     for (gapped, classes) in &revision_gaps {
         if let Some(body) = emitted_bodies.get(gapped) {
             for class in classes {
-                require(gap_declares_absent_evidence(body, *class), InvalidField)?;
+                require(absent_evidence_class(body) == Some(*class), InvalidField)?;
             }
+        }
+    }
+    // The frozen protocol mandates an exact revision gap naming each
+    // evidence class an emitted record lacks; the consumer must not
+    // synthesize missing producer evidence.
+    for (record, body) in &emitted_bodies {
+        if let Some(class) = absent_evidence_class(body) {
+            require(
+                revision_gaps
+                    .get(record)
+                    .is_some_and(|classes| classes.contains(&class)),
+                InvalidField,
+            )?;
         }
     }
     if first.after_seq.is_none() {
@@ -333,26 +348,20 @@ pub fn validate_page_sequence(
     Ok(())
 }
 
-/// Whether `class` names evidence the emitted record body actually lacks.
-/// The frozen protocol mandates an exact revision gap of class `body` for
-/// a finding whose `body` is null and of class `intent` for a work whose
-/// `intent` is null; a gap claiming any other absence on an emitted
-/// revision contradicts the record.
-fn gap_declares_absent_evidence(body: &RecordBody, class: EvidenceClass) -> bool {
-    match class {
-        EvidenceClass::Body => matches!(
-            &body.data,
-            RecordData::Entity {
-                entity: EntityPayload::FindingOccurrence { body: None, .. }
-            }
-        ),
-        EvidenceClass::Intent => matches!(
-            &body.data,
-            RecordData::Entity {
-                entity: EntityPayload::Work { intent: None, .. }
-            }
-        ),
-        _ => false,
+/// The evidence class an emitted record body lacks, if any. The frozen
+/// protocol mandates an exact revision gap of class `body` for a finding
+/// whose `body` is null and of class `intent` for a work whose `intent`
+/// is null; a gap claiming any other absence on an emitted revision
+/// contradicts the record.
+fn absent_evidence_class(body: &RecordBody) -> Option<EvidenceClass> {
+    match &body.data {
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence { body: None, .. },
+        } => Some(EvidenceClass::Body),
+        RecordData::Entity {
+            entity: EntityPayload::Work { intent: None, .. },
+        } => Some(EvidenceClass::Intent),
+        _ => None,
     }
 }
 
@@ -732,12 +741,38 @@ impl QueryEnvelope<ArtifactResult> {
     }
 }
 
+/// Whether a field key is present at all — an explicit `null` counts as
+/// present. Used by `validate_omitted_snapshot_fields`, which must see
+/// key presence before `Option` deserialization erases it.
+fn field_present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(de).map(|_| true)
+}
+
+/// The frozen protocol requires artifact receipts and error envelopes to
+/// omit `sources` and `as_of` entirely. An ordinary `Option` field cannot
+/// distinguish an omitted key from an explicit `null`, so this checks raw
+/// key presence without deserializing the whole payload again.
+fn validate_omitted_snapshot_fields(raw: &[u8]) -> Result<(), ValidationError> {
+    #[derive(Deserialize)]
+    struct Presence {
+        #[serde(default, deserialize_with = "field_present")]
+        sources: bool,
+        #[serde(default, deserialize_with = "field_present")]
+        as_of: bool,
+    }
+    let presence: Presence = serde_json::from_slice(raw).map_err(|_| InvalidJson)?;
+    require(!presence.sources && !presence.as_of, InvalidField)
+}
+
 /// Envelope-level decode: checks the raw `result` bytes and envelope shape
 /// only. Page semantics need the request, so callers at the CLI boundary
 /// should prefer `decode_and_validate_export`.
 pub fn decode_export_envelope(raw: &[u8]) -> Result<QueryEnvelope<ExportPage>, ValidationError> {
     let wire: QueryEnvelope<&serde_json::value::RawValue> =
         serde_json::from_slice(raw).map_err(|_| InvalidJson)?;
+    if wire.status == QueryStatus::Error {
+        validate_omitted_snapshot_fields(raw)?;
+    }
     let envelope = QueryEnvelope {
         schema_version: wire.schema_version,
         status: wire.status,
@@ -785,6 +820,7 @@ pub fn decode_artifact_result(raw: &[u8]) -> Result<ArtifactResult, ValidationEr
 pub fn decode_artifact_envelope(
     raw: &[u8],
 ) -> Result<QueryEnvelope<ArtifactResult>, ValidationError> {
+    validate_omitted_snapshot_fields(raw)?;
     let wire: QueryEnvelope<&serde_json::value::RawValue> =
         serde_json::from_slice(raw).map_err(|_| InvalidJson)?;
     let envelope = QueryEnvelope {
