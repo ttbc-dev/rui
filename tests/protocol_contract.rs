@@ -263,7 +263,7 @@ fn artifact_descriptor_absent_valid_and_invalid() {
     p.artifacts[0] = bad;
     assert_eq!(
         validate_page(&request(), &p),
-        Err(ValidationError::ArtifactIdentityMismatch)
+        Err(ValidationError::InvalidField)
     );
 
     let mut bad = descriptor();
@@ -271,7 +271,7 @@ fn artifact_descriptor_absent_valid_and_invalid() {
     p.artifacts[0] = bad;
     assert_eq!(
         validate_page(&request(), &p),
-        Err(ValidationError::ArtifactIdentityMismatch)
+        Err(ValidationError::InvalidField)
     );
 }
 
@@ -295,7 +295,7 @@ fn artifact_descriptor_rejects_foreign_identity() {
     p.artifacts.push(a);
     assert_eq!(
         validate_page(&request(), &p),
-        Err(ValidationError::ArtifactIdentityMismatch)
+        Err(ValidationError::InvalidField)
     );
 }
 
@@ -749,7 +749,20 @@ fn page_rejects_conflicting_repeated_descriptors() {
     p.artifacts[1].sha256 = sha256(b"other");
     assert_eq!(
         validate_page(&request(), &p),
-        Err(ValidationError::ArtifactIdentityMismatch)
+        Err(ValidationError::ArtifactDigest)
+    );
+}
+
+#[test]
+fn page_rejects_non_digest_repeated_descriptor_divergence_as_schema() {
+    let mut p = page();
+    p.artifacts.push(descriptor());
+    let mut changed = descriptor();
+    changed.media_type = "text/plain".into();
+    p.artifacts.push(changed);
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::InvalidField)
     );
 }
 
@@ -1361,6 +1374,18 @@ fn pinned_snapshot_sequence_covers_fixture_cases() {
         .collect();
     assert!(codes.contains(&GapCode::RetentionExpired));
     assert!(codes.contains(&GapCode::SourceUnavailable));
+}
+
+#[test]
+fn sequence_rejects_repeated_descriptor_digest_conflict() {
+    let mut pages = pinned_fixture_pages();
+    let repeated = pages[2].artifacts[1].clone();
+    pages[1].artifacts = vec![repeated];
+    pages[2].artifacts[1].sha256 = sha256(b"other");
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::ArtifactDigest)
+    );
 }
 
 #[test]
