@@ -610,26 +610,27 @@ fn cli_installation_change_is_a_conflict() {
     assert!(stderr.contains("install-other"), "{stderr}");
 }
 
-/// Expected exit class per reason code — the class-A table in
-/// docs/source-contract.md. Exhaustive on purpose: adding an
-/// `ErrorCode` variant fails the build until the sweep is updated.
-fn expected_exit(code: ErrorCode) -> u8 {
+/// Expected (wire name, exit class) per reason code — the class-A
+/// table in docs/source-contract.md. Exhaustive on purpose: adding an
+/// `ErrorCode` variant fails the build until this oracle is updated.
+fn expected(code: ErrorCode) -> (&'static str, u8) {
     match code {
-        ErrorCode::UnsupportedProtocol
-        | ErrorCode::InvalidRequest
-        | ErrorCode::RecordTooLarge
-        | ErrorCode::ArtifactTooLarge
-        | ErrorCode::Usage
-        | ErrorCode::Forbidden => 2,
-        ErrorCode::InvalidCursor
-        | ErrorCode::SnapshotExpired
-        | ErrorCode::ArtifactUnavailable
-        | ErrorCode::StoreUnavailable => 3,
-        ErrorCode::Config | ErrorCode::Store => 4,
-        ErrorCode::CheckpointExpired
-        | ErrorCode::InstallationMismatch
-        | ErrorCode::EpochMismatch
-        | ErrorCode::DigestMismatch => 5,
+        ErrorCode::UnsupportedProtocol => ("unsupported_protocol", 2),
+        ErrorCode::InvalidRequest => ("invalid_request", 2),
+        ErrorCode::InvalidCursor => ("invalid_cursor", 3),
+        ErrorCode::SnapshotExpired => ("snapshot_expired", 3),
+        ErrorCode::CheckpointExpired => ("checkpoint_expired", 5),
+        ErrorCode::InstallationMismatch => ("installation_mismatch", 5),
+        ErrorCode::EpochMismatch => ("epoch_mismatch", 5),
+        ErrorCode::RecordTooLarge => ("record_too_large", 2),
+        ErrorCode::ArtifactUnavailable => ("artifact_unavailable", 3),
+        ErrorCode::ArtifactTooLarge => ("artifact_too_large", 2),
+        ErrorCode::DigestMismatch => ("digest_mismatch", 5),
+        ErrorCode::Usage => ("usage", 2),
+        ErrorCode::Config => ("config", 4),
+        ErrorCode::Store => ("store", 4),
+        ErrorCode::Forbidden => ("forbidden", 2),
+        ErrorCode::StoreUnavailable => ("store_unavailable", 3),
     }
 }
 
@@ -637,38 +638,26 @@ fn expected_exit(code: ErrorCode) -> u8 {
 fn every_reason_code_has_a_failing_fake_case() {
     // AC: every reason code the proposal names has a failing
     // fake-executable case asserting its mapped error and exit class
-    // (docs/source-contract.md's class-A table). The error envelope
-    // reuses the fixture shape as its single source of truth; only the
+    // (docs/source-contract.md's class-A table). Iterating
+    // `ErrorCode::ALL` keeps the sweep bound to the enum — a variant
+    // nobody added here is still exercised. The error envelope reuses
+    // the fixture shape as its single source of truth; only the
     // code/message differ per case.
     let template: Value = serde_json::from_str(
         &fs::read_to_string(fixture_dir().join("errors/checkpoint-expired.json")).unwrap(),
     )
     .unwrap();
-    for code in [
-        ErrorCode::UnsupportedProtocol,
-        ErrorCode::InvalidRequest,
-        ErrorCode::InvalidCursor,
-        ErrorCode::SnapshotExpired,
-        ErrorCode::CheckpointExpired,
-        ErrorCode::InstallationMismatch,
-        ErrorCode::EpochMismatch,
-        ErrorCode::RecordTooLarge,
-        ErrorCode::ArtifactUnavailable,
-        ErrorCode::ArtifactTooLarge,
-        ErrorCode::DigestMismatch,
-        ErrorCode::Usage,
-        ErrorCode::Config,
-        ErrorCode::Store,
-        ErrorCode::Forbidden,
-        ErrorCode::StoreUnavailable,
-    ] {
-        let name = serde_json::to_value(code).unwrap();
-        let name = name.as_str().unwrap();
-        let want = expected_exit(code);
+    for code in ErrorCode::ALL {
+        let code = *code;
+        let (want_name, want) = expected(code);
+        // The serde wire name is checked against the doc-derived
+        // literal — a wrong `rename` would silently self-agree.
+        let serialized = serde_json::to_value(code).unwrap();
+        assert_eq!(serialized.as_str().unwrap(), want_name, "{code:?}");
         let dir = tempfile::tempdir().unwrap();
         let mut doc = template.clone();
-        doc["reason"]["code"] = Value::from(name);
-        doc["reason"]["message"] = Value::from(format!("{name} case"));
+        doc["reason"]["code"] = Value::from(want_name);
+        doc["reason"]["message"] = Value::from(format!("{want_name} case"));
         // Artifact-scoped codes travel the artifact path — its
         // envelope validation requires the artifact command kind; the
         // rest are export answers. The sweep pins the reason→class
@@ -699,10 +688,14 @@ fn every_reason_code_has_a_failing_fake_case() {
             src.export_page(&export_req(None, None)).unwrap_err()
         };
         let SourceError::Protocol(reason) = err else {
-            panic!("{name}: expected a protocol error, got {err:?}");
+            panic!("{want_name}: expected a protocol error, got {err:?}");
         };
-        assert_eq!(reason.code, code, "{name}");
-        assert_eq!(exit_code(&SourceError::Protocol(reason)), want, "{name}");
+        assert_eq!(reason.code, code, "{want_name}");
+        assert_eq!(
+            exit_code(&SourceError::Protocol(reason)),
+            want,
+            "{want_name}"
+        );
     }
 }
 
