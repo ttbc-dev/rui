@@ -442,7 +442,8 @@ fn read_tail(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
     let len = file.metadata()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(cap)))?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    // `take` keeps the bound even if the file grew since `metadata`.
+    file.take(cap).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -491,14 +492,17 @@ impl ProcessSource {
     /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
     ///
     /// File-size watches bound disk consumption while the child still
-    /// runs: captured stdout may not exceed `max_stdout_bytes`, stderr
-    /// `STDERR_CAP`, and each `watch` entry its own cap — a breach
-    /// kills the child and is a bound violation, not a timeout.
+    /// runs: captured stdout may not exceed `max_stdout_bytes` and each
+    /// `watch` entry its own cap — a breach kills the child and is a
+    /// bound violation regardless of the child's exit state (the kill
+    /// is rui's own bound enforcement). stderr is intentionally NOT
+    /// watched: it is diagnostic-only and must never change the
+    /// answer; its tail is truncated at read time instead.
     fn call(
         &mut self,
         dir: &CallDir,
         args: &[&std::ffi::OsStr],
-        watch: &[(&std::path::Path, u64)],
+        watch: &[(&std::path::Path, u64, &'static str)],
     ) -> Result<CallOutput, SourceError> {
         let stdout_path = dir.path.join("stdout");
         let stderr_path = dir.path.join("stderr");
@@ -528,17 +532,16 @@ impl ProcessSource {
                     // Bound disk consumption while the child still
                     // runs: a producer filling $TMPDIR is killed
                     // before the deadline, classified as the bound
-                    // violation it is.
-                    for (path, cap, name) in [
-                        (
-                            stdout_path.as_path(),
-                            self.max_stdout_bytes,
-                            "export_json_bytes",
-                        ),
-                        (stderr_path.as_path(), STDERR_CAP, "stderr capture"),
-                    ]
+                    // violation it is — best-effort; the post-exit
+                    // capped reads are the hard bound. stderr is
+                    // diagnostics, never a kill reason.
+                    for (path, cap, name) in [(
+                        stdout_path.as_path(),
+                        self.max_stdout_bytes,
+                        "export_json_bytes",
+                    )]
                     .into_iter()
-                    .chain(watch.iter().map(|(p, cap)| (*p, *cap, "watch")))
+                    .chain(watch.iter().map(|(p, cap, name)| (*p, *cap, *name)))
                     {
                         if std::fs::metadata(path)
                             .map(|m| m.len() > cap)
@@ -593,10 +596,10 @@ impl ProcessSource {
         })?;
         let stderr_bytes = read_tail(&stderr_path, STDERR_CAP).unwrap_or_default();
         let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
-        let stderr_tail = tail_chars(stderr_lossy.trim(), 512).to_string();
+        let tail = tail_chars(stderr_lossy.trim(), 512).to_string();
         Ok(CallOutput {
             stdout,
-            stderr_tail,
+            stderr_tail: tail,
             exit_ok: status.success(),
         })
     }
@@ -679,11 +682,13 @@ impl EvidenceSource for ProcessSource {
         let args_refs: Vec<&std::ffi::OsStr> =
             args.iter().map(std::ffi::OsString::as_os_str).collect();
         // The producer's output file may not exceed the contractual
-        // artifact cap — one byte over is already a violation, killed
-        // while it runs instead of after filling the disk.
+        // artifact cap — past it, kill early instead of after filling
+        // the disk (an exactly-MAX+1 file is still caught by the
+        // post-call length check).
         let watch = [(
             output_path.as_path(),
-            crate::protocol::MAX_ARTIFACT_BYTES as u64 + 1,
+            crate::protocol::MAX_ARTIFACT_BYTES as u64,
+            "artifact output",
         )];
         let out = self.call(&dir, &args_refs, &watch)?;
         let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;

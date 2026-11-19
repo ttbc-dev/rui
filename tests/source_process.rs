@@ -318,9 +318,10 @@ fn absent_artifact_is_an_explicit_protocol_error() {
 #[test]
 fn artifact_size_mismatch_taxonomy() {
     // Under-delivered bytes are a source fault (3); over-delivered are
-    // a contract violation (2).
+    // a contract violation (2) — including at the 1-byte boundary.
     for (env, want) in [
-        (("RUI_FAKE_TAISAN_TRUNC", "10"), 3u8),
+        (("RUI_FAKE_TAISAN_TRUNC", "4103"), 3u8), // exactly one short
+        (("RUI_FAKE_TAISAN_PAD", "1"), 2u8),      // exactly one over
         (("RUI_FAKE_TAISAN_PAD", "10"), 2u8),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -402,7 +403,10 @@ fn stderr_tail_survives_a_giant_dump() {
     let bin = wrapper(
         dir.path(),
         "fake",
-        &[("RUI_FAKE_TAISAN_MODE", "giant-stderr".to_string())],
+        &[
+            ("RUI_FAKE_TAISAN_MODE", "giant-stderr".to_string()),
+            ("RUI_FAKE_TAISAN_STDERR", "100000".to_string()),
+        ],
     );
     let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
     let err = src.export_page(&export_req(None, None)).unwrap_err();
