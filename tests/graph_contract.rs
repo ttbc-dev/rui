@@ -60,7 +60,7 @@ fn source_state(checkpoint: &str, receipt: &str) -> SourceState {
         snapshot_seq: 40,
         last_sync: 1_700_000_000,
         receipt_id: Some(receipt.to_string()),
-        record_count: 44,
+        record_count: 45,
         artifact_count: 2,
     }
 }
@@ -180,24 +180,92 @@ fn committed_batch_is_visible_after_reopen_with_identical_identities() {
     }
 }
 
+/// Number of write statements `write_batch` executes for `batch`: the
+/// record statement, one per node kind with rows, one per edge kind with
+/// rows, the coverage statement when non-empty, and the source-state
+/// statement. Passing this as `fail_after` injects the invalid statement
+/// right after the checkpoint write.
+fn write_statements(batch: &EvidenceBatch) -> usize {
+    let mut node_kinds = Vec::new();
+    for node in &batch.nodes {
+        if let Some(kind) = node.data.kind()
+            && !node_kinds.contains(&kind)
+        {
+            node_kinds.push(kind);
+        }
+    }
+    let mut edge_kinds = Vec::new();
+    for edge in &batch.edges {
+        if !edge_kinds.contains(&edge.kind) {
+            edge_kinds.push(edge.kind);
+        }
+    }
+    1 + node_kinds.len() + edge_kinds.len() + usize::from(!batch.coverage.is_empty()) + 1
+}
+
 #[test]
 fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
     let ss1 = source_state("checkpoint-populated", "sync-1");
-    let ss2 = source_state("checkpoint-never-committed", "sync-2");
+    let mut ss2 = source_state("checkpoint-never-committed", "sync-2");
+    ss2.record_count = 47;
     let mut store = open(&dir);
     commit(&mut store, &batch, &records, &ss1).unwrap();
     let before = dir_digest(&dir.path().join("graph"));
+    let edges_before = store.edge_count().unwrap();
+    let coverage_before = store.coverage().unwrap().len();
 
+    // Stage genuinely new content on top of the committed batch so every
+    // write statement runs before the injected failure: a new node, a new
+    // link edge to an existing endpoint, a new coverage row and the new
+    // source-state checkpoint (ss2).
+    let mut batch2 = batch.clone();
+    let mut records2 = records.clone();
+    let mut node = batch.nodes[0].clone();
+    node.provenance.identity.source_id = SourceId("rollback-new".to_string());
+    node.provenance.identity.revision = Revision("r1".to_string());
+    node.provenance.identity.revision_seq = 1;
+    node.provenance.body_sha256 = rui::model::Digest("a".repeat(64));
+    node.id = node.provenance.identity.node_id();
+    batch2.nodes.push(node.clone());
+    records2.push(RecordRevision {
+        source_id: "rollback-new".to_string(),
+        revision: "r1".to_string(),
+        revision_seq: 1,
+        body_sha256: node.provenance.body_sha256.as_str().to_string(),
+    });
+
+    let mut edge = batch.edges[0].clone();
+    edge.provenance.identity.source_id = SourceId("link-rollback-new".to_string());
+    edge.provenance.identity.revision = Revision("r1".to_string());
+    edge.provenance.identity.revision_seq = 1;
+    edge.provenance.body_sha256 = rui::model::Digest("b".repeat(64));
+    edge.id = edge
+        .provenance
+        .identity
+        .edge_id(edge.kind, &edge.from, &edge.to);
+    batch2.edges.push(edge.clone());
+    records2.push(RecordRevision {
+        source_id: "link-rollback-new".to_string(),
+        revision: "r1".to_string(),
+        revision_seq: 1,
+        body_sha256: edge.provenance.body_sha256.as_str().to_string(),
+    });
+
+    let mut coverage = batch.coverage[0].clone();
+    coverage.reason = "rollback-new coverage row".to_string();
+    batch2.coverage.push(coverage);
+
+    let statements = write_statements(&batch2);
     let err = store
         .commit_fail_at(
             &CommitInput {
-                batch: &batch,
-                records: &records,
+                batch: &batch2,
+                records: &records2,
                 source_state: &ss2,
             },
-            1,
+            statements,
         )
         .unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
@@ -209,6 +277,8 @@ fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
     );
     // The checkpoint is a field of the same transaction: it did not move.
     assert_eq!(store.source_state().unwrap(), Some(ss1.clone()));
+    assert!(store.node_revision("rollback-new", "r1").unwrap().is_none());
+    assert_eq!(store.coverage().unwrap().len(), coverage_before);
 
     // A fresh process sees exactly the first commit — nothing staged escaped.
     // (The directory writer lock means "reopen" = drop then open, as a new
@@ -220,7 +290,21 @@ fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
         reopened.stored_index().unwrap().nodes.len(),
         batch.nodes.len()
     );
-    assert_eq!(reopened.edge_count().unwrap(), batch.edges.len() as u64);
+    assert_eq!(reopened.edge_count().unwrap(), edges_before);
+    assert!(
+        !reopened
+            .ledger_rows()
+            .unwrap()
+            .iter()
+            .any(|r| r.source_id == "rollback-new" || r.source_id == "link-rollback-new")
+    );
+    assert!(
+        !reopened
+            .coverage()
+            .unwrap()
+            .iter()
+            .any(|c| c.reason == "rollback-new coverage row")
+    );
 }
 
 #[test]
@@ -288,16 +372,56 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
     let err = commit(&mut store, &batch, &records, &inst).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Conflict);
 
-    // Conflict inside the input itself — no stored history needed.
-    let dir2 = tempfile::tempdir().unwrap();
-    let mut duplicated = records.clone();
-    let mut dup = duplicated[0].clone();
-    dup.body_sha256 = "e".repeat(64);
-    duplicated.push(dup);
-    let err = commit(&mut open(&dir2), &batch, &duplicated, &ss).unwrap_err();
-    assert_eq!(err.exit_class(), ExitClass::Conflict);
-    assert!(open(&dir2).source_state().unwrap().is_none());
-    assert!(open(&dir2).ledger_rows().unwrap().is_empty());
+    // Conflict inside the input itself — no stored history needed. Two
+    // records with the same identity but different digests are RM-7
+    // regardless of order, and regardless of which copy the batch
+    // provenance happens to agree with: the disagreeing key must reach
+    // `check_conflicts` (exit 5), never be classified as a schema error
+    // (exit 2).
+    let base = records[0].clone();
+    // The duplicated/identical inputs below carry 46 ledger rows; their
+    // source state must say so or the record-count consistency check
+    // fires before the conflict semantics under test.
+    let mut ss46 = ss.clone();
+    ss46.record_count = 46;
+    for field in ["digest", "revision_seq"] {
+        let mut tampered = base.clone();
+        match field {
+            "digest" => tampered.body_sha256 = "e".repeat(64),
+            _ => tampered.revision_seq += 100,
+        }
+        for provenance_agrees_with in ["first", "second"] {
+            let dir2 = tempfile::tempdir().unwrap();
+            let mut duplicated: Vec<RecordRevision> = records
+                .iter()
+                .filter(|r| !(r.source_id == base.source_id && r.revision == base.revision))
+                .cloned()
+                .collect();
+            if provenance_agrees_with == "first" {
+                duplicated.push(base.clone());
+                duplicated.push(tampered.clone());
+            } else {
+                duplicated.push(tampered.clone());
+                duplicated.push(base.clone());
+            }
+            let err = commit(&mut open(&dir2), &batch, &duplicated, &ss46).unwrap_err();
+            assert_eq!(
+                err.exit_class(),
+                ExitClass::Conflict,
+                "duplicate {field} disagreement must be a conflict when provenance agrees with the {provenance_agrees_with} copy"
+            );
+            assert!(open(&dir2).source_state().unwrap().is_none());
+            assert!(open(&dir2).ledger_rows().unwrap().is_empty());
+        }
+    }
+
+    // Identical duplicate records are not a disagreement and commit
+    // normally.
+    let dir3 = tempfile::tempdir().unwrap();
+    let mut identical = records.clone();
+    identical.push(base);
+    commit(&mut open(&dir3), &batch, &identical, &ss46).unwrap();
+    assert!(!open(&dir3).ledger_rows().unwrap().is_empty());
 }
 
 #[test]
@@ -398,6 +522,89 @@ fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
 }
 
 #[test]
+fn zero_edge_current_revision_reads_empty_not_the_previous_revisions_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let mut store = open(&dir);
+    commit(
+        &mut store,
+        &batch,
+        &records,
+        &source_state("checkpoint-populated", "sync-1"),
+    )
+    .unwrap();
+
+    // Pick a link whose r1 emitted an asserted edge and that has no later
+    // revision in the fixture, so r2 below is genuinely new.
+    let anchor = batch
+        .edges
+        .iter()
+        .find(|e| {
+            matches!(e.state, rui::model::EdgeState::Asserted)
+                && records
+                    .iter()
+                    .filter(|r| r.source_id == e.provenance.identity.source_id.as_str())
+                    .count()
+                    == 1
+        })
+        .unwrap();
+    let source_id = anchor.provenance.identity.source_id.as_str().to_string();
+    let r1 = anchor.provenance.identity.revision.as_str().to_string();
+    let r1_seq = anchor.provenance.identity.revision_seq;
+    let r1_edges: Vec<_> = store.edge_revisions(&source_id, &r1).unwrap();
+    assert!(r1_edges.contains(anchor));
+    // Before the newer revision exists the current read sees r1: this is
+    // the observation the old edge-derived selection also made.
+    assert_eq!(store.current_edges(&source_id).unwrap(), r1_edges);
+
+    // r2 of the same source_id carries no edge at all — the shape
+    // normalize emits for a gap-covered endpoint or an unplaceable
+    // stored-only container. The ledger still records the revision.
+    let r2 = "r2";
+    let r2_record = RecordRevision {
+        source_id: source_id.clone(),
+        revision: r2.to_string(),
+        revision_seq: r1_seq + 1,
+        body_sha256: "d".repeat(64),
+    };
+    let r2_batch = EvidenceBatch {
+        installation: batch.installation.clone(),
+        epoch: batch.epoch.clone(),
+        snapshot_seq: batch.snapshot_seq + 1,
+        nodes: vec![],
+        edges: vec![],
+        coverage: vec![],
+    };
+    let mut ss2 = source_state("checkpoint-zero-edge", "sync-2");
+    ss2.snapshot_seq = r2_batch.snapshot_seq;
+    ss2.record_count = 1;
+    commit(&mut store, &r2_batch, &[r2_record], &ss2).unwrap();
+
+    // Known-absent: the ledger names r2 as current and r2 emitted no
+    // edge, so the current read is empty — never r1's asserted edge.
+    assert!(
+        store.current_edges(&source_id).unwrap().is_empty(),
+        "a zero-edge current revision must read as empty, not as the previous revision"
+    );
+    assert!(store.edge_revisions(&source_id, r2).unwrap().is_empty());
+    assert_eq!(store.edge_revisions(&source_id, &r1).unwrap(), r1_edges);
+    let ledger = store.ledger_rows().unwrap();
+    let r2_row = ledger
+        .iter()
+        .find(|r| r.source_id == source_id && r.revision == r2)
+        .expect("the zero-edge current revision must be in the ledger");
+    assert_eq!(r2_row.revision_seq, r1_seq + 1);
+    // planned_records derives role from emitted edges, so a zero-edge
+    // link revision is stored as folded; the read must not filter on role.
+    assert_eq!(r2_row.role, "folded");
+
+    // Unknown: no committed ledger row means the current revision is not
+    // known, and the read is likewise empty.
+    assert!(store.current_edges("never-stored").unwrap().is_empty());
+    assert!(!ledger.iter().any(|r| r.source_id == "never-stored"));
+}
+
+#[test]
 fn tombstoned_record_disappears_from_current_reads_but_keeps_history() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
@@ -467,7 +674,9 @@ fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
         revision_seq: 9,
         body_sha256: node.provenance.body_sha256.as_str().to_string(),
     }];
-    let ss2 = source_state("checkpoint-2", "sync-2");
+    let mut ss2 = source_state("checkpoint-2", "sync-2");
+    ss2.snapshot_seq = evil_batch.snapshot_seq;
+    ss2.record_count = evil_records.len() as u64;
     commit(&mut store, &evil_batch, &evil_records, &ss2).unwrap();
 
     assert_eq!(
@@ -570,4 +779,120 @@ fn remapped_record_role_is_a_conflict() {
             .non_nodes
             .contains(&("work".to_string(), "r1".to_string()))
     );
+}
+
+#[test]
+fn commit_rejects_a_source_state_that_diverges_from_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let mut store = open(&dir);
+
+    // The checkpoint's snapshot must be the batch's snapshot: a
+    // divergence would publish a cursor that skips or replays records.
+    let mut ss = source_state("checkpoint-x", "sync-x");
+    ss.snapshot_seq = batch.snapshot_seq + 1;
+    let err = commit(&mut store, &batch, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    // The ledger input must be the export's whole record list: its
+    // length is the only completeness signal at this boundary.
+    let mut ss = source_state("checkpoint-x", "sync-x");
+    ss.record_count = records.len() as u64 + 1;
+    let err = commit(&mut store, &batch, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    assert!(store.source_state().unwrap().is_none());
+    assert!(store.ledger_rows().unwrap().is_empty());
+}
+
+#[test]
+fn commit_rejects_ids_and_provenance_foreign_to_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+
+    // A node id that is not the deterministic derivation of its
+    // provenance would publish the vertex under an arbitrary identity.
+    let mut batch_bad = batch.clone();
+    batch_bad.nodes[0].id = rui::model::NodeId("not-the-derived-id".to_string());
+    let err = commit(&mut store, &batch_bad, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    // Same for an edge id.
+    let mut batch_bad = batch.clone();
+    batch_bad.edges[0].id = rui::model::EdgeId("not-the-derived-id".to_string());
+    let err = commit(&mut store, &batch_bad, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    // Provenance naming another installation is a foreign identity even
+    // when the id derivation is recomputed honestly.
+    let mut batch_bad = batch.clone();
+    for node in &mut batch_bad.nodes {
+        node.provenance.identity.installation =
+            rui::model::InstallationId("install-other".to_string());
+        node.id = node.provenance.identity.node_id();
+    }
+    let err = commit(&mut store, &batch_bad, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    assert!(store.source_state().unwrap().is_none());
+}
+
+#[test]
+fn folded_record_redelivered_as_link_is_not_a_remap_conflict() {
+    // A link revision whose endpoints were gap-covered stores as
+    // `folded` (existence-only). When the same immutable revision
+    // redelivers after its endpoints resolve, the planned role becomes
+    // `link` — both roles are existence-only for endpoint resolution,
+    // so this is an idempotent placement, never an RM-7 remap conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+    commit(&mut store, &batch, &records, &ss).unwrap();
+
+    // work@r1 is a folded record in the populated corpus.
+    let work = records
+        .iter()
+        .find(|r| r.source_id == "work" && r.revision == "r1")
+        .unwrap()
+        .clone();
+
+    // Redeliver it as the provenance of a new asserted edge between two
+    // already-stored nodes: the ledger now plans role `link`.
+    let mut edge = batch.edges[0].clone();
+    edge.provenance.identity.source_id = SourceId(work.source_id.clone());
+    edge.provenance.identity.revision = Revision(work.revision.clone());
+    edge.provenance.identity.revision_seq = work.revision_seq;
+    edge.provenance.body_sha256 = rui::model::Digest(work.body_sha256.clone());
+    edge.id = edge
+        .provenance
+        .identity
+        .edge_id(edge.kind, &edge.from, &edge.to);
+    // The delta's ledger input is just the redelivered record — the
+    // export's whole record list for this sync.
+    let records2 = vec![work.clone()];
+    let mut ss2 = source_state("checkpoint-redelivery", "sync-2");
+    ss2.snapshot_seq = batch.snapshot_seq;
+    ss2.record_count = records2.len() as u64;
+    let batch2 = EvidenceBatch {
+        installation: batch.installation.clone(),
+        epoch: batch.epoch.clone(),
+        snapshot_seq: batch.snapshot_seq,
+        nodes: vec![],
+        edges: vec![edge],
+        coverage: vec![],
+    };
+    commit(&mut store, &batch2, &records2, &ss2).unwrap();
+
+    // The stored ledger row picks up the `link` role — the redelivery
+    // placed the edge it can now resolve instead of conflicting.
+    let row = store
+        .ledger_rows()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.source_id == "work" && r.revision == "r1")
+        .unwrap();
+    assert_eq!(row.role, "link");
 }
