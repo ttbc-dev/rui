@@ -203,10 +203,10 @@ one JSON document, errors are never converted into empty success).
 | Row | Phase | Trigger | User-observable outcome | Persisted state | Recovery on next run |
 | --- | --- | --- | --- | --- | --- |
 | RM-1 | P0 | Another `rui` holds an incompatible lock | Exit 4 `busy`; stderr diagnostic | Nothing published; no staging created | Retry manually |
-| RM-2 | P2 | Source error or call timeout on any page | Exit 3 `source`; stderr names the failed request | Nothing published; staging discarded | Re-runs `sync`; export restarts from the stored checkpoint |
+| RM-2 | P2 | Source error or call timeout on any page — a non-zero exit whose output fails decode or wire validation, or an unreachable/hanging call (a valid envelope stays authoritative per the decode-first rules) | Exit 3 `source`; stderr names the failed request | Nothing published; staging discarded | Re-runs `sync`; export restarts from the stored checkpoint |
 | RM-3 | P2 | `snapshot_expired` mid-sequence | Staged pages discarded; one transparent restart inside the same invocation (`--after` the stored checkpoint, or a tokenless initial export when none exists; same budgets). A second expiry: exit 3 with reason `snapshot_expired` | Nothing published; staging discarded on failure | Re-runs `sync` |
 | RM-4 | P2 | `checkpoint_expired`, `installation_mismatch`, or `epoch_mismatch` | Exit 5 `conflict`; stderr states the identity/epoch conflict and that a separate home is required (plan §5: no auto-reset) | Nothing published | Human provisions a new home and runs a first sync there |
-| RM-5 | P2 | Wire/schema violation on a completed call (a non-zero exit with undecodable output is RM-2 instead): malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging discarded | Source/fixture must be fixed; retry reproduces |
+| RM-5 | P2 | Wire/schema violation on a completed call (a non-zero exit whose output fails decode or wire validation is RM-2 instead): malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging discarded | Source/fixture must be fixed; retry reproduces |
 | RM-6 | P2 | Record `body_sha256` does not match `body_json` bytes | Exit 5 `conflict` | Nothing published | Source data is corrupt or hostile; do not retry blindly |
 | RM-7 | P4 | Revision conflict: same `(source_id, revision_seq)` with two revisions, or same identity with a different digest | Exit 5 `conflict` | Nothing published | Producer error; report upstream |
 | RM-8 | P4 | Normalize failure: endpoint resolves in neither the staged batch nor retained history and no gap declares it (`DanglingEndpoint`), endpoint resolves to a non-node (`NonNodeEndpoint`), or endpoint kind violates the closed edge table (`WrongKindEndpoint`) | Exit 2 `schema` — a malformed export | Nothing published | Source must emit the missing record or a declared gap |
@@ -238,9 +238,9 @@ bare retry, so it maps to `limit_exceeded` like the volume limits
 (RM-13). RM-22 is a contract violation (exit 2), not a transport
 failure, because the producer returned a terminally-malformed sequence
 rather than losing a call. And RM-23 is a local disk guard: the guard
-kills the producer, so undecodable partial output on the non-zero exit
-classifies like a source fault (exit 3), while a complete decodable
-envelope stays authoritative.
+kills the producer, so output that fails decode or wire validation on
+the non-zero exit classifies like a source fault (exit 3), while a
+complete envelope that decodes and validates stays authoritative.
 
 ## Checkpoint and cursor rules
 
