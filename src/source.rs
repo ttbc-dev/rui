@@ -51,11 +51,14 @@ pub enum SourceError {
     Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
-    /// The per-call deadline was exceeded.
-    Timeout(String),
+    /// A local filesystem fault in the adapter's own scratch/capture
+    /// handling — never a source fault (exit 4, not 3).
+    Local(String),
     /// Captured output exceeded the configured bound — a bound
     /// violation (class 2), reported before any parse attempt.
     Bound(String),
+    /// The per-call deadline was exceeded.
+    Timeout(String),
 }
 
 impl SourceError {
@@ -72,8 +75,9 @@ impl SourceError {
             Self::Protocol(reason) => classify_reason(reason),
             Self::Invalid(error) => classify_validation(error),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
-            Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
+            Self::Local(msg) => RuiError::store(msg.clone()),
             Self::Bound(msg) => RuiError::schema(msg.clone()),
+            Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
         }
     }
 }
@@ -372,7 +376,6 @@ pub struct ProcessSource {
 /// store verbatim as receipts.
 struct CallOutput {
     stdout: Vec<u8>,
-    stderr_tail: String,
     exit_ok: bool,
     /// Set when rui's own bound watch killed the child: the breached
     /// `(limit name, cap)` pair. The kill is rui's enforcement — the
@@ -418,14 +421,14 @@ impl CallDir {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
-                    return Err(SourceError::Unavailable(format!(
+                    return Err(SourceError::Local(format!(
                         "create source call dir {}: {e}",
                         path.display()
                     )));
                 }
             }
         }
-        Err(SourceError::Unavailable(
+        Err(SourceError::Local(
             "could not allocate a unique source call dir".to_string(),
         ))
     }
@@ -445,9 +448,8 @@ enum CappedRead {
     Over,
 }
 
-/// Captured stderr is diagnostics for an error tail — 64 KiB is far
-/// more than the 512-byte tail keeps. The drain thread retains at most
-/// this many trailing bytes.
+/// Bound on the stderr drain's retained buffer — the bytes are
+/// discarded after collection, so this only caps transient memory.
 const STDERR_CAP: usize = 64 * 1024;
 
 /// Read at most `cap` bytes of `path`; one byte past the cap reports
@@ -466,19 +468,6 @@ fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, CappedRead> 
     } else {
         Ok(buf)
     }
-}
-
-/// Byte-safe tail of `s`: at most `max` bytes ending on a char
-/// boundary — `String` slicing panics mid-codepoint.
-fn tail_chars(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
 }
 
 /// A pipe-drain thread's shared buffer and handle.
@@ -526,8 +515,9 @@ impl ProcessSource {
     ///
     /// stdout and stderr are pipes drained on side threads: stdout
     /// keeps the first `max_stdout_bytes + 1` bytes (one past the cap
-    /// marks the call over-bound) and stderr keeps a bounded tail.
-    /// Neither stream can stall the child on a full pipe nor grow
+    /// marks the call over-bound) and stderr is drained and discarded —
+    /// producer-controlled text never enters diagnostics. Neither
+    /// stream can stall the child on a full pipe nor grow
     /// without bound, and stream volume never kills the child — the
     /// over-bound classification waits for the child's own exit
     /// status, so the same producer behavior always maps to the same
@@ -578,10 +568,11 @@ impl ProcessSource {
             });
             (buf, handle)
         });
-        // stderr is diagnostic-only: the drain keeps a bounded tail,
-        // so a verbose producer can never stall on a full pipe, fill
-        // the disk, or change the answer — the child is never killed
-        // for stderr volume.
+        // stderr is producer-controlled text: the drain keeps the
+        // pipe moving so a verbose producer can never stall on a full
+        // pipe, fill the disk, or change the answer — the child is
+        // never killed for stderr volume, and the bytes are discarded
+        // because diagnostics never carry producer output.
         let stderr_drain = child.stderr.take().map(|mut pipe| {
             use std::io::Read;
             let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -658,10 +649,10 @@ impl ProcessSource {
             }
         };
 
-        let stderr_bytes = collect_drain(stderr_drain);
-        let start = stderr_bytes.len().saturating_sub(STDERR_CAP);
-        let tail =
-            tail_chars(String::from_utf8_lossy(&stderr_bytes[start..]).trim(), 512).to_string();
+        // stderr bytes are drained to keep the pipe moving but never
+        // surface — diagnostics carry codes, counts, and safe
+        // identifiers, never producer-controlled text.
+        let _ = collect_drain(stderr_drain);
         let stdout = collect_drain(stdout_drain);
 
         // Did rui's kill decide the exit? On unix our SIGKILL leaves
@@ -677,9 +668,9 @@ impl ProcessSource {
         // A natural non-zero exit is a source fault even when a bound
         // was also exceeded — the producer died on its own.
         if bound_breach.is_some() && !kill_landed && !status.success() {
-            return Err(SourceError::Unavailable(format!(
-                "source exited during a bound-limited call: {tail}"
-            )));
+            return Err(SourceError::Unavailable(
+                "source exited during a bound-limited call".to_string(),
+            ));
         }
 
         // stdout volume never killed the child, so the exit status is
@@ -694,14 +685,13 @@ impl ProcessSource {
                     self.max_stdout_bytes
                 )));
             }
-            return Err(SourceError::Unavailable(format!(
-                "source exited non-zero after writing over-bound output: {tail}"
-            )));
+            return Err(SourceError::Unavailable(
+                "source exited non-zero after writing over-bound output".to_string(),
+            ));
         }
 
         Ok(CallOutput {
             stdout,
-            stderr_tail: tail,
             exit_ok: status.success(),
             bound_breach: if kill_landed { bound_breach } else { None },
         })
@@ -727,8 +717,7 @@ impl ProcessSource {
                 out.bound_breach.map(|(_, c)| c).unwrap_or(0),
             ))),
             Err(e) if !out.exit_ok => Err(SourceError::Unavailable(format!(
-                "source exited with undecodable output ({e}): {}",
-                out.stderr_tail
+                "source exited with undecodable output ({e})"
             ))),
             Err(e) => Err(SourceError::Invalid(e)),
         }
@@ -866,19 +855,6 @@ mod tests {
 
     fn fixture_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
-    }
-
-    #[test]
-    fn tail_chars_never_splits_a_codepoint() {
-        // 600 bytes of multibyte text — a byte-level slice would panic.
-        let s = "あ".repeat(200); // 3 bytes each
-        let tail = tail_chars(&s, 512);
-        assert!(tail.len() <= 512);
-        assert!(s.is_char_boundary(s.len() - tail.len()));
-        assert!(tail.ends_with('あ'));
-
-        assert_eq!(tail_chars("short", 512), "short");
-        assert_eq!(tail_chars("", 512), "");
     }
 
     fn doc(rel: &str) -> Vec<u8> {

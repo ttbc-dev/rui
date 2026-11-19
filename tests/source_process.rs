@@ -447,7 +447,10 @@ fn over_bound_stdout_with_a_crash_is_a_source_fault() {
 }
 
 #[test]
-fn stderr_tail_survives_a_giant_dump() {
+fn giant_stderr_never_reaches_diagnostics() {
+    // stderr is producer-controlled text: the drain keeps the pipe
+    // moving, but the bytes are discarded — diagnostics carry codes
+    // and safe identifiers only, never producer output.
     let dir = tempfile::tempdir().unwrap();
     let bin = wrapper(
         dir.path(),
@@ -465,8 +468,8 @@ fn stderr_tail_survives_a_giant_dump() {
         panic!("expected Unavailable, got {err:?}");
     };
     assert!(
-        msg.contains("END-MARKER"),
-        "diagnostic tail must keep the end of stderr: {msg}"
+        !msg.contains("END-MARKER"),
+        "producer stderr must not leak into diagnostics: {msg}"
     );
 }
 
