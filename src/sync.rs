@@ -1473,3 +1473,517 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         coverage,
     })
 }
+
+// =========================================================================
+// Sync engine — P0..P6 orchestration (issue #18, docs/architecture.md)
+// =========================================================================
+//
+// `sync` is the exclusive writer: acquire the home lock, stage each
+// fetched page verbatim, promote the completed page set to durable
+// receipts, fetch and verify artifacts, normalize the staged batch
+// against the store's retained revisions, then publish everything in one
+// graph transaction — including the checkpoint, which never advances
+// outside it. Failure classifications follow the s0 recovery matrix
+// (RM-1..RM-22) via `docs/source-contract.md`.
+
+use crate::graph::{CommitInput, GraphStore, RecordRevision, SourceState};
+use crate::home::Home;
+use crate::limits::{ARTIFACT_MAX_BYTES, Limits};
+use crate::lock::{HomeLock, LockMode};
+use crate::objects::{object_verified, store_artifact};
+use crate::output::RuiError;
+use crate::protocol::{ArtifactRequest, ErrorCode, ExportRequest, ProtocolVersion};
+use crate::source::{EvidenceSource, SourceError, classify_validation};
+use crate::staging::{StagingDir, SyncId};
+use std::fs;
+use std::time::Instant;
+
+/// One completed sync's report — the document P6 emits. The CLI layer
+/// owns wrapping it in the answer envelope; the engine returns it typed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SyncReport {
+    /// This sync's opaque id — the same value committed as `receipt_id`.
+    pub sync_id: String,
+    pub installation_id: String,
+    pub store_epoch: String,
+    /// The snapshot sequence the export stayed pinned to (RM-19).
+    pub snapshot_seq: u64,
+    /// The committed checkpoint — the only resume token.
+    pub checkpoint: String,
+    /// `receipts/<receipt_id>/` holding this export's raw pages.
+    pub receipt_id: String,
+    /// Export pages delivered this sync.
+    pub pages: u64,
+    /// Entity + link record revisions this export delivered.
+    pub records: u64,
+    /// Artifact descriptors fetched and verified this sync.
+    pub artifacts: u64,
+    /// Domain nodes, edges and coverage rows the normalized batch carried.
+    pub nodes: u64,
+    pub edges: u64,
+    pub coverage: u64,
+    /// `true` when the sync publishes nothing the store does not
+    /// already hold — every delivered record revision, node, edge and
+    /// coverage row was already committed and no artifact bytes were
+    /// fetched. The idempotent re-sync case (RM-21): re-delivering
+    /// held content merges idempotently and still reports unchanged.
+    pub unchanged: bool,
+}
+
+/// Where a fault-injection sync dies or faults. Debug/test-only at the
+/// injection site — the recovery matrix's kill rows are exercised by
+/// panicking here, which is observably a kill: no cleanup runs, the
+/// lock guard and store handle drop on unwind, and the artifacts left
+/// behind (orphan staging, durable receipts/objects, a committed or
+/// absent checkpoint) match a dead process's. The type itself is
+/// compiled into all builds so `sync_inner`'s signature stays uniform;
+/// only [`sync_crash_at`] can supply `Some`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum CrashPoint {
+    /// Panic inside the P2 loop before fetch number `n` (0 = before the
+    /// first export call): orphan staged pages, nothing published.
+    DuringFetch(usize),
+    /// Panic inside P3 before artifact store number `n`: promoted
+    /// receipts plus `n` published objects, nothing committed.
+    DuringArtifacts(usize),
+    /// Panic just before the P5 transaction: receipts and objects are
+    /// durable, the checkpoint is not.
+    BeforeCommit,
+    /// Panic just after the transaction commits, before the P6 report
+    /// (RM-17): everything is committed, the caller just never hears.
+    AfterCommit,
+    /// No panic — run the commit through the store's abort injection so
+    /// the transaction rolls back after `n` successful writes (RM-15):
+    /// the sync fails as a store error and nothing publishes.
+    CommitAbort(usize),
+}
+
+/// Run one sync over `source` against `home` under `limits`
+/// (docs/architecture.md P0–P6). Returns the P6 report; every failure
+/// path leaves published state untouched and returns the matrix's
+/// classified error — stdout carries no partial document.
+pub fn sync(
+    home: &Home,
+    source: &mut dyn EvidenceSource,
+    limits: &Limits,
+) -> Result<SyncReport, RuiError> {
+    sync_inner(home, source, limits, None)
+}
+
+/// Like [`sync`] but dies at `at`. Exists to test the recovery matrix's
+/// process-kill rows; never called by production paths.
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+pub fn sync_crash_at(
+    home: &Home,
+    source: &mut dyn EvidenceSource,
+    limits: &Limits,
+    at: CrashPoint,
+) -> Result<SyncReport, RuiError> {
+    sync_inner(home, source, limits, Some(at))
+}
+
+fn sync_inner(
+    home: &Home,
+    source: &mut dyn EvidenceSource,
+    limits: &Limits,
+    crash_at: Option<CrashPoint>,
+) -> Result<SyncReport, RuiError> {
+    // The 180 s sync deadline bounds the wall-clock of the whole call
+    // (RM-13), lock and staging included. Per-call source timeouts are
+    // the adapter's job — it owns the transport and reports
+    // `SourceError::Timeout`; the engine can only check between calls.
+    let started = Instant::now();
+    // P0: validate the home, then take the exclusive writer lock (RM-1).
+    home.validate()?;
+    let mut home_lock = HomeLock::open(&home.lock_path())?;
+    let _guard = home_lock.acquire(LockMode::Exclusive)?;
+
+    // P1: a fresh staging dir for this sync, then sweep the orphans dead
+    // syncs left — only safe now, under the exclusive lock.
+    let sync_id = SyncId::generate();
+    let staging_root = home.path().join("staging");
+    let staging = StagingDir::create(&staging_root, &sync_id)?;
+    if let Err(e) = StagingDir::sweep_orphans(&staging_root, Some(&sync_id)) {
+        // Don't leave this sync's own staging behind when the sweep
+        // aborts the run.
+        let _ = staging.cleanup();
+        return Err(e);
+    }
+
+    // Failure paths keep their staging for diagnosis (issue #16 AC):
+    // the dir is unsearched scratch, and the next sync's P1 sweep
+    // reclaims it like a crash orphan — the same bound either way.
+    let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at, started);
+    if result.is_ok() {
+        // Cleanup failure is non-fatal: an orphaned dir is reclaimed by
+        // the next sync's P1 sweep, so the report stands.
+        let _ = staging.cleanup();
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_sync_body(
+    home: &Home,
+    source: &mut dyn EvidenceSource,
+    limits: &Limits,
+    sync_id: &SyncId,
+    staging: &StagingDir,
+    crash_at: Option<CrashPoint>,
+    started: Instant,
+) -> Result<SyncReport, RuiError> {
+    // Exceeding the deadline is a configured-limit failure (RM-13),
+    // shared by the RM-3 restart.
+    let deadline = |phase: &str| -> Result<(), RuiError> {
+        if started.elapsed() > limits.sync_deadline {
+            Err(limit_exceeded("sync_deadline_secs", phase))
+        } else {
+            Ok(())
+        }
+    };
+    let receipts_root = home.path().join("receipts");
+    let objects_root = home.path().join("objects/sha256");
+
+    // The store opens under the exclusive lock so the stored checkpoint
+    // can seed the export request and the stored generation can pin the
+    // home's identity. Relate holds its own writer lock on `graph/`
+    // until this handle drops.
+    let mut store = GraphStore::open(&home.path().join("graph"))?;
+    let stored_state = store.source_state()?;
+    let stored_checkpoint = stored_state.as_ref().map(|s| s.checkpoint.clone());
+
+    // ---- P2: fetch-pages -------------------------------------------------
+    // Resume with `after` = the stored checkpoint (the only resume
+    // token); cursors live and die inside this loop.
+    let initial_request = ExportRequest {
+        protocol_version: ProtocolVersion::V1,
+        after: stored_checkpoint,
+        cursor: None,
+        limit: page_limit(limits),
+    };
+    let mut request = initial_request.clone();
+    let mut pages: Vec<ExportPage> = Vec::new();
+    let mut fetched_at: Option<i64> = None;
+    let mut index = 0usize;
+    let mut record_count = 0u64;
+    let mut json_bytes = 0u64;
+    let mut snapshot_retried = false;
+    loop {
+        deadline("fetch-pages")?;
+        if let Some(CrashPoint::DuringFetch(n)) = crash_at
+            && index == n
+        {
+            panic!("sync crash injection at P2 fetch #{n}");
+        }
+        match source.export_page(&request) {
+            // RM-3: one transparent restart — discard the staged
+            // sequence and begin a new export from the stored
+            // checkpoint on the same budgets. A second expiry fails.
+            Err(SourceError::Protocol(reason))
+                if reason.code == ErrorCode::SnapshotExpired && !snapshot_retried =>
+            {
+                snapshot_retried = true;
+                clear_staged_pages(staging)?;
+                pages.clear();
+                fetched_at = None;
+                index = 0;
+                record_count = 0;
+                json_bytes = 0;
+                request = initial_request.clone();
+            }
+            Err(e) => return Err(e.to_rui_error()),
+            Ok(fetched) => {
+                let next_json_bytes = json_bytes + fetched.raw.len() as u64;
+                let next_record_count =
+                    record_count + (fetched.page.entities.len() + fetched.page.links.len()) as u64;
+                if next_json_bytes > limits.export_json_bytes {
+                    return Err(limit_exceeded("export_json_bytes", "fetch-pages"));
+                }
+                if next_record_count > limits.records_per_export {
+                    return Err(limit_exceeded("records_per_export", "fetch-pages"));
+                }
+                staging.write_page(index, &fetched.raw)?;
+                let page = fetched.page;
+                if index == 0 {
+                    fetched_at = fetched.as_of.map(|t| t as i64);
+                    if let Some(stored) = &stored_state
+                        && (page.installation_id != stored.installation_id
+                            || page.store_epoch != stored.store_epoch)
+                    {
+                        // RM-4: a new history generation requires a
+                        // separate home — never silently reuse.
+                        return Err(RuiError::conflict(format!(
+                            "export identity changed: stored {}/{} but the source reports {}/{} \
+                             — a separate home is required for a new history generation",
+                            stored.installation_id,
+                            stored.store_epoch,
+                            page.installation_id,
+                            page.store_epoch,
+                        )));
+                    }
+                }
+                json_bytes = next_json_bytes;
+                record_count = next_record_count;
+                index += 1;
+                // Page validation (inside export_page) already enforced
+                // the next_cursor/checkpoint XOR — a non-terminal page
+                // always carries its cursor.
+                let terminal = page.checkpoint.is_some();
+                let next_cursor = page.next_cursor.clone();
+                pages.push(page);
+                if terminal {
+                    break;
+                }
+                request = ExportRequest {
+                    protocol_version: ProtocolVersion::V1,
+                    after: None,
+                    cursor: next_cursor,
+                    limit: page_limit(limits),
+                };
+            }
+        }
+    }
+    // Batch-level sequence checks (RM-5/RM-22): links may resolve on
+    // later pages, so validation is per-batch, not per-page. A rejected
+    // sequence dies in staging — no unreferenced receipts.
+    protocol::validate_page_sequence(&initial_request, &pages)
+        .map_err(|e| classify_validation(&e))?;
+    // The validated page set becomes durable receipts before any commit
+    // attempt, so a post-commit crash (RM-17) cannot lose them.
+    staging.promote_pages(&receipts_root)?;
+
+    // ---- P3: fetch-artifacts ----------------------------------------------
+    // Each deduplicated descriptor the export declared `available`
+    // (repeats are identical by wire validation). Unavailable and
+    // retention-expired descriptors are never fetched — their absence is
+    // coverage, not an error (RM-9).
+    let mut descriptors: BTreeMap<&str, &protocol::ArtifactDescriptor> = BTreeMap::new();
+    for page in &pages {
+        for descriptor in &page.artifacts {
+            descriptors
+                .entry(descriptor.artifact_id.as_str())
+                .or_insert(descriptor);
+        }
+    }
+    let mut artifact_count = 0u64;
+    let mut artifact_bytes = 0u64;
+    for descriptor in descriptors.values() {
+        // RM-10: the 8 MiB cap is contractual — a declared oversize is
+        // a bound violation (exit 2), not a transient failure, and the
+        // contract binds every descriptor, available or not (wire
+        // validation only enforces it for `available` ones).
+        if descriptor.byte_length > ARTIFACT_MAX_BYTES {
+            return Err(RuiError::schema(format!(
+                "artifact {} declares {} bytes, exceeding the contractual {}-byte cap",
+                descriptor.artifact_id, descriptor.byte_length, ARTIFACT_MAX_BYTES
+            )));
+        }
+        if descriptor.availability != protocol::Availability::Available {
+            continue;
+        }
+        // Content addressing makes the write idempotent: an object
+        // already stored under this digest verifies in place and is
+        // not re-fetched (source-contract artifact contract).
+        if object_verified(&objects_root, &descriptor.sha256)? {
+            continue;
+        }
+        deadline("fetch-artifacts")?;
+        if let Some(CrashPoint::DuringArtifacts(n)) = crash_at
+            && artifact_count as usize == n
+        {
+            panic!("sync crash injection at P3 artifact #{n}");
+        }
+        let request = ArtifactRequest {
+            protocol_version: ProtocolVersion::V1,
+            artifact_id: descriptor.artifact_id.clone(),
+            sha256: descriptor.sha256.clone(),
+        };
+        let bytes = source
+            .fetch_artifact(&request)
+            .map_err(|e| e.to_rui_error())?;
+        if bytes.len() as u64 > ARTIFACT_MAX_BYTES {
+            return Err(RuiError::schema(format!(
+                "artifact {} fetched {} bytes, exceeding the contractual {}-byte cap",
+                descriptor.artifact_id,
+                bytes.len(),
+                ARTIFACT_MAX_BYTES
+            )));
+        }
+        artifact_bytes += bytes.len() as u64;
+        if artifact_bytes > limits.artifact_bytes_per_sync {
+            return Err(limit_exceeded("artifact_bytes_per_sync", "fetch-artifacts"));
+        }
+        store_artifact(&objects_root, &staging.tmp_dir(), descriptor, &bytes)?;
+        artifact_count += 1;
+    }
+
+    // ---- P4: normalize ----------------------------------------------------
+    // Delta endpoints resolve against the store's retained revisions;
+    // unresolved, non-node or wrong-kind endpoints are malformed-export
+    // failures (RM-8). In-memory only — nothing published yet.
+    let stored_index = store.stored_index()?;
+    let batch = normalize(&WireBatch {
+        pages: &pages,
+        fetched_at,
+        stored: Some(&stored_index),
+    })
+    .map_err(map_normalize_error)?;
+    deadline("normalize")?;
+    let records = record_revisions(&pages);
+
+    // ---- P5: commit -------------------------------------------------------
+    deadline("commit")?;
+    if let Some(CrashPoint::BeforeCommit) = crash_at {
+        panic!("sync crash injection before the P5 commit");
+    }
+    let first = &pages[0];
+    let checkpoint = pages
+        .last()
+        .expect("a validated sequence is never empty")
+        .checkpoint
+        .clone()
+        .expect("the final page carries the checkpoint");
+    let source_state = SourceState {
+        installation_id: first.installation_id.clone(),
+        store_epoch: first.store_epoch.clone(),
+        protocol_version: protocol::PROTOCOL.to_string(),
+        mapping_version: MAPPING_VERSION.to_string(),
+        checkpoint: checkpoint.clone(),
+        snapshot_seq: first.snapshot_seq,
+        last_sync: now_epoch_secs(),
+        receipt_id: Some(sync_id.to_string()),
+        record_count,
+        artifact_count,
+    };
+    // The single published-state mutation: nodes, edges, coverage, the
+    // record ledger and the checkpoint commit or abort together.
+    let input = CommitInput {
+        batch: &batch,
+        records: &records,
+        source_state: &source_state,
+    };
+    // `unchanged` means the commit publishes nothing the store does not
+    // already hold — every record revision, node, edge and coverage row
+    // was committed before, and P3 fetched no new artifact bytes.
+    let content_unchanged = store.holds_all(&input)?;
+    commit_batch(&mut store, &input, crash_at)?;
+    if let Some(CrashPoint::AfterCommit) = crash_at {
+        panic!("sync crash injection after the P5 commit");
+    }
+
+    // ---- P6: report -------------------------------------------------------
+    Ok(SyncReport {
+        sync_id: sync_id.to_string(),
+        installation_id: first.installation_id.clone(),
+        store_epoch: first.store_epoch.clone(),
+        snapshot_seq: first.snapshot_seq,
+        checkpoint,
+        receipt_id: sync_id.to_string(),
+        pages: pages.len() as u64,
+        records: record_count,
+        artifacts: artifact_count,
+        nodes: batch.nodes.len() as u64,
+        edges: batch.edges.len() as u64,
+        coverage: batch.coverage.len() as u64,
+        unchanged: content_unchanged && artifact_count == 0,
+    })
+}
+
+/// Commit through the abort injection when a `CommitAbort` fault is
+/// armed, so RM-15 exercises a real mid-transaction rollback. The
+/// injection exists only in debug builds; release always commits
+/// straight through — `crash_at` is `None` there anyway.
+#[cfg(debug_assertions)]
+fn commit_batch(
+    store: &mut GraphStore,
+    input: &CommitInput<'_>,
+    crash_at: Option<CrashPoint>,
+) -> Result<(), RuiError> {
+    if let Some(CrashPoint::CommitAbort(n)) = crash_at {
+        return store.commit_fail_at(input, n);
+    }
+    store.commit(input)
+}
+
+#[cfg(not(debug_assertions))]
+fn commit_batch(
+    store: &mut GraphStore,
+    input: &CommitInput<'_>,
+    _crash_at: Option<CrashPoint>,
+) -> Result<(), RuiError> {
+    store.commit(input)
+}
+
+/// Empty the staging dirs for the RM-3 restart — the aborted sequence
+/// is never a resume boundary. `tmp/` is recreated too so the restart
+/// returns staging to its P1 state even if artifact scratch ever lands
+/// before a later restart.
+fn clear_staged_pages(staging: &StagingDir) -> Result<(), RuiError> {
+    for dir in [staging.path().join("pages"), staging.tmp_dir()] {
+        fs::remove_dir_all(&dir).map_err(|e| {
+            RuiError::store(format!("failed to remove staged {}: {e}", dir.display()))
+        })?;
+        fs::create_dir(&dir).map_err(|e| {
+            RuiError::store(format!("failed to recreate staged {}: {e}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// RM-13: a configured-limit overrun is an explicit schema error named
+/// `limit_exceeded` — never silent truncation published as a full sync.
+fn limit_exceeded(name: &str, phase: &str) -> RuiError {
+    RuiError::schema(format!("limit_exceeded: {name} during {phase}"))
+}
+
+/// The configured per-page request size; `Limits` construction already
+/// bounded it to the contractual hard max (500), which fits `u16`.
+fn page_limit(limits: &Limits) -> u16 {
+    limits.records_per_page as u16
+}
+
+/// The commit's ledger input: every record revision as the wire emitted
+/// it — including folded records (works, invocations, rounds) the domain
+/// batch does not carry.
+fn record_revisions(pages: &[ExportPage]) -> Vec<RecordRevision> {
+    let mut records = Vec::new();
+    for page in pages {
+        for r in page.entities.iter().chain(page.links.iter()) {
+            records.push(RecordRevision {
+                source_id: r.source_id.clone(),
+                revision: r.revision.clone(),
+                revision_seq: r.revision_seq,
+                body_sha256: r.body_sha256.clone(),
+            });
+        }
+    }
+    records
+}
+
+/// Normalize failure → exit class. Endpoint and consistency errors are
+/// malformed exports (RM-8, schema); a wire parse error keeps its own
+/// classification.
+fn map_normalize_error(e: NormalizeError) -> RuiError {
+    match e {
+        NormalizeError::Wire(v) => classify_validation(&v),
+        NormalizeError::DanglingEndpoint { .. }
+        | NormalizeError::NonNodeEndpoint { .. }
+        | NormalizeError::WrongKindEndpoint { .. }
+        | NormalizeError::InconsistentInstallation
+        | NormalizeError::InconsistentEpoch
+        | NormalizeError::InconsistentSnapshot
+        | NormalizeError::EmptyBatch => RuiError::schema(format!("normalize failed: {e}")),
+    }
+}
+
+/// Epoch seconds for `last_sync` — informational provenance only, so a
+/// clock set before the epoch degrades to `0` rather than failing a
+/// sync that has nothing to do with wall time.
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

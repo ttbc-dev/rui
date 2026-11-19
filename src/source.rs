@@ -32,6 +32,9 @@ pub struct FetchedPage {
     pub raw: Vec<u8>,
     /// The decoded, wire-validated page.
     pub page: ExportPage,
+    /// The envelope's `as_of` timestamp — the fetch time provenance
+    /// records for this batch.
+    pub as_of: Option<u64>,
 }
 
 /// A failure at the source boundary.
@@ -71,8 +74,9 @@ impl SourceError {
 }
 
 /// Wire-validation error → `RuiError`, per the class-A table in
-/// `docs/source-contract.md`.
-fn classify_validation(error: &ValidationError) -> RuiError {
+/// `docs/source-contract.md`. `pub(crate)` so the sync engine classifies
+/// batch-level sequence validation the same way per-page validation is.
+pub(crate) fn classify_validation(error: &ValidationError) -> RuiError {
     let detail = format!("source response failed wire validation: {error}");
     match error {
         // RM-6: record body digest vs body_json is an integrity conflict.
@@ -261,10 +265,12 @@ impl EvidenceSource for FixtureSource {
         }
         let envelope =
             decode_and_validate_export(&doc.envelope, request).map_err(SourceError::Invalid)?;
+        let as_of = envelope.as_of;
         match envelope.status {
             crate::protocol::QueryStatus::Accepted => Ok(FetchedPage {
                 raw: doc.envelope,
                 page: envelope.result.expect("accepted envelope carries a page"),
+                as_of,
             }),
             crate::protocol::QueryStatus::Error => Err(SourceError::Protocol(
                 envelope.reason.expect("error envelope carries a reason"),
