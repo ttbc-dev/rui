@@ -212,11 +212,14 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
 /// Validates a complete page sequence: every page against the shared
 /// request, identical snapshot pinning across pages, the checkpoint on the
 /// final page only, no revision repeated across pages, repeated artifact
-/// descriptors identical, no revision gap declaring an emitted record
-/// missing, and — for a full export — every link endpoint resolving to a
-/// record in the sequence or to a declared revision gap. Endpoints that
-/// may resolve in the retained history preceding a delta checkpoint are
-/// unknowable from the wire; consumer sync owns that check.
+/// descriptors identical, and — for a full export — every link endpoint
+/// resolving to a record in the sequence or to a declared revision gap.
+/// Endpoints that may resolve in the retained history preceding a delta
+/// checkpoint are unknowable from the wire; consumer sync owns that
+/// check. A revision gap declares missing evidence *of a class* (body,
+/// intent, relation, ...), not a missing record: the frozen producer
+/// contract requires e.g. a `body` gap for a finding whose `body` is
+/// null, so a gap may legitimately name a delivered record.
 pub fn validate_page_sequence(
     request: &ExportRequest,
     pages: &[ExportPage],
@@ -230,6 +233,12 @@ pub fn validate_page_sequence(
         std::collections::BTreeMap::new();
     let mut source_refs = Vec::new();
     let mut endpoints = Vec::new();
+    // Class-scoped evidence the delivered records verifiably carry, so a
+    // revision gap contradicting it can be rejected after all pages are
+    // seen (a gap may name a record delivered on a later page).
+    let mut bodies_present = std::collections::BTreeSet::new();
+    let mut intents_present = std::collections::BTreeSet::new();
+    let mut scoped_gaps = Vec::new();
     for (i, page) in pages.iter().enumerate() {
         validate_page(request, page)?;
         require(
@@ -276,12 +285,30 @@ pub fn validate_page_sequence(
                         endpoints.push((endpoint.source_id.clone(), endpoint.revision.clone()));
                     }
                 }
+                if kind == RecordKind::Entity
+                    && let RecordData::Entity { entity } = &body.data
+                {
+                    let key = (record.source_id.clone(), record.revision.clone());
+                    match entity {
+                        EntityPayload::FindingOccurrence { body: Some(_), .. } => {
+                            bodies_present.insert(key);
+                        }
+                        EntityPayload::Work {
+                            intent: Some(_), ..
+                        } => {
+                            intents_present.insert(key);
+                        }
+                        _ => {}
+                    }
+                }
                 source_refs.extend(body.source_refs);
             }
         }
         for gap in &page.gaps {
             if let GapScope::Revision { record } = &gap.scope {
-                revision_gaps.insert((record.source_id.clone(), record.revision.clone()));
+                let key = (record.source_id.clone(), record.revision.clone());
+                revision_gaps.insert(key.clone());
+                scoped_gaps.push((key, gap.evidence_class));
             }
         }
         for a in &page.artifacts {
@@ -303,8 +330,18 @@ pub fn validate_page_sequence(
             )?;
         }
     }
-    for gapped in &revision_gaps {
-        require(!revisions.contains_key(gapped), InvalidField)?;
+    // A revision gap coexisting with its record is legal only while the
+    // declared evidence class is actually absent. Where the payload makes
+    // presence decidable — a finding's `body`, a work's `intent` — a gap
+    // claiming it missing contradicts the delivered record and is a
+    // malformed export. Other classes stay the producer's obligation.
+    for (key, class) in &scoped_gaps {
+        let contradicted = match class {
+            EvidenceClass::Body => bodies_present.contains(key),
+            EvidenceClass::Intent => intents_present.contains(key),
+            _ => false,
+        };
+        require(!contradicted, InvalidField)?;
     }
     if first.after_seq.is_none() {
         for endpoint in &endpoints {
@@ -623,6 +660,7 @@ impl<T> QueryEnvelope<T> {
         &self,
         kind: CommandKind,
         watermark: Option<u64>,
+        provenance_required: bool,
     ) -> Result<(), ValidationError> {
         let identity = |c: &QueryCommand| {
             c.kind == kind
@@ -645,15 +683,14 @@ impl<T> QueryEnvelope<T> {
                 self.result.is_some()
                     && self.reason.is_none()
                     && self.command.as_ref().is_some_and(identity)
-                    && self.as_of.is_some()
-                    && watermark.is_none_or(|w| self.as_of == Some(w))
-                    && self.sources.is_some(),
+                    && (!provenance_required
+                        || (self.as_of.is_some()
+                            && watermark.is_none_or(|w| self.as_of == Some(w))
+                            && self.sources.is_some())),
                 InvalidField,
             ),
             QueryStatus::Error => require(
                 self.result.is_none()
-                    && self.as_of.is_none()
-                    && self.sources.is_none()
                     && self.command.as_ref().is_none_or(identity)
                     && self.reason.as_ref().is_some_and(|r| {
                         !r.message.trim().is_empty() && r.message.chars().count() <= 240
@@ -669,12 +706,16 @@ impl QueryEnvelope<ExportPage> {
         self.validate_query(
             CommandKind::EvidenceExport,
             self.result.as_ref().map(|p| p.snapshot_seq),
+            true,
         )
     }
 }
 impl QueryEnvelope<ArtifactResult> {
     pub fn validate_artifact_receipt(&self) -> Result<(), ValidationError> {
-        self.validate_query(CommandKind::EvidenceArtifact, None)?;
+        // Artifact receipts and errors omit `as_of`/`sources` per the
+        // frozen contract — presence stays tolerated (additive fields
+        // are permitted) but is never required here.
+        self.validate_query(CommandKind::EvidenceArtifact, None, false)?;
         if let Some(result) = &self.result {
             validate_descriptor(&result.descriptor)?;
             require(

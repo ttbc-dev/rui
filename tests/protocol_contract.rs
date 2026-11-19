@@ -934,28 +934,59 @@ fn page_binds_source_ref_digest_to_descriptor() {
 }
 
 #[test]
-fn artifact_envelope_keeps_shared_watermark_fields() {
+fn artifact_envelope_omits_receipt_provenance_fields() {
+    // The frozen contract omits `as_of`/`sources` on artifact receipts
+    // and errors — the real producer emits neither. Presence remains
+    // tolerated (additive fields are permitted), absence must validate.
     let result = serde_json::to_value(ArtifactResult {
         protocol_version: ProtocolVersion::V1,
         descriptor: descriptor(),
         bytes_written: 7,
     })
     .unwrap();
-    let env = artifact_envelope(result.clone());
+    let mut env = artifact_envelope(result);
+    env.as_object_mut().unwrap().remove("as_of");
+    env.as_object_mut().unwrap().remove("sources");
     assert!(decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()).is_ok());
 
-    let mut env = artifact_envelope(result.clone());
-    env["sources"] = Value::Null;
+    // The export path still requires both — a missing `as_of` or
+    // `sources` there stays a schema violation.
+    let mut export = export_envelope(serde_json::to_value(page()).unwrap());
+    export.as_object_mut().unwrap().remove("as_of");
+    export.as_object_mut().unwrap().remove("sources");
     assert_eq!(
-        decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
+        decode_export_envelope(&serde_json::to_vec(&export).unwrap()),
         Err(ValidationError::InvalidField)
     );
-    let mut env = artifact_envelope(result);
-    env["as_of"] = Value::Null;
-    assert_eq!(
-        decode_artifact_envelope(&serde_json::to_vec(&env).unwrap()),
-        Err(ValidationError::InvalidField)
-    );
+}
+
+#[test]
+fn error_envelope_tolerates_additive_provenance_fields() {
+    // An error carries no result to watermark, so `as_of`/`sources` are
+    // meaningless additives a reader may ignore — rejecting them would
+    // mask the source's reason code as a schema failure. Both export
+    // and artifact error envelopes tolerate their presence.
+    for kind in ["evidence_export", "evidence_artifact"] {
+        let env = json!({
+            "schema_version": "1",
+            "status": "error",
+            "command": {"id": null, "kind": kind, "actor": "rui", "idempotency_key": null},
+            "work_id": null,
+            "execution_id": null,
+            "result": null,
+            "reason": {"code": "artifact_unavailable", "message": "not retained"},
+            "evidence_refs": [],
+            "as_of": 10,
+            "sources": [{"source": "taisan-local", "availability": "known", "observed_unix_seconds": null}]
+        });
+        let raw = serde_json::to_vec(&env).unwrap();
+        let reason = if kind == "evidence_export" {
+            decode_export_envelope(&raw).unwrap().reason.unwrap().code
+        } else {
+            decode_artifact_envelope(&raw).unwrap().reason.unwrap().code
+        };
+        assert_eq!(reason, ErrorCode::ArtifactUnavailable);
+    }
 }
 
 fn revision_ref(source_id: &str, revision: &str) -> RevisionRef {
@@ -1505,7 +1536,7 @@ fn sequence_rejects_snapshot_drift_or_early_checkpoint() {
 }
 
 #[test]
-fn sequence_rejects_duplicate_or_contradicted_revision() {
+fn sequence_rejects_duplicate_revision() {
     let mut pages = pinned_fixture_pages();
     let duplicated = pages[0].entities[0].clone();
     pages[2].entities.push(duplicated);
@@ -1513,7 +1544,30 @@ fn sequence_rejects_duplicate_or_contradicted_revision() {
         validate_page_sequence(&request(), &pages),
         Err(ValidationError::DuplicateRevision)
     );
+}
 
+#[test]
+fn revision_gap_may_name_a_delivered_record() {
+    // The frozen producer contract requires a revision gap of the
+    // matching evidence class for a delivered record with missing
+    // evidence — the fixture work-1 carries `intent: None`, so an
+    // `intent` gap naming it is the contract case, not a contradiction.
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("work-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Intent,
+        reason: "dispatch-time intent snapshot is not retained".into(),
+    });
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+}
+
+#[test]
+fn revision_gap_contradicted_by_delivered_evidence_is_rejected() {
+    // finding-1@rev-1 is delivered with `body: Some(..)` — a `body` gap
+    // claiming that evidence missing contradicts the record itself.
     let mut pages = pinned_fixture_pages();
     pages[2].gaps.push(Gap {
         code: GapCode::NotRecorded,
@@ -1521,7 +1575,7 @@ fn sequence_rejects_duplicate_or_contradicted_revision() {
             record: revision_ref("finding-1", "rev-1"),
         },
         evidence_class: EvidenceClass::Body,
-        reason: "declares an emitted record missing".into(),
+        reason: "finding body text is not retained".into(),
     });
     assert_eq!(
         validate_page_sequence(&request(), &pages),

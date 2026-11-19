@@ -136,6 +136,13 @@ a structured error returned **by a failed call** is Class A. The same word
 ("unavailable") means coverage when the source asserts it about retained
 evidence and failure when it is the call's outcome.
 
+A revision-scoped gap declares missing evidence *of a class*, not a
+missing record: the frozen producer contract requires e.g. a `body` gap
+naming the exact revision of a finding whose `body` is null, so a gap may
+legitimately coexist with the delivered record. A gap naming a revision
+that never arrives instead excuses a link endpoint that would otherwise
+dangle (RM-8).
+
 The same archive-with-coverage treatment applies to mapping-derived
 coverage rui produces during normalize:
 
