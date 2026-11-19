@@ -115,6 +115,24 @@
     },
     {
       "coverage": [
+        "artifact"
+      ],
+      "description": "Self-contained snapshot for R3 explain: two standalone findings with no incident edges — one citing the served observations artifact (resolvable), one citing a digest the source never delivered (absent).",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "retrieval/explain.json",
+          "sha256": "fc2f1d218bae8791259893c6ae79e01ec9ffacd79033a3894bf181d32d834548"
+        }
+      ],
+      "id": "retrieval-explain",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
         "expired_token"
       ],
       "description": "Typed error envelope for an expired export token.",

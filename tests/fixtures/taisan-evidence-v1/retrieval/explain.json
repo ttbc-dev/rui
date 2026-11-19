@@ -1,0 +1,77 @@
+{
+  "envelope": {
+    "as_of": 140,
+    "command": {
+      "actor": "rui-fixture",
+      "id": null,
+      "idempotency_key": null,
+      "kind": "evidence_export"
+    },
+    "evidence_refs": [],
+    "execution_id": null,
+    "reason": null,
+    "result": {
+      "after_seq": null,
+      "artifacts": [
+        {
+          "artifact_id": "observations",
+          "availability": "available",
+          "byte_length": 4104,
+          "identity": {
+            "installation_id": "install-fixture",
+            "revision": "r1",
+            "revision_seq": 1,
+            "source_id": "observation-bundle",
+            "store_epoch": "epoch-fixture"
+          },
+          "media_type": "application/json",
+          "sha256": "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2"
+        }
+      ],
+      "checkpoint": "checkpoint-explain",
+      "entities": [
+        {
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"f-plain\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/f-plain/r1\"}}],\"operation\":\"entity\",\"type\":\"finding_occurrence\",\"payload\":{\"occurrence_id\":\"finding-plain\",\"source_finding_key\":\"rule-plain\",\"round\":{\"source_id\":\"round-rc\",\"revision\":\"r1\"},\"reviewed_head\":\"head-rc0\",\"body\":\"Synthetic finding rule-plain.\",\"disposition\":\"open\",\"category\":null,\"invariants\":[]}}\n",
+          "body_sha256": "e695783de1b17f8c1c5bf53dd39f1e651b9cc1929552c18a643aab2d412ee0d5",
+          "change_seq": 3,
+          "revision": "r1",
+          "revision_seq": 1,
+          "source_id": "f-plain"
+        },
+        {
+          "body_json": "{\"record_kind\":\"entity\",\"source_id\":\"f-orphan\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"ghost\",\"sha256\":\"33c6111c8eef04c3abbd917f29bfb6b76d61d106a75db20989680eebe362fcfe\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/f-orphan/r1\"}}],\"operation\":\"entity\",\"type\":\"finding_occurrence\",\"payload\":{\"occurrence_id\":\"finding-orphan\",\"source_finding_key\":\"rule-orphan\",\"round\":{\"source_id\":\"round-rc\",\"revision\":\"r1\"},\"reviewed_head\":\"head-rc0\",\"body\":\"Synthetic finding rule-orphan.\",\"disposition\":\"open\",\"category\":null,\"invariants\":[]}}\n",
+          "body_sha256": "5c526161f2cd2975ca8cd32a40e78b204cb06ac5b9bbc36f08edd91f1a13534f",
+          "change_seq": 4,
+          "revision": "r1",
+          "revision_seq": 1,
+          "source_id": "f-orphan"
+        }
+      ],
+      "gaps": [],
+      "installation_id": "install-fixture",
+      "links": [],
+      "next_cursor": null,
+      "protocol_version": "rui-evidence/1",
+      "retained_from_seq": 3,
+      "snapshot_id": "snapshot-explain",
+      "snapshot_seq": 140,
+      "store_epoch": "epoch-fixture"
+    },
+    "schema_version": "1",
+    "sources": [
+      {
+        "availability": "known",
+        "observed_unix_seconds": 1700005000,
+        "source": "taisan-fixture-source"
+      }
+    ],
+    "status": "accepted",
+    "work_id": null
+  },
+  "request": {
+    "after": null,
+    "cursor": null,
+    "limit": 100,
+    "protocol_version": "rui-evidence/1"
+  }
+}

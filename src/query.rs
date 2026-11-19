@@ -15,7 +15,9 @@ use crate::model::{
     Assertion, AssertionKind, Coverage, CoverageScope, Edge, EdgeKind, Node, NodeData, NodeKind,
 };
 use crate::output::{AnswerStatus, RuiError};
+use crate::protocol::sha256;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 /// Default bundle cap (plan §8).
 pub const DEFAULT_BUNDLES: usize = 5;
@@ -1117,4 +1119,228 @@ fn serialize_bundle(b: &AttemptBundle) -> Result<serde_json::Value, RuiError> {
         "binding_edge": b.binding_edge,
         "verifications": verifications,
     }))
+}
+
+/// One `explain` request.
+pub struct ExplainQuery<'a> {
+    /// The record's `source_id`.
+    pub record: &'a str,
+}
+
+/// Answer `explain` against the committed index. Read-only;
+/// `objects_root` is the artifact object store (`objects/sha256`) the
+/// record's cited digests resolve against.
+pub fn explain(
+    store: &GraphStore,
+    objects_root: &Path,
+    query: &ExplainQuery<'_>,
+) -> Result<HistoryReport, RuiError> {
+    explain_bounded(store, objects_root, query, MAX_ROWS_SCANNED)
+}
+
+/// `explain` with an explicit scan cap — see [`history_bounded`].
+#[doc(hidden)]
+pub fn explain_bounded(
+    store: &GraphStore,
+    objects_root: &Path,
+    query: &ExplainQuery<'_>,
+    max_rows: u64,
+) -> Result<HistoryReport, RuiError> {
+    let mut inspected: u64 = 0;
+    let mut missing: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    let state = store.source_state()?;
+    let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
+    let coverage = store.coverage()?;
+    inspected = inspected.saturating_add(coverage.len() as u64);
+
+    // ---- resolve the record in the ledger -------------------------------
+    let rows = store.ledger_rows()?;
+    inspected = inspected.saturating_add(rows.len() as u64);
+    let latest = rows
+        .iter()
+        .filter(|r| r.source_id == query.record)
+        .max_by_key(|r| r.revision_seq);
+
+    let Some(latest) = latest else {
+        // Same absent convention as history: record-scope gaps mean the
+        // record may never have reached us — abstain rather than claim
+        // absence (plan §8). Artifact gaps are warnings.
+        let status = if last_sync.is_none() {
+            missing.push("no sync has committed to this home".to_string());
+            AnswerStatus::Unanswerable
+        } else {
+            // A gap scoped to the queried record itself, or the retained
+            // history boundary, undermines any absence claim — abstain.
+            // A gap on another record does not; it surfaces as a warning.
+            let mut record_gaps = false;
+            for cov in &coverage {
+                match &cov.scope {
+                    CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                        "artifact {artifact_id} not retrievable: {}",
+                        cov.reason
+                    )),
+                    CoverageScope::Revision { source_id, .. }
+                        if source_id.as_str() != query.record =>
+                    {
+                        warnings.push(describe_coverage(cov));
+                    }
+                    _ => {
+                        record_gaps = true;
+                        missing.push(describe_coverage(cov));
+                    }
+                }
+            }
+            if record_gaps {
+                AnswerStatus::Abstained
+            } else {
+                AnswerStatus::Unanswerable
+            }
+        };
+        return Ok(HistoryReport {
+            status,
+            bundles: Vec::new(),
+            last_sync,
+            coverage,
+            missing_conditions: missing,
+            warnings,
+            truncated: false,
+            dropped_bundles: 0,
+            rows_inspected: inspected,
+        });
+    };
+
+    // ---- the record's typed view ----------------------------------------
+    // Only `node` records have a standalone vertex. Folded entities and
+    // link/binding records are real ledger records whose detail lives in
+    // the parents they folded into or the edges they produced — report
+    // the role instead of fabricating a node.
+    let node = if latest.role == "node" {
+        let n = store.latest_node(query.record)?;
+        inspected = inspected.saturating_add(1);
+        if n.is_none() {
+            missing.push(format!(
+                "record `{}` is stored as a node but has no vertex — store inconsistency",
+                query.record
+            ));
+        }
+        n
+    } else {
+        missing.push(format!(
+            "record `{}` is stored as a `{}` record with no standalone vertex",
+            query.record, latest.role
+        ));
+        None
+    };
+
+    // ---- cited artifacts resolve against the object store ---------------
+    let mut artifacts: Vec<serde_json::Value> = Vec::new();
+    if let Some(n) = &node {
+        for r in &n.provenance.source_refs {
+            let path = objects_root.join(r.sha256.as_str());
+            let resolution = match std::fs::read(&path) {
+                Ok(bytes) if sha256(&bytes) == r.sha256.as_str() => "resolvable",
+                Ok(_) => "tampered",
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
+                Err(e) => {
+                    return Err(RuiError::store(format!(
+                        "read artifact {}: {e}",
+                        r.artifact_id
+                    )));
+                }
+            };
+            if resolution != "resolvable" {
+                missing.push(format!(
+                    "artifact {} cited by record `{}` is {resolution}",
+                    r.artifact_id, query.record
+                ));
+            }
+            artifacts.push(serde_json::json!({
+                "artifact_id": r.artifact_id,
+                "sha256": r.sha256,
+                "locator": r.locator,
+                "resolution": resolution,
+            }));
+        }
+    }
+
+    // ---- incident edges --------------------------------------------------
+    let (edges, ledger_scanned) = store.incident_edges(query.record)?;
+    inspected = inspected
+        .saturating_add(ledger_scanned)
+        .saturating_add(edges.len() as u64);
+    let mut edge_reports: Vec<serde_json::Value> = Vec::new();
+    for e in &edges {
+        if inspected >= max_rows {
+            truncated = true;
+            missing.push("scan limit reached while resolving incident edges".to_string());
+            break;
+        }
+        let from = store.node_at(&e.from)?;
+        let to = store.node_at(&e.to)?;
+        inspected = inspected.saturating_add(2);
+        if from.is_none() || to.is_none() {
+            missing.push(format!(
+                "edge {} has an endpoint missing from the store",
+                e.id.as_str()
+            ));
+        }
+        edge_reports.push(serde_json::json!({
+            "edge": e,
+            "from": endpoint(&e.from, from.as_ref()),
+            "to": endpoint(&e.to, to.as_ref()),
+        }));
+    }
+
+    let status = if truncated || !missing.is_empty() {
+        AnswerStatus::Incomplete
+    } else {
+        AnswerStatus::Answered
+    };
+
+    let bundle = serde_json::json!({
+        "record": {
+            "source_id": query.record,
+            "revision": latest.revision,
+            "revision_seq": latest.revision_seq,
+            "body_sha256": latest.body_sha256,
+            "role": latest.role,
+            "node": node,
+        },
+        "artifacts": artifacts,
+        "edges": edge_reports,
+    });
+
+    missing.sort();
+    missing.dedup();
+    warnings.sort();
+    warnings.dedup();
+
+    Ok(HistoryReport {
+        status,
+        bundles: vec![bundle],
+        last_sync,
+        coverage,
+        missing_conditions: missing,
+        warnings,
+        truncated,
+        dropped_bundles: 0,
+        rows_inspected: inspected,
+    })
+}
+
+/// One resolved edge endpoint: the vertex id plus the source revision it
+/// was written against, or null when the vertex is gone (an integrity
+/// problem reported alongside, never silently rewritten).
+fn endpoint(id: &crate::model::NodeId, node: Option<&Node>) -> serde_json::Value {
+    match node {
+        Some(n) => serde_json::json!({
+            "id": id,
+            "source_id": n.provenance.identity.source_id,
+            "revision": n.provenance.identity.revision,
+        }),
+        None => serde_json::json!({ "id": id, "missing": true }),
+    }
 }

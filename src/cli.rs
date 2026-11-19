@@ -64,6 +64,11 @@ enum Command {
         target: RecallMatch,
         limit: usize,
     },
+    Explain {
+        home: Option<PathBuf>,
+        source: String,
+        record: String,
+    },
 }
 
 /// The `recall` match selector — exactly one flag, resolved at parse time.
@@ -128,6 +133,13 @@ where
             };
             recall_command(home, query, &source, target, limit)
         }),
+        Command::Explain {
+            home,
+            source,
+            record,
+        } => run_command(home, stdout, stderr, |home, query| {
+            explain_command(home, query, &source, &record)
+        }),
     }
 }
 
@@ -148,6 +160,7 @@ where
     let mut finding: Option<String> = None;
     let mut invariant: Option<String> = None;
     let mut category: Option<String> = None;
+    let mut record: Option<String> = None;
     let mut limit: Option<String> = None;
 
     while let Some(arg) = iter.next() {
@@ -187,6 +200,10 @@ where
                 reject_duplicate(&category, flag)?;
                 category = Some(text_value(&mut iter, flag)?);
             }
+            Some(flag @ "--record") => {
+                reject_duplicate(&record, flag)?;
+                record = Some(text_value(&mut iter, flag)?);
+            }
             Some(flag @ "--limit") => {
                 reject_duplicate(&limit, flag)?;
                 limit = Some(text_value(&mut iter, flag)?);
@@ -214,6 +231,7 @@ where
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
+                    ("--record", record.is_some()),
                     ("--limit", limit.is_some()),
                 ],
                 "without a command",
@@ -230,6 +248,7 @@ where
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
+                    ("--record", record.is_some()),
                     ("--limit", limit.is_some()),
                 ],
                 "for `init`",
@@ -244,6 +263,7 @@ where
                     ("--config", config.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
+                    ("--record", record.is_some()),
                 ],
                 "for `history`",
             )?;
@@ -276,6 +296,7 @@ where
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
                     ("--finding", finding.is_some()),
+                    ("--record", record.is_some()),
                 ],
                 "for `recall`",
             )?;
@@ -306,7 +327,40 @@ where
                 limit,
             })
         }
-        [cmd, extra, ..] if cmd == "history" || cmd == "recall" => {
+        [cmd] if cmd == "explain" => {
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                    ("--finding", finding.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
+                    ("--limit", limit.is_some()),
+                ],
+                "for `explain`",
+            )?;
+            let missing = [
+                ("--source", source.is_none()),
+                ("--record", record.is_none()),
+            ]
+            .into_iter()
+            .filter(|(_, absent)| *absent)
+            .map(|(flag, _)| flag)
+            .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return Err(RuiError::usage(format!(
+                    "missing required flag(s) {} for `explain`",
+                    missing.join(", ")
+                )));
+            }
+            Ok(Command::Explain {
+                home,
+                source: source.unwrap(),
+                record: record.unwrap(),
+            })
+        }
+        [cmd, extra, ..] if cmd == "history" || cmd == "recall" || cmd == "explain" => {
             Err(RuiError::usage(format!("unrecognized argument `{extra}`")))
         }
         [cmd, extra, ..] if cmd == "init" => {
@@ -324,6 +378,7 @@ where
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
+                    ("--record", record.is_some()),
                     ("--limit", limit.is_some()),
                 ],
                 "for `source add`",
@@ -654,6 +709,44 @@ fn recall_command(
 
     let report = read_graph(home, |store| {
         query::recall(store, &query::RecallQuery { target, limit })
+    })?;
+    report_envelope(query, source, report)
+}
+
+/// `rui explain --source ID --record KEY`: one record's typed view,
+/// provenance, resolvable artifact locators and incident edges —
+/// read-only under the shared home lock, same as `history`/`recall`.
+fn explain_command(
+    home: &Home,
+    mut query: serde_json::Map<String, serde_json::Value>,
+    source: &str,
+    record: &str,
+) -> Result<OutputEnvelope, RuiError> {
+    home.validate()?;
+    let mut home_lock = HomeLock::open(&home.lock_path())?;
+    let _guard = home_lock.acquire(LockMode::Shared)?;
+    let config = Config::load(&home.config_path())?;
+    match config.source.as_ref() {
+        Some(registered) if registered.id == source => {}
+        Some(registered) => {
+            return Err(RuiError::usage(format!(
+                "unknown source `{source}` (registered: `{}`)",
+                registered.id
+            )));
+        }
+        None => {
+            return Err(RuiError::usage(
+                "no source registered: run `rui source add` first".to_string(),
+            ));
+        }
+    }
+
+    query.insert("command".to_string(), "explain".into());
+    query.insert("record".to_string(), record.into());
+
+    let objects_root = home.path().join("objects/sha256");
+    let report = read_graph(home, |store| {
+        query::explain(store, &objects_root, &query::ExplainQuery { record })
     })?;
     report_envelope(query, source, report)
 }

@@ -421,6 +421,27 @@ impl GraphStore {
         }
     }
 
+    /// The record's latest node revision by `revision_seq`, including a
+    /// tombstone ([`NodeData::Retracted`]) — unlike [`Self::current_node`],
+    /// which reports a retracted record as absent. `explain` needs the
+    /// retraction itself, not a hidden absence.
+    pub fn latest_node(&self, source_id: &str) -> Result<Option<Node>, RuiError> {
+        let mut conn = self.connect()?;
+        let mut params = BTreeMap::new();
+        params.insert("sid".to_string(), v_str(source_id));
+        let result = conn
+            .query_with_params(
+                "MATCH (n:Node {source_id: $sid}) RETURN n.payload \
+                 ORDER BY n.revision_seq DESC LIMIT 1",
+                params,
+            )
+            .map_err(store_err)?;
+        match result.rows.first().and_then(|row| row.first()) {
+            Some(v) => Ok(Some(read_payload(v)?)),
+            None => Ok(None),
+        }
+    }
+
     /// One stored edge by its deterministic [`EdgeId`].
     pub fn edge(&self, edge_id: &str) -> Result<Option<Edge>, RuiError> {
         let mut conn = self.connect()?;
@@ -587,43 +608,13 @@ impl GraphStore {
     /// second tuple element counts ledger rows scanned.
     pub fn asserted_edges(&self, kind: EdgeKind) -> Result<(Vec<Edge>, u64), RuiError> {
         let mut conn = self.connect()?;
-        // The record's current revision decides its edge set — not the
-        // greatest edge revision, which would keep a stale asserted edge
-        // alive when a newer revision emitted none.
-        let ledger = conn
-            .query("MATCH (r:Record {role: \"link\"}) RETURN r.source_id, r.revision_seq")
-            .map_err(store_err)?;
-        let scanned = ledger.rows.len() as u64;
-        let mut latest: HashMap<String, u64> = HashMap::new();
-        for row in &ledger.rows {
-            let sid = prop_str(&row[0], "record.source_id")?;
-            let seq = prop_u64(&row[1], "record.revision_seq")?;
-            latest
-                .entry(sid)
-                .and_modify(|e| {
-                    if seq > *e {
-                        *e = seq;
-                    }
-                })
-                .or_insert(seq);
-        }
+        let (latest, scanned) = latest_link_seqs(&mut conn)?;
         let cypher = format!(
             "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq",
             rel_type(kind)
         );
         let result = conn.query(&cypher).map_err(store_err)?;
-        let mut edges = Vec::new();
-        for row in &result.rows {
-            let sid = prop_str(&row[1], "edge.source_id")?;
-            let seq = prop_u64(&row[2], "edge.revision_seq")?;
-            if latest.get(sid.as_str()) != Some(&seq) {
-                continue;
-            }
-            let edge: Edge = read_payload(&row[0])?;
-            if matches!(edge.state, EdgeState::Asserted) {
-                edges.push(edge);
-            }
-        }
+        let mut edges = select_current_edges(&latest, &result.rows)?;
         edges.sort_by(|a, b| {
             let pa = &a.provenance.identity;
             let pb = &b.provenance.identity;
@@ -632,6 +623,30 @@ impl GraphStore {
                 .cmp(pb.source_id.as_str())
                 .then(a.id.as_str().cmp(b.id.as_str()))
         });
+        Ok((edges, scanned))
+    }
+
+    /// Every currently-asserted edge incident to a record: edges whose
+    /// `from` or `to` endpoint is any revision of the record (endpoints
+    /// bind specific revisions; the record is the logical identity), or
+    /// whose own provenance `source_id` is the record (a binding record
+    /// explains through the edges it produced). Selected by the same
+    /// latest-ledger-revision rule as [`Self::asserted_edges`], so
+    /// tombstoned and superseded edges are excluded.
+    pub fn incident_edges(&self, source_id: &str) -> Result<(Vec<Edge>, u64), RuiError> {
+        let mut conn = self.connect()?;
+        let (latest, scanned) = latest_link_seqs(&mut conn)?;
+        let mut params = BTreeMap::new();
+        params.insert("sid".to_string(), v_str(source_id));
+        let result = conn
+            .query_with_params(
+                "MATCH (a)-[e]->(b) WHERE a.source_id = $sid OR b.source_id = $sid \
+                 OR e.source_id = $sid RETURN e.payload, e.source_id, e.revision_seq",
+                params,
+            )
+            .map_err(store_err)?;
+        let mut edges = select_current_edges(&latest, &result.rows)?;
+        edges.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
         Ok((edges, scanned))
     }
 
@@ -1233,6 +1248,53 @@ fn node_label(kind: NodeKind) -> &'static str {
         NodeKind::Verification => "Verification",
         NodeKind::Outcome => "Outcome",
     }
+}
+
+/// Latest `revision_seq` per link-record source id — the record's
+/// current revision decides its edge set, not the greatest edge
+/// revision (which would keep a stale asserted edge alive when a newer
+/// revision emitted none). The second tuple element counts ledger rows
+/// scanned.
+fn latest_link_seqs(conn: &mut Connection) -> Result<(HashMap<String, u64>, u64), RuiError> {
+    let ledger = conn
+        .query("MATCH (r:Record {role: \"link\"}) RETURN r.source_id, r.revision_seq")
+        .map_err(store_err)?;
+    let scanned = ledger.rows.len() as u64;
+    let mut latest: HashMap<String, u64> = HashMap::new();
+    for row in &ledger.rows {
+        let sid = prop_str(&row[0], "record.source_id")?;
+        let seq = prop_u64(&row[1], "record.revision_seq")?;
+        latest
+            .entry(sid)
+            .and_modify(|e| {
+                if seq > *e {
+                    *e = seq;
+                }
+            })
+            .or_insert(seq);
+    }
+    Ok((latest, scanned))
+}
+
+/// From raw edge rows (`e.payload, e.source_id, e.revision_seq`), the
+/// edges asserted by each link record's current ledger revision.
+fn select_current_edges(
+    latest: &HashMap<String, u64>,
+    rows: &[Vec<Value>],
+) -> Result<Vec<Edge>, RuiError> {
+    let mut edges = Vec::new();
+    for row in rows {
+        let sid = prop_str(&row[1], "edge.source_id")?;
+        let seq = prop_u64(&row[2], "edge.revision_seq")?;
+        if latest.get(sid.as_str()) != Some(&seq) {
+            continue;
+        }
+        let edge: Edge = read_payload(&row[0])?;
+        if matches!(edge.state, EdgeState::Asserted) {
+            edges.push(edge);
+        }
+    }
+    Ok(edges)
 }
 
 fn rel_type(kind: EdgeKind) -> &'static str {
