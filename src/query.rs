@@ -76,6 +76,10 @@ struct AttemptBundle {
     attempt: Node,
     binding_edge: Edge,
     verifications: Vec<VerificationBinding>,
+    /// Whether the binding enumeration for this attempt ran to completion.
+    /// A bundle with empty `verifications` from a cut scan is an unknown
+    /// observation, not a known absence. Not serialized.
+    verifications_complete: bool,
 }
 
 /// The report for a home whose store has never committed: an empty index
@@ -341,6 +345,11 @@ pub fn history_bounded(
             continue;
         };
         let binding_edge = binding_for[&sid].clone();
+        // Snapshot of whether the binding observation was complete when
+        // this attempt's enumeration started: a cut during this attempt
+        // (or a globally truncated index) leaves the empty result
+        // unknown, while an earlier complete observation stays complete.
+        let complete_at_start = !binding_scan_incomplete;
 
         // Bound verifications: asserted VALIDATES edges ending at the
         // attempt. Edge provenance source_id is the emitting link record.
@@ -460,6 +469,7 @@ pub fn history_bounded(
             attempt,
             binding_edge,
             verifications,
+            verifications_complete: complete_at_start && !binding_scan_incomplete,
         });
     }
 
@@ -568,8 +578,11 @@ pub fn history_bounded(
     }
 
     // Attempts without any verification evidence are partial by contract.
+    // Only a completed observation may claim a known zero: when the
+    // binding scan was cut, the attempt carries its own scan-limit
+    // condition instead and must never be reported as having no evidence.
     for b in &bundles {
-        if b.verifications.is_empty() {
+        if b.verifications.is_empty() && b.verifications_complete {
             missing.push(format!(
                 "attempt {} has no recorded verification evidence",
                 b.attempt.provenance.identity.source_id

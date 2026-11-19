@@ -897,3 +897,62 @@ fn cli_history_usage_errors() {
         "3",
     ]);
 }
+
+#[test]
+fn cut_verification_enumeration_is_unknown_not_a_known_zero() {
+    // A cut binding scan that leaves a pushed bundle with an empty
+    // `verifications` list is an incomplete observation, not evidence
+    // that the attempt has no verification. It must carry the scan-limit
+    // condition and never the definitive absence condition.
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let store = reader(&home);
+    let full = report(&home, "rule-ledger-flaky");
+    assert!(!full.truncated);
+    assert_eq!(full.bundles.len(), 2);
+
+    // Cut the last read: repair-x2's `current_node` verification lookup
+    // happens after its bundle has been resolved.
+    let cut = query::history_bounded(
+        &store,
+        &HistoryQuery {
+            finding: "rule-ledger-flaky",
+            limit: query::DEFAULT_BUNDLES,
+        },
+        full.rows_inspected - 1,
+    )
+    .unwrap();
+
+    assert!(cut.truncated);
+    assert_eq!(cut.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached before all verification bindings resolved")),
+        "{:?}",
+        cut.missing_conditions
+    );
+    // Suppression is per-attempt: repair-x1 was enumerated before the
+    // cut and keeps its bound verification.
+    let repair_x1 = cut
+        .bundles
+        .iter()
+        .find(|b| attempt_id(b) == "repair-x1")
+        .expect("repair-x1 was resolved before the cut");
+    assert_eq!(repair_x1["verifications"].as_array().unwrap().len(), 1);
+    let repair_x2 = cut
+        .bundles
+        .iter()
+        .find(|b| attempt_id(b) == "repair-x2")
+        .expect("repair-x2 remains visible as a bundle");
+    assert!(
+        repair_x2["verifications"].as_array().unwrap().is_empty(),
+        "{repair_x2:?}"
+    );
+    assert!(
+        !cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("repair-x2") && m.contains("no recorded verification evidence")),
+        "{:?}",
+        cut.missing_conditions
+    );
+}
