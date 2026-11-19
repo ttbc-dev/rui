@@ -405,16 +405,39 @@ impl GraphStore {
             .collect()
     }
 
-    /// The edges a link's current revision emits: the emitted set at the
-    /// greatest stored `revision_seq`, minus retracted edges. A link
-    /// tombstone therefore reads as empty while its asserted revisions
-    /// stay retrievable through [`Self::edge_revisions`] — which relies
-    /// on normalize's rule that a link tombstone revision emits
-    /// `EdgeState::Retracted` edges for what it retracts.
+    /// The edges a link's current revision emits: the asserted edges whose
+    /// provenance `revision_seq` equals the current revision.
+    ///
+    /// The current revision is selected from the committed record ledger
+    /// (the greatest `revision_seq` for `source_id`), never from the
+    /// stored edge set. A current revision that emitted no edge — a
+    /// gap-covered endpoint or an unplaceable stored-only container, both
+    /// of which normalize records in the ledger but emits no edge for —
+    /// therefore reads as empty, never as the previous revision's edges.
+    /// A link tombstone likewise reads as empty while its asserted
+    /// revisions stay retrievable through [`Self::edge_revisions`], which
+    /// relies on normalize's rule that a link tombstone revision emits
+    /// `EdgeState::Retracted` edges for what it retracts. When the ledger
+    /// holds no row for `source_id` the current revision is unknown and
+    /// the read is empty.
     pub fn current_edges(&self, source_id: &str) -> Result<Vec<Edge>, RuiError> {
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));
+        let ledger = conn
+            .query_with_params(
+                "MATCH (r:Record {source_id: $sid}) RETURN r.revision_seq",
+                params.clone(),
+            )
+            .map_err(store_err)?;
+        let mut top: Option<u64> = None;
+        for row in &ledger.rows {
+            let seq = prop_u64(&row[0], "record.revision_seq")?;
+            top = Some(top.map_or(seq, |t| t.max(seq)));
+        }
+        let Some(top) = top else {
+            return Ok(Vec::new());
+        };
         let result = conn
             .query_with_params(
                 "MATCH ()-[e {source_id: $sid}]->() RETURN e.payload",
@@ -426,15 +449,10 @@ impl GraphStore {
             .iter()
             .map(|row| read_payload(&row[0]))
             .collect::<Result<_, _>>()?;
-        let top = edges
-            .iter()
-            .map(|e| e.provenance.identity.revision_seq)
-            .max();
         Ok(edges
             .into_iter()
             .filter(|e| {
-                Some(e.provenance.identity.revision_seq) == top
-                    && matches!(e.state, EdgeState::Asserted)
+                e.provenance.identity.revision_seq == top && matches!(e.state, EdgeState::Asserted)
             })
             .collect())
     }
@@ -555,16 +573,33 @@ fn check_source_identity(
 ///   edge row can never silently drop inside the transaction;
 /// - wire counts must fit the `i64` range the store carries.
 fn check_input_consistency(input: &CommitInput<'_>, stored: &[LedgerRow]) -> Result<(), RuiError> {
-    // First delivery wins here: a duplicated record whose twin disagrees
-    // is an integrity conflict caught by `check_conflicts` (exit 5), not
-    // a shape error this check should trip on first.
+    // Fold duplicate identities: an agreed pair keeps one representative
+    // for the provenance comparison below, while a disagreeing pair is
+    // deferred to `check_conflicts` so the exit class is the RM-7
+    // conflict (exit 5) regardless of record order and regardless of
+    // which duplicate the batch provenance happens to agree with. A
+    // single record whose digest/seq disagrees with provenance remains a
+    // schema error here.
     let mut recorded: HashMap<(&str, &str), &RecordRevision> = HashMap::new();
+    let mut deferred: HashSet<(&str, &str)> = HashSet::new();
     for r in input.records {
-        recorded
-            .entry((r.source_id.as_str(), r.revision.as_str()))
-            .or_insert(r);
+        let key = (r.source_id.as_str(), r.revision.as_str());
+        match recorded.entry(key) {
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let prev = *slot.get();
+                if prev.body_sha256 != r.body_sha256 || prev.revision_seq != r.revision_seq {
+                    deferred.insert(key);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(r);
+            }
+        }
     }
     let check_identity = |sid: &str, rev: &str, seq: u64, digest: &str| {
+        if deferred.contains(&(sid, rev)) {
+            return Ok(());
+        }
         let Some(record) = recorded.get(&(sid, rev)) else {
             return Err(RuiError::schema(format!(
                 "record ledger misses {sid}@{rev} emitted in the batch"
