@@ -553,11 +553,13 @@ fn large_store_unrelated_link_revisions_do_not_starve_history() {
         edges: Vec::new(),
         coverage: Vec::new(),
     };
+    let mut ss = state.clone();
+    ss.record_count = records.len() as u64;
     store
         .commit(&CommitInput {
             batch: &batch,
             records: &records,
-            source_state: &state,
+            source_state: &ss,
         })
         .unwrap();
     drop(store);

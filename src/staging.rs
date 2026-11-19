@@ -5,12 +5,9 @@
 //! `tmp/` before their digest-verified rename into `objects/`.
 //!
 //! The writer never deletes implicitly — `cleanup()` is the caller's
-//! explicit choice, so a failure path can equally well keep the
-//! directory for diagnosis. The merged s0 spec discards staging on
-//! success *and* failure (orphans are swept at the next P1); issue
-//! #16's acceptance criteria instead ask for preserve-on-failure. The
-//! divergence is flagged on the issue and PR for a human decision —
-//! the mechanism here supports either policy.
+//! explicit choice. The sync engine removes staging on success and
+//! preserves it on failure for diagnosis (issue #16 AC); the next
+//! sync's P1 sweep reclaims either leftover like a crash orphan.
 
 use crate::output::RuiError;
 use std::fs;
@@ -131,9 +128,8 @@ impl StagingDir {
     }
 
     /// Delete the whole staging directory. The caller decides when to
-    /// call this — see the module docs for the success-vs-failure
-    /// policy question (s0 spec discards; issue #16 AC asks to
-    /// preserve on failure).
+    /// call this — the sync engine cleans up on success and keeps the
+    /// directory for diagnosis on failure (issue #16 AC).
     pub fn cleanup(self) -> Result<(), RuiError> {
         fs::remove_dir_all(&self.dir).map_err(|e| store_err("remove", &self.dir, e))
     }
@@ -196,6 +192,24 @@ mod tests {
         let _staging = StagingDir::create(&root, &id).unwrap();
         let err = StagingDir::create(&root, &id).unwrap_err();
         assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn create_maps_a_non_directory_root_to_a_store_error() {
+        // The staging phase's own mapping: a root that cannot hold a
+        // child directory is a store fault (exit 4), and the message
+        // names the directory create failed on.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        fs::write(&root, b"not a directory").unwrap();
+        let id = SyncId::generate();
+        let err = StagingDir::create(&root, &id).unwrap_err();
+        assert_eq!(err.exit_class(), crate::output::ExitClass::Store);
+        assert_eq!(err.exit_code(), 4);
+        let message = err.message();
+        assert!(message.contains("failed to create"), "{message}");
+        assert!(message.contains("staging"), "{message}");
+        assert!(message.contains(id.as_str()), "{message}");
     }
 
     #[test]

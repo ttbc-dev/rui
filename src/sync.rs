@@ -1495,7 +1495,7 @@ use crate::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceSt
 use crate::home::Home;
 use crate::limits::{ARTIFACT_MAX_BYTES, Limits};
 use crate::lock::{HomeLock, LockMode};
-use crate::objects::store_artifact;
+use crate::objects::{object_verified, store_artifact};
 use crate::output::RuiError;
 use crate::protocol::{ArtifactRequest, ErrorCode, ExportRequest, ProtocolVersion};
 use crate::source::{EvidenceSource, SourceError, classify_validation};
@@ -1527,10 +1527,11 @@ pub struct SyncReport {
     pub nodes: u64,
     pub edges: u64,
     pub coverage: u64,
-    /// `true` when the export delivered nothing the store does not
-    /// already hold — no record revisions and no new coverage rows.
-    /// The idempotent re-sync case (RM-21): a delta re-declaring an
-    /// identical gap merges idempotently and still reports unchanged.
+    /// `true` when the sync publishes nothing the store does not
+    /// already hold — every delivered record revision, node, edge and
+    /// coverage row was already committed and no artifact bytes were
+    /// fetched. The idempotent re-sync case (RM-21): re-delivering
+    /// held content merges idempotently and still reports unchanged.
     pub unchanged: bool,
 }
 
@@ -1618,14 +1619,15 @@ fn sync_inner(
         return Err(e);
     }
 
-    // The merged s0 spec discards staging on failure as well as success —
-    // a later P1 sweep is the fallback if removal itself fails. (Issue
-    // #16's preserve-on-failure criterion diverges from the spec and is
-    // flagged for a human decision on its PR.)
+    // Failure paths keep their staging for diagnosis (issue #16 AC):
+    // the dir is unsearched scratch, and the next sync's P1 sweep
+    // reclaims it like a crash orphan — the same bound either way.
     let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at, started);
-    // Cleanup failure is non-fatal: an orphaned dir is reclaimed by the
-    // next sync's P1 sweep, so the report/error stands.
-    let _ = staging.cleanup();
+    if result.is_ok() {
+        // Cleanup failure is non-fatal: an orphaned dir is reclaimed by
+        // the next sync's P1 sweep, so the report stands.
+        let _ = staging.cleanup();
+    }
     result
 }
 
@@ -1788,6 +1790,12 @@ fn run_sync_body(
         if descriptor.availability != protocol::Availability::Available {
             continue;
         }
+        // Content addressing makes the write idempotent: an object
+        // already stored under this digest verifies in place and is
+        // not re-fetched (source-contract artifact contract).
+        if object_verified(&objects_root, &descriptor.sha256)? {
+            continue;
+        }
         deadline("fetch-artifacts")?;
         if let Some(CrashPoint::DuringArtifacts(n)) = crash_at
             && artifact_count as usize == n
@@ -1830,12 +1838,6 @@ fn run_sync_body(
     })
     .map_err(map_normalize_error)?;
     deadline("normalize")?;
-    // `unchanged` means the export delivered nothing the store does not
-    // already hold. A delta re-declaring an identical gap produces an
-    // identical coverage row that merges idempotently — count only
-    // genuinely new coverage, read pre-commit.
-    let stored_coverage = store.coverage()?;
-    let new_coverage = batch.coverage.iter().any(|c| !stored_coverage.contains(c));
     let records = record_revisions(&pages).map_err(|e| classify_validation(&e))?;
 
     // ---- P5: commit -------------------------------------------------------
@@ -1869,6 +1871,10 @@ fn run_sync_body(
         records: &records,
         source_state: &source_state,
     };
+    // `unchanged` means the commit publishes nothing the store does not
+    // already hold — every record revision, node, edge and coverage row
+    // was committed before, and P3 fetched no new artifact bytes.
+    let content_unchanged = store.holds_all(&input)?;
     commit_batch(&mut store, &input, crash_at)?;
     if let Some(CrashPoint::AfterCommit) = crash_at {
         panic!("sync crash injection after the P5 commit");
@@ -1888,7 +1894,7 @@ fn run_sync_body(
         nodes: batch.nodes.len() as u64,
         edges: batch.edges.len() as u64,
         coverage: batch.coverage.len() as u64,
-        unchanged: record_count == 0 && !new_coverage,
+        unchanged: content_unchanged && artifact_count == 0,
     })
 }
 

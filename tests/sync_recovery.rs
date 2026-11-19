@@ -227,6 +227,53 @@ fn resync_over_same_checkpoint_reports_unchanged() {
 }
 
 #[test]
+fn redelivering_committed_content_is_unchanged_and_refetches_nothing() {
+    let (_dir, home) = init_home();
+    let mut first = populated_source();
+    run(&home, &mut first).unwrap();
+
+    // A delta re-delivering page-01's records, links, gaps and artifact
+    // descriptors verbatim: every endpoint resolves against retained
+    // history exactly as in the original export, so the whole batch is
+    // already held.
+    let page01: serde_json::Value =
+        serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+    let mut result = page01["envelope"]["result"].clone();
+    // The source re-emits the retained window under fresh change
+    // sequences: identical bodies, so every record is already held.
+    // Shifting every change_seq by the same offset preserves the
+    // page's required ordering.
+    for coll in ["entities", "links"] {
+        for rec in result[coll].as_array_mut().unwrap() {
+            let seq = rec["change_seq"].as_u64().unwrap();
+            rec["change_seq"] = serde_json::json!(seq + 40);
+        }
+    }
+    let mut second = FixtureSource::new();
+    second.push_export_doc(delta_doc(
+        "checkpoint-populated",
+        "checkpoint-replay",
+        60,
+        move |page| {
+            page["entities"] = result["entities"].clone();
+            page["links"] = result["links"].clone();
+            page["gaps"] = result["gaps"].clone();
+            page["artifacts"] = result["artifacts"].clone();
+        },
+    ));
+    let report = run(&home, &mut second).unwrap();
+    assert!(report.records > 0, "the delta re-delivers held records");
+    assert_eq!(
+        report.artifacts, 0,
+        "stored objects verify in place — content addressing skips the fetch"
+    );
+    assert!(
+        report.unchanged,
+        "RM-21: redelivery of already-held content reports unchanged"
+    );
+}
+
+#[test]
 fn delta_endpoints_resolve_against_stored_history() {
     let (_dir, home) = init_home();
     let mut source = populated_source();
@@ -279,8 +326,19 @@ fn mid_sequence_source_error_publishes_nothing() {
     assert_eq!(err.exit_class(), ExitClass::Source);
     assert_eq!(err.exit_code(), 3);
     assert!(state(&home).is_none(), "nothing published");
-    assert!(staging_entries(&home).is_empty(), "staging discarded");
+    // Issue #16 AC: a handled failure keeps its staging for diagnosis —
+    // the failed export's raw pages are the only copy (receipts only
+    // promote on a completed sequence). The next sync's P1 sweep
+    // reclaims it like a crash orphan.
+    assert_eq!(staging_entries(&home).len(), 1, "failed staging kept");
     assert!(receipt_dirs(&home).is_empty(), "no promoted receipts");
+
+    let mut retry = populated_source();
+    run(&home, &mut retry).unwrap();
+    assert!(
+        staging_entries(&home).is_empty(),
+        "next sync's P1 swept the failed staging"
+    );
 }
 
 #[test]
@@ -686,10 +744,11 @@ fn sync_deadline_is_a_limit_not_a_timeout() {
 }
 
 #[test]
-fn a_staging_write_fault_is_a_store_error() {
-    // RM-14: filesystem faults classify as store errors (exit 4). A
-    // regular file standing where `staging/` should be fails every uid,
-    // root included — no permission bits involved.
+fn a_malformed_staging_entry_is_a_store_error_before_sync() {
+    // RM-14 plus the P0 layout rule: a regular file standing where
+    // `staging/` should be makes home.validate() reject the home as
+    // malformed, before the lock, staging or store phases run. Fails
+    // every uid, root included — no permission bits involved.
     let (_dir, home) = init_home();
     fs::remove_dir_all(home.path().join("staging")).unwrap();
     fs::write(home.path().join("staging"), b"not a directory").unwrap();
@@ -697,27 +756,87 @@ fn a_staging_write_fault_is_a_store_error() {
     let err = run(&home, &mut source).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
     assert_eq!(err.exit_code(), 4);
+    // The message names the offending layout entry, distinguishing the
+    // P0 layout rejection from a staging-phase create/write failure.
+    assert!(
+        err.message().contains("not a directory"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("staging"), "{}", err.message());
+    // P0 ran before anything published: the graph layout is still valid,
+    // so the known-absent state is observable (None, not unknown).
+    assert!(state(&home).is_none(), "malformed home published nothing");
 }
 
 #[test]
-fn a_store_open_fault_is_a_store_error() {
-    // RM-14 at the store boundary: the store engine failing to open
-    // fails the sync — exit 4 and the prior published state is intact.
+fn a_malformed_graph_entry_is_a_store_error_before_sync() {
+    // RM-14 plus the P0 layout rule: `graph/` replaced by a regular
+    // file is rejected by home.validate() as malformed, before
+    // GraphStore::open runs.
     let (_dir, home) = init_home();
     let mut source = populated_source();
     run(&home, &mut source).unwrap();
 
-    // A corrupt store: graph/ replaced by a regular file — the open
-    // fails as a store error and nothing about the checkpoint moves.
     fs::remove_dir_all(home.path().join("graph")).unwrap();
     fs::write(home.path().join("graph"), b"not a store").unwrap();
     let mut delta = FixtureSource::new();
     delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
     let err = run(&home, &mut delta).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
-    // The failed commit attempt cannot move the checkpoint; the home is
-    // corrupted, so verify via a fresh graph instead: the error itself
-    // is the store-class assertion.
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("not a directory"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("graph"), "{}", err.message());
+    // No state assertion: the corrupted home's graph is unreadable, so
+    // the published state is unknown, not known-empty.
+}
+
+#[cfg(unix)]
+#[test]
+fn a_receipt_promotion_io_failure_is_a_store_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // RM-14: receipts/ read-only makes the P2 promote_pages rename
+    // fail — a store error (exit 4), staging retained for diagnosis,
+    // nothing published.
+    let (_dir, home) = init_home();
+    let receipts = home.path().join("receipts");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(
+        !staging_entries(&home).is_empty(),
+        "failed-sync staging is kept for diagnosis"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_artifact_rename_io_failure_is_a_store_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // RM-14: objects/sha256 read-only makes the P3 artifact rename fail
+    // after a successful fetch and digest verification — a store error,
+    // nothing published, staging retained.
+    let (_dir, home) = init_home();
+    let objects = home.path().join("objects").join("sha256");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(
+        !staging_entries(&home).is_empty(),
+        "failed-sync staging is kept for diagnosis"
+    );
 }
 
 #[test]
