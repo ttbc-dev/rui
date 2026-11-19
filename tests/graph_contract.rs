@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rui::graph::{CommitInput, GraphStore, RecordRevision, SourceState};
-use rui::model::{EvidenceBatch, Revision, SourceId};
+use rui::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceState};
+use rui::model::{EdgeKind, EvidenceBatch, Revision, SourceId};
 use rui::output::ExitClass;
 use rui::protocol::{self, ExportPage};
 use rui::sync::{WireBatch, normalize};
@@ -418,6 +418,7 @@ fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
         store
             .current_edges("link-round-repair-c")
             .unwrap()
+            .0
             .is_empty(),
         "a retracted current revision emits no current edges"
     );
@@ -426,6 +427,107 @@ fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
             .edge_revisions("link-round-repair-c", "r1")
             .unwrap()
             .contains(e1)
+    );
+}
+
+#[test]
+fn link_tombstone_without_edges_retracts_earlier_assertions() {
+    // A tombstone revision that emits no edge (e.g. a gap-covered
+    // endpoint or a withheld binding) still retracts the bindings its
+    // asserted revisions emitted: asserted/current reads key on the
+    // record's latest ledger revision, not the greatest edge revision.
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let mut store = open(&dir);
+    commit(
+        &mut store,
+        &batch,
+        &records,
+        &source_state("checkpoint-populated", "sync-1"),
+    )
+    .unwrap();
+
+    // binding-check-a r1 emitted asserted VALIDATES edges.
+    let (before, _) = store.asserted_edges(EdgeKind::Validates).unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|e| e.provenance.identity.source_id.as_str() == "binding-check-a")
+    );
+
+    // r2 is a tombstone that emitted nothing: the batch carries no edge
+    // revision for it — only the ledger row.
+    let asserted = records
+        .iter()
+        .find(|r| r.source_id == "binding-check-a")
+        .unwrap();
+    let tombstone_records = vec![RecordRevision {
+        source_id: asserted.source_id.clone(),
+        revision: "r2".to_string(),
+        revision_seq: 2,
+        body_sha256: asserted.body_sha256.clone(),
+        link: Some(RecordLink {
+            tombstone: true,
+            ..asserted.link.clone().unwrap()
+        }),
+    }];
+    let tombstone_batch = EvidenceBatch {
+        installation: batch.installation.clone(),
+        epoch: batch.epoch.clone(),
+        snapshot_seq: 41,
+        nodes: vec![],
+        edges: vec![],
+        coverage: vec![],
+    };
+    commit(
+        &mut store,
+        &tombstone_batch,
+        &tombstone_records,
+        &source_state("checkpoint-2", "sync-2"),
+    )
+    .unwrap();
+
+    let (after, _) = store.asserted_edges(EdgeKind::Validates).unwrap();
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.provenance.identity.source_id.as_str() == "binding-check-a")
+    );
+    assert!(store.current_edges("binding-check-a").unwrap().0.is_empty());
+    // History is kept: the r1 edge revision is still retrievable.
+    assert!(
+        !store
+            .edge_revisions("binding-check-a", "r1")
+            .unwrap()
+            .is_empty()
+    );
+
+    // A later re-asserted revision that emits no edge — the binding
+    // rechecked against a head it no longer matches, for example — must
+    // not resurrect the stale r1 edge either.
+    let reassert_records = vec![RecordRevision {
+        revision: "r3".to_string(),
+        revision_seq: 3,
+        link: Some(RecordLink {
+            tombstone: false,
+            ..asserted.link.clone().unwrap()
+        }),
+        ..asserted.clone()
+    }];
+    let mut reassert_batch = tombstone_batch.clone();
+    reassert_batch.snapshot_seq = 42;
+    commit(
+        &mut store,
+        &reassert_batch,
+        &reassert_records,
+        &source_state("checkpoint-3", "sync-3"),
+    )
+    .unwrap();
+    let (still, _) = store.asserted_edges(EdgeKind::Validates).unwrap();
+    assert!(
+        !still
+            .iter()
+            .any(|e| e.provenance.identity.source_id.as_str() == "binding-check-a")
     );
 }
 

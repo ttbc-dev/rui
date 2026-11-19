@@ -98,6 +98,17 @@ pub fn no_index_report() -> HistoryReport {
 /// Answer `history` against the committed index. Read-only: the caller
 /// opens the store read-only; this function only issues reads.
 pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryReport, RuiError> {
+    history_bounded(store, query, MAX_ROWS_SCANNED)
+}
+
+/// `history` with an explicit scan cap — the bounded-scan contract under
+/// test. Production callers always use [`history`] / [`MAX_ROWS_SCANNED`].
+#[doc(hidden)]
+pub fn history_bounded(
+    store: &GraphStore,
+    query: &HistoryQuery<'_>,
+    max_rows: u64,
+) -> Result<HistoryReport, RuiError> {
     let mut inspected: u64 = 0;
     let mut missing: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -172,13 +183,15 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         .iter()
         .map(|n| n.provenance.identity.source_id.as_str())
         .collect();
-    let addresses = store.asserted_edges(EdgeKind::Addresses)?;
-    inspected = inspected.saturating_add(addresses.len() as u64);
+    let (addresses, ledger_rows) = store.asserted_edges(EdgeKind::Addresses)?;
+    inspected = inspected
+        .saturating_add(addresses.len() as u64)
+        .saturating_add(ledger_rows);
 
-    // ADDRESSES edges pointing at a matched finding, latest link revision
-    // each (asserted_edges already selected max revision per link record).
-    // One attempt per remediation record; several edges could bind the
-    // same attempt, so dedupe by attempt source_id.
+    // ADDRESSES edges pointing at a matched finding; asserted_edges
+    // already kept only the edges of each link record's latest ledger
+    // revision. One attempt per remediation record; several edges could
+    // bind the same attempt, so dedupe by attempt source_id.
     let mut attempt_sids: Vec<String> = Vec::new();
     let mut binding_for: HashMap<String, Edge> = HashMap::new();
     for edge in &addresses {
@@ -197,17 +210,18 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         if binding_for.insert(sid.clone(), edge.clone()).is_none() {
             attempt_sids.push(sid);
         }
-        if inspected >= MAX_ROWS_SCANNED {
+        if inspected >= max_rows {
             truncated = true;
             break;
         }
     }
 
     // ---- verification evidence per attempt ------------------------------
-    let validates = store.asserted_edges(EdgeKind::Validates)?;
+    let (validates, ledger_rows) = store.asserted_edges(EdgeKind::Validates)?;
     let binding_links = store.link_rows(VERIFICATION_BINDING_RELATION)?;
     inspected = inspected
         .saturating_add(validates.len() as u64)
+        .saturating_add(ledger_rows)
         .saturating_add(binding_links.len() as u64);
 
     // Index each VALIDATES edge by the attempt record it ends at — once.
@@ -216,7 +230,7 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
     let mut validates_for: HashMap<String, Vec<&Edge>> = HashMap::new();
     let mut binding_scan_incomplete = false;
     for edge in &validates {
-        if inspected >= MAX_ROWS_SCANNED {
+        if inspected >= max_rows {
             truncated = true;
             binding_scan_incomplete = true;
             break;
@@ -265,11 +279,14 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
     }
 
     let mut bundles: Vec<AttemptBundle> = Vec::new();
+    let total_attempts = attempt_sids.len();
+    let mut evaluated = 0usize;
     for sid in attempt_sids {
-        if inspected >= MAX_ROWS_SCANNED {
+        if inspected >= max_rows {
             truncated = true;
             break;
         }
+        evaluated += 1;
         // The attempt's current revision; a retracted attempt is a
         // tombstone and disappears from current reads.
         let Some(attempt) = store.current_node(&sid)? else {
@@ -308,7 +325,7 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
                     edge.id
                 )),
             }
-            if inspected >= MAX_ROWS_SCANNED {
+            if inspected >= max_rows {
                 truncated = true;
                 binding_scan_incomplete = true;
                 break;
@@ -400,7 +417,16 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         };
         key(a).cmp(&key(b))
     });
-    let limit = query.limit.max(1);
+    // Attempts the scan cap cut off are honest missing evidence — they are
+    // not "dropped by limit" but they must not look answered either.
+    if evaluated < total_attempts {
+        missing.push(format!(
+            "scan limit reached before {} attempt(s) were evaluated",
+            total_attempts - evaluated
+        ));
+    }
+
+    let limit = query.limit.clamp(1, MAX_BUNDLES);
     let dropped = bundles.len().saturating_sub(limit) as u64;
     if dropped > 0 {
         truncated = true;
@@ -479,7 +505,17 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
     }
 
     let status = if bundles.is_empty() {
-        missing.push("no repair attempts are recorded for this finding".to_string());
+        if total_attempts == 0 {
+            missing.push("no repair attempts are recorded for this finding".to_string());
+        } else if !truncated {
+            // Attempts exist in the ledger but none has a current
+            // revision — retracted, not absent.
+            missing.push(format!(
+                "{total_attempts} recorded attempt(s) have no current revision"
+            ));
+        }
+        // A scan-truncated empty result is already explained by the
+        // scan-limit missing above; never claim the attempts absent.
         AnswerStatus::Incomplete
     } else if truncated || !missing.is_empty() {
         AnswerStatus::Incomplete

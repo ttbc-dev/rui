@@ -457,41 +457,51 @@ impl GraphStore {
     }
 
     /// The edges a link's current revision emits: the emitted set at the
-    /// greatest stored `revision_seq`, minus retracted edges. A link
-    /// tombstone therefore reads as empty — either through the
-    /// `EdgeState::Retracted` edges normalize emits for it, or through the
-    /// ledger's tombstone flag when the tombstone emitted none — while
-    /// its asserted revisions stay retrievable through
-    /// [`Self::edge_revisions`].
-    pub fn current_edges(&self, source_id: &str) -> Result<Vec<Edge>, RuiError> {
-        if self.retracted_link_ids()?.contains(source_id) {
-            return Ok(Vec::new());
-        }
+    /// record's latest ledger `revision_seq`, minus retracted edges. A
+    /// link tombstone therefore reads as empty — either through the
+    /// `EdgeState::Retracted` edges normalize emits for it, or through
+    /// the ledger's latest sequence when the tombstone emitted none —
+    /// while its asserted revisions stay retrievable through
+    /// [`Self::edge_revisions`]. The second tuple element counts ledger
+    /// rows scanned.
+    pub fn current_edges(&self, source_id: &str) -> Result<(Vec<Edge>, u64), RuiError> {
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));
+        let ledger = conn
+            .query_with_params(
+                "MATCH (r:Record {role: \"link\", source_id: $sid}) \
+                 RETURN r.revision_seq",
+                params.clone(),
+            )
+            .map_err(store_err)?;
+        let scanned = ledger.rows.len() as u64;
+        let top = ledger
+            .rows
+            .iter()
+            .map(|row| prop_u64(&row[0], "record.revision_seq"))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max();
+        let Some(top) = top else {
+            return Ok((Vec::new(), scanned));
+        };
         let result = conn
             .query_with_params(
                 "MATCH ()-[e {source_id: $sid}]->() RETURN e.payload",
                 params,
             )
             .map_err(store_err)?;
-        let edges: Vec<Edge> = result
-            .rows
-            .iter()
-            .map(|row| read_payload(&row[0]))
-            .collect::<Result<_, _>>()?;
-        let top = edges
-            .iter()
-            .map(|e| e.provenance.identity.revision_seq)
-            .max();
-        Ok(edges
-            .into_iter()
-            .filter(|e| {
-                Some(e.provenance.identity.revision_seq) == top
-                    && matches!(e.state, EdgeState::Asserted)
-            })
-            .collect())
+        let mut edges = Vec::new();
+        for row in &result.rows {
+            let edge: Edge = read_payload(&row[0])?;
+            if edge.provenance.identity.revision_seq == top
+                && matches!(edge.state, EdgeState::Asserted)
+            {
+                edges.push(edge);
+            }
+        }
+        Ok((edges, scanned))
     }
 
     /// All committed coverage rows.
@@ -564,28 +574,30 @@ impl GraphStore {
         Ok(nodes)
     }
 
-    /// All asserted edges of one kind: the max-`revision_seq` payload per
-    /// edge source record (one link revision can emit several edges of
-    /// the same kind — they share the record id, so all are kept),
-    /// filtered to [`EdgeState::Asserted`]. A link record whose latest
-    /// ledger revision is a tombstone asserts nothing — this also covers
-    /// tombstone revisions that emitted no `Retracted` edge (e.g. a
-    /// gap-covered endpoint). Edges bind the endpoint revision vertices
-    /// they were written against; use [`Self::node_at`] to resolve them.
-    pub fn asserted_edges(&self, kind: EdgeKind) -> Result<Vec<Edge>, RuiError> {
-        let retracted = self.retracted_link_ids()?;
+    /// All asserted edges of one kind: the edges each link record's
+    /// *latest ledger revision* emitted (one link revision can emit
+    /// several edges of the same kind — they share the record id and
+    /// revision, so all are kept), filtered to [`EdgeState::Asserted`].
+    /// An older revision's edge is dropped when a newer revision exists
+    /// — whether the newer revision is an assert, a tombstone that
+    /// emitted `Retracted` edges, or a revision that emitted none (a
+    /// gap-covered endpoint or a withheld binding): only the current
+    /// revision asserts. Edges bind the endpoint revision vertices they
+    /// were written against; use [`Self::node_at`] to resolve them. The
+    /// second tuple element counts ledger rows scanned.
+    pub fn asserted_edges(&self, kind: EdgeKind) -> Result<(Vec<Edge>, u64), RuiError> {
         let mut conn = self.connect()?;
-        let cypher = format!(
-            "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq",
-            rel_type(kind)
-        );
-        let result = conn.query(&cypher).map_err(store_err)?;
-        // Latest revision per emitting link record: a newer link revision
-        // replaces the edge set of the older one entirely.
+        // The record's current revision decides its edge set — not the
+        // greatest edge revision, which would keep a stale asserted edge
+        // alive when a newer revision emitted none.
+        let ledger = conn
+            .query("MATCH (r:Record {role: \"link\"}) RETURN r.source_id, r.revision_seq")
+            .map_err(store_err)?;
+        let scanned = ledger.rows.len() as u64;
         let mut latest: HashMap<String, u64> = HashMap::new();
-        for row in &result.rows {
-            let sid = prop_str(&row[1], "edge.source_id")?;
-            let seq = prop_u64(&row[2], "edge.revision_seq")?;
+        for row in &ledger.rows {
+            let sid = prop_str(&row[0], "record.source_id")?;
+            let seq = prop_u64(&row[1], "record.revision_seq")?;
             latest
                 .entry(sid)
                 .and_modify(|e| {
@@ -595,11 +607,16 @@ impl GraphStore {
                 })
                 .or_insert(seq);
         }
+        let cypher = format!(
+            "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq",
+            rel_type(kind)
+        );
+        let result = conn.query(&cypher).map_err(store_err)?;
         let mut edges = Vec::new();
         for row in &result.rows {
             let sid = prop_str(&row[1], "edge.source_id")?;
             let seq = prop_u64(&row[2], "edge.revision_seq")?;
-            if latest.get(sid.as_str()) != Some(&seq) || retracted.contains(sid.as_str()) {
+            if latest.get(sid.as_str()) != Some(&seq) {
                 continue;
             }
             let edge: Edge = read_payload(&row[0])?;
@@ -615,7 +632,7 @@ impl GraphStore {
                 .cmp(pb.source_id.as_str())
                 .then(a.id.as_str().cmp(b.id.as_str()))
         });
-        Ok(edges)
+        Ok((edges, scanned))
     }
 
     /// The node revision stored at a specific vertex id — edges carry
@@ -675,41 +692,6 @@ impl GraphStore {
                 })
             })
             .collect()
-    }
-
-    /// Link record ids whose latest ledger revision is a tombstone: the
-    /// record retracted its relation, so none of its revisions' edges
-    /// are asserted — even revisions a tombstone could not retract
-    /// explicitly because it emitted no `Retracted` edge.
-    fn retracted_link_ids(&self) -> Result<HashSet<String>, RuiError> {
-        let mut conn = self.connect()?;
-        let result = conn
-            .query(
-                "MATCH (r:Record {role: \"link\"}) \
-                 RETURN r.source_id, r.revision_seq, r.tombstone",
-            )
-            .map_err(store_err)?;
-        let mut latest: HashMap<String, (u64, bool)> = HashMap::new();
-        for row in &result.rows {
-            let sid = prop_str(&row[0], "record.source_id")?;
-            let seq = prop_u64(&row[1], "record.revision_seq")?;
-            let tombstone = matches!(row.get(2), Some(Value::Bool(true)));
-            match latest.entry(sid) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if seq > e.get().0 {
-                        e.insert((seq, tombstone));
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert((seq, tombstone));
-                }
-            }
-        }
-        Ok(latest
-            .into_iter()
-            .filter(|(_, (_, tombstone))| *tombstone)
-            .map(|(sid, _)| sid)
-            .collect())
     }
 
     fn connect(&self) -> Result<Connection, RuiError> {

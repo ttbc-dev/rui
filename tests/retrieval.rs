@@ -339,7 +339,58 @@ fn retracted_declaration_is_never_reported_unbound() {
         "{:?}",
         report.missing_conditions
     );
+    // The tombstone's unplaceable coverage is scoped at the retracting
+    // revision (binding-check-y1@r2) — a revision this answer does not
+    // use — so it must not surface as a missing condition either.
+    assert!(
+        !report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("binding-check-y1")),
+        "{:?}",
+        report.missing_conditions
+    );
     assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn scan_limit_downgrades_rather_than_claiming_completeness() {
+    // The bounded-scan contract: cutting the row budget mid-evaluation
+    // leaves an honest partial answer — truncated, Incomplete, and a
+    // missing condition naming what was not evaluated. It must never
+    // fabricate "no repair attempts are recorded".
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let store = reader(&home);
+    let full = report(&home, "rule-ledger-flaky");
+    assert!(full.rows_inspected > 0);
+
+    // Cut before the attempt loop finishes: nothing evaluated, but the
+    // attempts are recorded — the answer must not claim their absence.
+    let cut = query::history_bounded(
+        &store,
+        &HistoryQuery {
+            finding: "rule-ledger-flaky",
+            limit: query::DEFAULT_BUNDLES,
+        },
+        full.rows_inspected - 15,
+    )
+    .unwrap();
+    assert!(cut.truncated);
+    assert_eq!(cut.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached before")),
+        "{:?}",
+        cut.missing_conditions
+    );
+    assert!(
+        !cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("no repair attempts")),
+        "{:?}",
+        cut.missing_conditions
+    );
 }
 
 #[test]

@@ -1981,7 +1981,7 @@ fn record_revisions(pages: &[ExportPage]) -> Result<Vec<RecordRevision>, Validat
                     relation: serde_json::to_value(relation)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_string))
-                        .expect("vocabulary enums serialize to a snake_case string"),
+                        .ok_or(ValidationError::InvalidField)?,
                     from_source_id: from.source_id,
                     from_revision: from.revision,
                     to_source_id: to.source_id,
