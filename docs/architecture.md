@@ -95,10 +95,11 @@ child runs: captured stdout may not exceed `export_json_bytes` and the
 artifact output may not exceed the 8 MiB contractual cap — a breach is
 a bound violation (exit 2) regardless of the child's exit state. A
 stderr breach kills the child to bound the disk — the call is then
-classified by the normal decode-first rules (a complete decodable
-envelope stays authoritative; a killed producer that left undecodable
-partial output on a non-zero exit is a source failure, exit 3); stderr
-content itself never decides the answer. After exit, stdout is read under
+classified by the decode-first rules defined in
+`docs/source-contract.md` (a complete decodable envelope stays
+authoritative; a killed producer that left undecodable partial output
+on a non-zero exit is a source failure, exit 3); stderr content itself
+never decides the answer. After exit, stdout is read under
 the same cap before any parse, so a bound violation is reported rather
 than truncated into a decode.
 
@@ -207,7 +208,7 @@ one JSON document, errors are never converted into empty success).
 | RM-2 | P2 | Source error or call timeout on any page | Exit 3 `source`; stderr names the failed request | Nothing published; staging discarded | Re-runs `sync`; export restarts from the stored checkpoint |
 | RM-3 | P2 | `snapshot_expired` mid-sequence | Staged pages discarded; one transparent restart inside the same invocation (`--after` the stored checkpoint, or a tokenless initial export when none exists; same budgets). A second expiry: exit 3 with reason `snapshot_expired` | Nothing published; staging discarded on failure | Re-runs `sync` |
 | RM-4 | P2 | `checkpoint_expired`, `installation_mismatch`, or `epoch_mismatch` | Exit 5 `conflict`; stderr states the identity/epoch conflict and that a separate home is required (plan §5: no auto-reset) | Nothing published | Human provisions a new home and runs a first sync there |
-| RM-5 | P2 | Wire/schema violation: malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging discarded | Source/fixture must be fixed; retry reproduces |
+| RM-5 | P2 | Wire/schema violation on a completed call (a non-zero exit with undecodable output is RM-2 instead): malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging discarded | Source/fixture must be fixed; retry reproduces |
 | RM-6 | P2 | Record `body_sha256` does not match `body_json` bytes | Exit 5 `conflict` | Nothing published | Source data is corrupt or hostile; do not retry blindly |
 | RM-7 | P4 | Revision conflict: same `(source_id, revision_seq)` with two revisions, or same identity with a different digest | Exit 5 `conflict` | Nothing published | Producer error; report upstream |
 | RM-8 | P4 | Normalize failure: endpoint resolves in neither the staged batch nor retained history and no gap declares it (`DanglingEndpoint`), endpoint resolves to a non-node (`NonNodeEndpoint`), or endpoint kind violates the closed edge table (`WrongKindEndpoint`) | Exit 2 `schema` — a malformed export | Nothing published | Source must emit the missing record or a declared gap |
@@ -225,7 +226,7 @@ one JSON document, errors are never converted into empty success).
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
 | RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging discarded | Source/fixture must be fixed |
-| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the normal decode-first rules — a complete decodable envelope stays authoritative; undecodable partial output on a non-zero exit is a source failure (exit 3). stderr content itself never decides the answer | Nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
+| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the decode-first rules — a complete decodable envelope stays authoritative (normal commit); undecodable partial output on a non-zero exit is a source failure (exit 3). stderr content itself never decides the answer | A decodable envelope commits normally; otherwise nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
 "passing" implementation cannot smuggle in duplicates, rebinding, or
@@ -238,10 +239,10 @@ a local work bound: a sync that outgrows it will outgrow it again on a
 bare retry, so it maps to `limit_exceeded` like the volume limits
 (RM-13). RM-22 is a contract violation (exit 2), not a transport
 failure, because the producer returned a terminally-malformed sequence
-rather than losing a call. And RM-23 is a local disk guard whose
-outcome lands on the source class (exit 3) — the guard kills the
-producer, so the observed non-zero exit and partial output classify
-exactly like a source fault.
+rather than losing a call. And RM-23 is a local disk guard: the guard
+kills the producer, so undecodable partial output on the non-zero exit
+classifies like a source fault (exit 3), while a complete decodable
+envelope stays authoritative.
 
 ## Checkpoint and cursor rules
 
@@ -257,7 +258,9 @@ exactly like a source fault.
 
 ## Limits
 
-Three kinds of bound appear here. **rui-configured limits** (plan §7) are
+Three kinds of bound appear here — the two below plus a hardcoded
+process-adapter guard described after the tables. **rui-configured
+limits** (plan §7) are
 typed, positive-validated values in `config.toml`; exceeding one is an
 explicit error (RM-13), never silent truncation published as a complete
 sync. **Contractual bounds** (proposal) are fixed by the wire contract —

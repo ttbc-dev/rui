@@ -169,11 +169,12 @@ to stdout. `answer.status` is one of:
 an answer always carries the committed checkpoint string it was
 computed from (`null` only when no sync has ever committed). `coverage`
 names the declared gaps in the committed evidence so partial history
-stays partial — its shape is per-scope: commands that never open the
-store (`init`, `source add`, `sync`) emit `"coverage": {}`, while
-answers that read the committed index (`history`, `recall`, `explain`,
-`status`) carry `"coverage": {"rows": [...]}` — a `sync` report
-summarizes them as a count inside its own bundle.
+stays partial — its shape is per-scope: envelopes that do not answer
+from the committed index (`init`, `source add`, `sync`) emit
+`"coverage": {}`, while answers that read the committed index
+(`history`, `recall`, `explain`, `status`) carry
+`"coverage": {"rows": [...]}` — a `sync` report carries its coverage
+as a count inside its own bundle.
 `missing_conditions` lists why a claim could not be made;
 `warnings` carries non-fatal notes (unresolvable artifacts, other
 records' gaps). A truncated answer reports `truncated: true` and
