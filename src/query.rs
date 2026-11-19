@@ -12,7 +12,8 @@
 
 use crate::graph::{GraphStore, LinkRow};
 use crate::model::{
-    Assertion, AssertionKind, Coverage, CoverageScope, Edge, EdgeKind, Node, NodeData, NodeKind,
+    Assertion, AssertionKind, Coverage, CoverageScope, Edge, EdgeKind, Locator, Node, NodeData,
+    NodeKind,
 };
 use crate::output::{AnswerStatus, RuiError};
 use crate::protocol::sha256;
@@ -1063,6 +1064,30 @@ pub fn recall_bounded(
     })
 }
 
+/// Resolve a citation locator against verified artifact bytes — the
+/// same rules the corpus invariant test pins: a JsonPointer must exist
+/// in the payload, a ByteRange must fit inside it.
+fn resolve_locator(locator: &Locator, bytes: &[u8]) -> Result<(), String> {
+    match locator {
+        Locator::JsonPointer(pointer) => {
+            let payload: serde_json::Value = serde_json::from_slice(bytes)
+                .map_err(|_| "payload is not valid JSON".to_string())?;
+            if payload.pointer(pointer).is_some() {
+                Ok(())
+            } else {
+                Err(format!("json pointer `{pointer}` does not resolve"))
+            }
+        }
+        Locator::ByteRange { start, end } => {
+            if start <= end && *end as usize <= bytes.len() {
+                Ok(())
+            } else {
+                Err(format!("byte range {start}..{end} exceeds the payload"))
+            }
+        }
+    }
+}
+
 /// Human-readable statement of one coverage row's impact.
 fn describe_coverage(cov: &Coverage) -> String {
     let scope = match &cov.scope {
@@ -1252,7 +1277,18 @@ pub fn explain_bounded(
             let path = objects_root.join(r.sha256.as_str());
             let mut detail = String::new();
             let resolution = match std::fs::read(&path) {
-                Ok(bytes) if sha256(&bytes) == r.sha256.as_str() => "resolvable",
+                Ok(bytes) if sha256(&bytes) == r.sha256.as_str() => {
+                    // Digest match proves the bytes — the locator must
+                    // still resolve inside them, or the citation points
+                    // at a fragment the artifact does not carry.
+                    match resolve_locator(&r.locator, &bytes) {
+                        Ok(()) => "resolvable",
+                        Err(why) => {
+                            detail = format!(" ({why})");
+                            "unresolvable"
+                        }
+                    }
+                }
                 Ok(_) => "tampered",
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
                 // One unreadable artifact is answer content, not a store
@@ -1314,8 +1350,25 @@ pub fn explain_bounded(
     // not threaten the present record's current view; they warn.
     for cov in &coverage {
         match &cov.scope {
-            CoverageScope::Revision { source_id, .. } if source_id.as_str() == query.record => {
-                missing.push(describe_coverage(cov));
+            CoverageScope::Revision {
+                source_id,
+                revision,
+            } if source_id.as_str() == query.record => {
+                // Only a gap that can hide evidence this answer uses is
+                // a missing condition: the presented `latest` revision,
+                // or a revision that never committed (possibly newer).
+                // A gap naming a committed older revision does not
+                // threaten the current view — warn like history does.
+                let committed_older = rows.iter().any(|r| {
+                    r.source_id == query.record
+                        && r.revision.as_str() == revision.as_str()
+                        && r.revision != latest.revision
+                });
+                if committed_older {
+                    warnings.push(describe_coverage(cov));
+                } else {
+                    missing.push(describe_coverage(cov));
+                }
             }
             CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
                 "artifact {artifact_id} not retrievable: {}",

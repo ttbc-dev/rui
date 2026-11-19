@@ -19,16 +19,16 @@
       "installation_id": "install-fixture",
       "links": [
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-check-x1\",\"revision\":\"r2\",\"revision_seq\":2,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-check-x1/r2\"}}],\"operation\":\"link_tombstone\",\"relation\":\"verification_tests_repair\",\"from\":{\"source_id\":\"check-x1\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-x1\",\"revision\":\"r1\"},\"reason\":\"Source withdrew the bound check.\"}\n",
-          "body_sha256": "abb0d711419ff469d3dfa9f3df0082030acd652ebc83acd8aff31a34a374c5eb",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-check-x1\",\"revision\":\"r2\",\"revision_seq\":2,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-check-x1/r2\"}}],\"operation\":\"link_tombstone\",\"relation\":\"verification_tests_repair\",\"from\":{\"source_id\":\"check-x1\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-x1\",\"revision\":\"r1\"},\"reason\":\"Source withdrew the bound check.\"}\n",
+          "body_sha256": "f5813e342204d0e741958788310817165f52ca45da3d34d840f00823665188a6",
           "change_seq": 70,
           "revision": "r2",
           "revision_seq": 2,
           "source_id": "binding-check-x1"
         },
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-check-y1\",\"revision\":\"r2\",\"revision_seq\":2,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-check-y1/r2\"}}],\"operation\":\"link_tombstone\",\"relation\":\"verification_tests_repair\",\"from\":{\"source_id\":\"check-y1\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-y1\",\"revision\":\"r1\"},\"reason\":\"Source withdrew the unconfirmed binding.\"}\n",
-          "body_sha256": "562a245bfad86526909e7b5c1c37b3e16ffb97d2465589f4178da233a6a3b9f5",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"binding-check-y1\",\"revision\":\"r2\",\"revision_seq\":2,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/binding-check-y1/r2\"}}],\"operation\":\"link_tombstone\",\"relation\":\"verification_tests_repair\",\"from\":{\"source_id\":\"check-y1\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"repair-y1\",\"revision\":\"r1\"},\"reason\":\"Source withdrew the unconfirmed binding.\"}\n",
+          "body_sha256": "79e5ee2176a7cf121c8d76b04380d15221862e83dc1327a158995420f66294d9",
           "change_seq": 70,
           "revision": "r2",
           "revision_seq": 2,

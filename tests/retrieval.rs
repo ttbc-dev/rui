@@ -1203,6 +1203,99 @@ fn explain_absent_artifact_is_distinguished() {
 }
 
 #[test]
+fn explain_locator_miss_is_unresolvable_not_resolvable() {
+    // Digest-verified bytes are not enough: a JsonPointer naming no
+    // fragment in the artifact must not report `resolvable`.
+    let mut value: Value = serde_json::from_slice(&doc("retrieval/explain.json")).unwrap();
+    let entities = value["envelope"]["result"]["entities"]
+        .as_array_mut()
+        .unwrap();
+    let rec = entities
+        .iter_mut()
+        .find(|e| e["source_id"] == "f-plain")
+        .unwrap();
+    let mut body: Value = serde_json::from_str(rec["body_json"].as_str().unwrap()).unwrap();
+    body["source_refs"][0]["locator"]["pointer"] = serde_json::json!("/no-such-fragment");
+    let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+    rec["body_json"] = serde_json::json!(body_json.clone());
+    rec["body_sha256"] = serde_json::json!(rui::protocol::sha256(body_json.as_bytes()));
+    let mut source = FixtureSource::new();
+    source.push_export_doc(serde_json::to_vec(&value).unwrap());
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let (_dir, home) = synced_home(&mut source);
+
+    let report = explain_report(&home, "f-plain");
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["artifacts"][0]["resolution"], "unresolvable");
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("unresolvable")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn explain_older_revision_gap_warns_but_uncommitted_revision_gaps() {
+    // A revision-scoped gap only threatens the answer when it can hide
+    // evidence the answer uses: `latest` itself or a revision that
+    // never committed. A gap on a committed older revision is a
+    // warning — the same in-scope rule history/recall apply.
+    let mut source = populated_source();
+    let (_dir, home) = synced_home(&mut source);
+
+    // Delta carrying two revision gaps on finding-a: r1 is committed
+    // (latest is r2); r9 never arrived.
+    let mut delta: Value =
+        serde_json::from_slice(&doc("retry/delta-after-checkpoint.json")).unwrap();
+    let result = &mut delta["envelope"]["result"];
+    result["entities"] = serde_json::json!([]);
+    result["links"] = serde_json::json!([]);
+    result["artifacts"] = serde_json::json!([]);
+    let gap = |rev: &str| {
+        serde_json::json!({
+            "code": "not_recorded",
+            "evidence_class": "body",
+            "reason": format!("revision {rev} withheld"),
+            "scope": {"kind": "revision", "record": {"source_id": "finding-a", "revision": rev}},
+        })
+    };
+    result["gaps"] = serde_json::json!([gap("r1"), gap("r9")]);
+    let mut delta_source = FixtureSource::new();
+    delta_source.push_export_doc(serde_json::to_vec(&delta).unwrap());
+    sync::sync(&home, &mut delta_source, &Limits::default()).unwrap();
+
+    let report = explain_report(&home, "finding-a");
+    assert!(
+        !report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("finding-a@r1")),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("finding-a@r1")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("finding-a@r9")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
 fn explain_tampered_artifact_is_distinguished() {
     let (_dir, home) = synced_home(&mut populated_source());
     // Corrupt exactly the cited object: the file name stays the digest

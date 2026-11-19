@@ -149,7 +149,7 @@ fn initial_sync_commits_export_end_to_end() {
     let object = home
         .path()
         .join("objects/sha256")
-        .join("9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2");
+        .join("f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4");
     assert_eq!(
         fs::read(&object).unwrap(),
         fs::read(fixture_dir().join("artifacts/observations.json")).unwrap()
