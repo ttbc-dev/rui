@@ -1,11 +1,14 @@
 # rui source contract — the taisan evidence boundary from the consumer side
 
-Status: design specification for R2 (issue #14). This document fixes what
-rui assumes the source guarantees and how rui classifies every outcome of a
-source call into commit, archive-with-coverage, or fail. The authoritative
-producer-side proposal is `docs/taisan-evidence-export-proposal.md`; if the
-wire schema changes during taisan implementation, this document and the
-protocol fixtures change in the same commit (plan §5).
+Status: implemented for the fake-executable contract; live interop is
+separately gated (issue #26). This document describes what the current
+code assumes the source guarantees and how it classifies every outcome
+of a source call into commit, archive-with-coverage, or fail — every
+reason code below is exercised by the fake-executable suite in
+`tests/source_process.rs`. The authoritative producer-side proposal is
+`docs/taisan-evidence-export-proposal.md`; if the wire schema changes
+during taisan implementation, this document and the protocol fixtures
+change in the same commit (plan §5).
 
 ## Operations and identity
 
@@ -28,6 +31,19 @@ digests, are conflicts (RM-7).
 
 `checkpoint` and `next_cursor` are opaque. rui stores and returns them
 verbatim and never parses them.
+
+Process-adapter specifics (the implemented transport): the executable
+is spawned via argv only, never a shell. Captured stdout is bounded by
+`export_json_bytes` *per call* — the cap is enforced while the child
+runs and again before parsing, so oversized output is a bound violation
+(exit 2), never a truncated decode. Artifact output is bounded by the
+8 MiB contractual cap; the declared digest and `bytes_written` are
+validated before the payload is read. A producer that exits non-zero
+after writing a decodable structured error envelope still yields that
+envelope — it stays authoritative. A producer that exits non-zero with
+undecodable output is a source failure (exit 3); the same output with a
+zero exit is a schema failure (exit 2). stderr is diagnostics only — it
+never decides the answer.
 
 ## Snapshot and pagination guarantees rui relies on
 

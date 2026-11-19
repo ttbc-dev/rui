@@ -1,8 +1,8 @@
 # rui
 
-**Status: scaffold.** This repository contains the R0–R3 foundations — home resolution, `init`, single-source registration, the `sync` pipeline and `status` reporting, the committed evidence index, `history` retrieval, `recall` matching, and `explain` record detail — plus the versioned output contract.
+**Status: fixture-verified.** This repository implements the R0–R4 surface — home resolution, `init`, single-source registration, the `sync` pipeline over a process-backed evidence source, `status` reporting, the committed evidence index, `history` retrieval, `recall` matching, and `explain` record detail — plus the versioned output contract. Live interop with a real taisan CLI is separately gated (see `docs/usage.md`).
 
-rui is a planned local CLI that pulls execution history from taisan and lets you search past findings, repair attempts, and verification results with provenance. See `docs/` for the design.
+rui is a local CLI that pulls execution history from taisan and lets you search past findings, repair attempts, and verification results with provenance. See `docs/` for the design.
 
 ## What works today
 
@@ -11,6 +11,8 @@ rui --help
 rui --version
 rui init [--home PATH]
 rui source add taisan --id ID --bin PATH --config PATH [--home PATH]
+rui sync --source ID [--home PATH]
+rui status --source ID [--home PATH]
 rui history --source ID --finding KEY [--limit N] [--home PATH]
 rui recall --source ID (--invariant ID | --category CATEGORY) [--limit N] [--home PATH]
 rui explain --source ID --record KEY [--home PATH]
@@ -31,6 +33,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 ## Documents
 
+- `docs/usage.md` — reproducible command walkthrough on a new home, with the output and failure contract
+- `docs/architecture.md` — sync boundaries, home layout and crash recovery
+- `docs/source-contract.md` — the taisan evidence boundary from the consumer side
 - `docs/project-plan.md` — rui project plan and initial implementation spec
 - `docs/taisan-evidence-export-proposal.md` — proposal for the taisan-side evidence export API (proposed, not implemented)
 
