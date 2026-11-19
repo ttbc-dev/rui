@@ -60,7 +60,7 @@ fn source_state(checkpoint: &str, receipt: &str) -> SourceState {
         snapshot_seq: 40,
         last_sync: 1_700_000_000,
         receipt_id: Some(receipt.to_string()),
-        record_count: 44,
+        record_count: 45,
         artifact_count: 2,
     }
 }
@@ -208,7 +208,8 @@ fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
     let ss1 = source_state("checkpoint-populated", "sync-1");
-    let ss2 = source_state("checkpoint-never-committed", "sync-2");
+    let mut ss2 = source_state("checkpoint-never-committed", "sync-2");
+    ss2.record_count = 47;
     let mut store = open(&dir);
     commit(&mut store, &batch, &records, &ss1).unwrap();
     let before = dir_digest(&dir.path().join("graph"));
@@ -378,6 +379,11 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
     // `check_conflicts` (exit 5), never be classified as a schema error
     // (exit 2).
     let base = records[0].clone();
+    // The duplicated/identical inputs below carry 46 ledger rows; their
+    // source state must say so or the record-count consistency check
+    // fires before the conflict semantics under test.
+    let mut ss46 = ss.clone();
+    ss46.record_count = 46;
     for field in ["digest", "revision_seq"] {
         let mut tampered = base.clone();
         match field {
@@ -398,7 +404,7 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
                 duplicated.push(tampered.clone());
                 duplicated.push(base.clone());
             }
-            let err = commit(&mut open(&dir2), &batch, &duplicated, &ss).unwrap_err();
+            let err = commit(&mut open(&dir2), &batch, &duplicated, &ss46).unwrap_err();
             assert_eq!(
                 err.exit_class(),
                 ExitClass::Conflict,
@@ -414,7 +420,7 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
     let dir3 = tempfile::tempdir().unwrap();
     let mut identical = records.clone();
     identical.push(base);
-    commit(&mut open(&dir3), &batch, &identical, &ss).unwrap();
+    commit(&mut open(&dir3), &batch, &identical, &ss46).unwrap();
     assert!(!open(&dir3).ledger_rows().unwrap().is_empty());
 }
 
@@ -569,13 +575,10 @@ fn zero_edge_current_revision_reads_empty_not_the_previous_revisions_edges() {
         edges: vec![],
         coverage: vec![],
     };
-    commit(
-        &mut store,
-        &r2_batch,
-        &[r2_record],
-        &source_state("checkpoint-zero-edge", "sync-2"),
-    )
-    .unwrap();
+    let mut ss2 = source_state("checkpoint-zero-edge", "sync-2");
+    ss2.snapshot_seq = r2_batch.snapshot_seq;
+    ss2.record_count = 1;
+    commit(&mut store, &r2_batch, &[r2_record], &ss2).unwrap();
 
     // Known-absent: the ledger names r2 as current and r2 emitted no
     // edge, so the current read is empty — never r1's asserted edge.
@@ -671,7 +674,9 @@ fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
         revision_seq: 9,
         body_sha256: node.provenance.body_sha256.as_str().to_string(),
     }];
-    let ss2 = source_state("checkpoint-2", "sync-2");
+    let mut ss2 = source_state("checkpoint-2", "sync-2");
+    ss2.snapshot_seq = evil_batch.snapshot_seq;
+    ss2.record_count = evil_records.len() as u64;
     commit(&mut store, &evil_batch, &evil_records, &ss2).unwrap();
 
     assert_eq!(
@@ -774,4 +779,120 @@ fn remapped_record_role_is_a_conflict() {
             .non_nodes
             .contains(&("work".to_string(), "r1".to_string()))
     );
+}
+
+#[test]
+fn commit_rejects_a_source_state_that_diverges_from_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let mut store = open(&dir);
+
+    // The checkpoint's snapshot must be the batch's snapshot: a
+    // divergence would publish a cursor that skips or replays records.
+    let mut ss = source_state("checkpoint-x", "sync-x");
+    ss.snapshot_seq = batch.snapshot_seq + 1;
+    let err = commit(&mut store, &batch, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    // The ledger input must be the export's whole record list: its
+    // length is the only completeness signal at this boundary.
+    let mut ss = source_state("checkpoint-x", "sync-x");
+    ss.record_count = records.len() as u64 + 1;
+    let err = commit(&mut store, &batch, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    assert!(store.source_state().unwrap().is_none());
+    assert!(store.ledger_rows().unwrap().is_empty());
+}
+
+#[test]
+fn commit_rejects_ids_and_provenance_foreign_to_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+
+    // A node id that is not the deterministic derivation of its
+    // provenance would publish the vertex under an arbitrary identity.
+    let mut batch_bad = batch.clone();
+    batch_bad.nodes[0].id = rui::model::NodeId("not-the-derived-id".to_string());
+    let err = commit(&mut store, &batch_bad, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    // Same for an edge id.
+    let mut batch_bad = batch.clone();
+    batch_bad.edges[0].id = rui::model::EdgeId("not-the-derived-id".to_string());
+    let err = commit(&mut store, &batch_bad, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    // Provenance naming another installation is a foreign identity even
+    // when the id derivation is recomputed honestly.
+    let mut batch_bad = batch.clone();
+    for node in &mut batch_bad.nodes {
+        node.provenance.identity.installation =
+            rui::model::InstallationId("install-other".to_string());
+        node.id = node.provenance.identity.node_id();
+    }
+    let err = commit(&mut store, &batch_bad, &records, &ss).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+
+    assert!(store.source_state().unwrap().is_none());
+}
+
+#[test]
+fn folded_record_redelivered_as_link_is_not_a_remap_conflict() {
+    // A link revision whose endpoints were gap-covered stores as
+    // `folded` (existence-only). When the same immutable revision
+    // redelivers after its endpoints resolve, the planned role becomes
+    // `link` — both roles are existence-only for endpoint resolution,
+    // so this is an idempotent placement, never an RM-7 remap conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let ss = source_state("checkpoint-populated", "sync-1");
+    let mut store = open(&dir);
+    commit(&mut store, &batch, &records, &ss).unwrap();
+
+    // work@r1 is a folded record in the populated corpus.
+    let work = records
+        .iter()
+        .find(|r| r.source_id == "work" && r.revision == "r1")
+        .unwrap()
+        .clone();
+
+    // Redeliver it as the provenance of a new asserted edge between two
+    // already-stored nodes: the ledger now plans role `link`.
+    let mut edge = batch.edges[0].clone();
+    edge.provenance.identity.source_id = SourceId(work.source_id.clone());
+    edge.provenance.identity.revision = Revision(work.revision.clone());
+    edge.provenance.identity.revision_seq = work.revision_seq;
+    edge.provenance.body_sha256 = rui::model::Digest(work.body_sha256.clone());
+    edge.id = edge
+        .provenance
+        .identity
+        .edge_id(edge.kind, &edge.from, &edge.to);
+    // The delta's ledger input is just the redelivered record — the
+    // export's whole record list for this sync.
+    let records2 = vec![work.clone()];
+    let mut ss2 = source_state("checkpoint-redelivery", "sync-2");
+    ss2.snapshot_seq = batch.snapshot_seq;
+    ss2.record_count = records2.len() as u64;
+    let batch2 = EvidenceBatch {
+        installation: batch.installation.clone(),
+        epoch: batch.epoch.clone(),
+        snapshot_seq: batch.snapshot_seq,
+        nodes: vec![],
+        edges: vec![edge],
+        coverage: vec![],
+    };
+    commit(&mut store, &batch2, &records2, &ss2).unwrap();
+
+    // The stored ledger row picks up the `link` role — the redelivery
+    // placed the edge it can now resolve instead of conflicting.
+    let row = store
+        .ledger_rows()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.source_id == "work" && r.revision == "r1")
+        .unwrap();
+    assert_eq!(row.role, "link");
 }
