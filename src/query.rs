@@ -247,9 +247,9 @@ pub fn history_bounded(
     evidence_notes(&matched, &bundles, &coverage, &mut missing, &mut warnings);
 
     let status = if bundles.is_empty() {
-        if total_attempts == 0 {
+        if total_attempts == 0 && !truncated {
             missing.push("no repair attempts are recorded for this finding".to_string());
-        } else if !truncated {
+        } else if total_attempts > 0 && !truncated {
             // Attempts exist in the ledger but none has a current
             // revision — retracted, not absent.
             missing.push(format!(
@@ -331,6 +331,9 @@ fn attempt_evidence(
         store.asserted_edges_bounded(EdgeKind::Addresses, remaining)?;
     inspected = inspected.saturating_add(addresses_inspected);
     truncated |= addresses_truncated;
+    // A cut edge pass leaves `findings_with_attempts` partial: recall
+    // must not derive "no recorded repair attempts" from it.
+    let mut binding_edges_complete = !addresses_truncated;
 
     // ADDRESSES edges pointing at a matched finding; asserted_edges
     // already kept only the edges of each link record's latest ledger
@@ -342,7 +345,6 @@ fn attempt_evidence(
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
     let mut bindings: HashMap<String, Vec<(Node, Node, Edge)>> = HashMap::new();
     let mut findings_with_attempts: HashSet<String> = HashSet::new();
-    let mut binding_edges_complete = true;
     for edge in &addresses {
         if inspected >= max_rows {
             truncated = true;
@@ -350,17 +352,25 @@ fn attempt_evidence(
             missing.push("scan limit reached while resolving binding edges".to_string());
             break;
         }
-        let Some(to) = store.node_at(&edge.to)? else {
+        let to = store.node_at(&edge.to)?;
+        inspected = inspected.saturating_add(1);
+        let Some(to) = to else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         if !finding_sids.contains(to.provenance.identity.source_id.as_str()) {
             continue;
         }
-        let Some(from) = store.node_at(&edge.from)? else {
+        if inspected >= max_rows {
+            truncated = true;
+            binding_edges_complete = false;
+            missing.push("scan limit reached while resolving binding edges".to_string());
+            break;
+        }
+        let from = store.node_at(&edge.from)?;
+        inspected = inspected.saturating_add(1);
+        let Some(from) = from else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         let attempt_sid = from.provenance.identity.source_id.as_str().to_string();
         let finding_sid = to.provenance.identity.source_id.as_str().to_string();
         findings_with_attempts.insert(finding_sid.clone());
@@ -374,6 +384,10 @@ fn attempt_evidence(
         if seen_attempts.insert(attempt_sid.clone()) {
             attempt_order.push(attempt_sid);
         }
+    }
+    if inspected >= max_rows {
+        truncated = true;
+        binding_edges_complete = false;
     }
 
     // ---- verification evidence per attempt ------------------------------
@@ -401,10 +415,11 @@ fn attempt_evidence(
             binding_scan_incomplete = true;
             break;
         }
-        let Some(to) = store.node_at(&edge.to)? else {
+        let to = store.node_at(&edge.to)?;
+        inspected = inspected.saturating_add(1);
+        let Some(to) = to else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         validates_for
             .entry(to.provenance.identity.source_id.as_str().to_string())
             .or_default()
@@ -470,9 +485,10 @@ fn attempt_evidence(
                 break;
             }
             bound_link_ids.insert(edge.provenance.identity.source_id.as_str());
-            match store.node_at(&edge.from)? {
+            let from = store.node_at(&edge.from)?;
+            inspected = inspected.saturating_add(1);
+            match from {
                 Some(vertex) => {
-                    inspected = inspected.saturating_add(1);
                     // Report the check revision the edge bound; the
                     // current read only detects a retracted record.
                     let verif_sid = vertex.provenance.identity.source_id.as_str().to_string();
@@ -481,9 +497,10 @@ fn attempt_evidence(
                         binding_scan_incomplete = true;
                         break;
                     }
-                    match store.current_node(&verif_sid)? {
+                    let current = store.current_node(&verif_sid)?;
+                    inspected = inspected.saturating_add(1);
+                    match current {
                         Some(_) => {
-                            inspected = inspected.saturating_add(1);
                             verifications.push(VerificationBinding::Bound {
                                 verification: vertex,
                                 edge: (*edge).clone(),
@@ -613,6 +630,16 @@ fn attempt_evidence(
             "scan limit reached before {} attempt(s) were evaluated",
             total_attempts - evaluated
         ));
+    } else if truncated && total_attempts == 0 {
+        // The scan stopped before attempts could be resolved at all: the
+        // empty set is unknown, not a known zero.
+        missing.push("scan limit reached before repair attempts were resolved".to_string());
+    }
+    if truncated && !missing.iter().any(|m| m.contains("scan limit reached")) {
+        // Any other cut (an apportioned edge/binding scan) is still an
+        // incomplete observation; name it so the answer never looks
+        // complete.
+        missing.push("scan limit reached before the answer could be completed".to_string());
     }
 
     let mut dropped = 0u64;
