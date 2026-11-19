@@ -157,10 +157,16 @@ impl GraphStore {
     }
 
     /// Open the store read-only (relate `OpenMode::ReadOnly`): loads the
-    /// last committed snapshot + WAL and refuses writes. A read-only
-    /// handle can sit beside the writable owner, so a query command can
-    /// read the last committed index while a sync holds the writer
-    /// lease. A missing store is not created.
+    /// last committed snapshot + WAL and refuses writes. A missing store
+    /// is not created.
+    ///
+    /// At this store layer a read-only handle can sit beside a writable
+    /// owner in the same process, as exercised by
+    /// `read_only_open_coexists_with_a_relate_writer`. The CLI does not
+    /// use that coincidence concurrently: `history` takes the shared
+    /// home lock before opening the store, so while `sync` holds the
+    /// exclusive home lock `history` is `busy` (exit 4) per the
+    /// architecture lock table.
     pub fn open_read_only(graph_dir: &Path) -> Result<Self, RuiError> {
         let uri = graph_dir
             .to_str()
