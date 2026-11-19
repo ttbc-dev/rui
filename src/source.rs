@@ -328,8 +328,8 @@ pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
     call_timeout: std::time::Duration,
-    /// Monotonic suffix for temp files, so two calls never collide on a
-    /// path the artifact command refuses for already existing.
+    /// Base counter for per-call scratch dir names; collisions are
+    /// resolved by `CallDir::create` retrying with a bumped suffix.
     temp_counter: u64,
 }
 
@@ -342,25 +342,39 @@ struct CallOutput {
 }
 
 /// A per-call scratch directory under the system temp dir, removed on
-/// drop. `fs::create_dir` is atomic-exclusive: a pre-existing path
-/// (planted symlink or directory on a shared `/tmp`) fails and the
-/// caller retries with a fresh counter, and a directory this process
-/// created is only owner-writable, so nothing planted inside it can be
-/// followed. Capture files and the artifact `--output` path live inside
-/// it — predictable names are harmless when the parent is owned.
+/// drop. `create_dir` is atomic-exclusive: a pre-existing path (planted
+/// symlink or directory on a shared `/tmp`) fails and the caller retries
+/// with a fresh suffix. The dir is created owner-only (0700) so captured
+/// evidence bytes are not readable by other users of a shared machine,
+/// and nothing planted inside it can be followed. Capture files and the
+/// artifact `--output` path live inside — predictable names are harmless
+/// when the parent is owned.
 struct CallDir {
     path: std::path::PathBuf,
 }
 
 impl CallDir {
     fn create(counter: u64) -> Result<Self, SourceError> {
+        // Nanos in the name keep dirs unique across PID reuse even when
+        // a killed process left remnants behind.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
         for attempt in 0..16_u64 {
             let path = std::env::temp_dir().join(format!(
-                "rui-source-{}-{}",
+                "rui-source-{}-{}-{}",
                 std::process::id(),
+                nanos,
                 counter.wrapping_add(attempt)
             ));
-            match std::fs::create_dir(&path) {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
@@ -467,12 +481,13 @@ impl ProcessSource {
             }
         };
 
-        // A failed read is a local IO fault, not "empty output" —
-        // propagate it instead of decoding silence into a wrong class.
+        // A failed stdout read is a local IO fault, not "empty
+        // output" — propagate it instead of decoding silence into a
+        // wrong class. stderr is diagnostic-only: keep it best-effort
+        // so its read failure can't discard a decodable envelope.
         let stdout = std::fs::read(&stdout_path)
             .map_err(|e| SourceError::Unavailable(format!("read captured stdout: {e}")))?;
-        let stderr = std::fs::read(&stderr_path)
-            .map_err(|e| SourceError::Unavailable(format!("read captured stderr: {e}")))?;
+        let stderr = std::fs::read(&stderr_path).unwrap_or_default();
         let stderr_lossy = String::from_utf8_lossy(&stderr);
         let stderr_tail = tail_chars(stderr_lossy.trim(), 512).to_string();
         Ok(CallOutput {

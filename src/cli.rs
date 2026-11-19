@@ -856,7 +856,8 @@ fn status_command(
             // anomaly — report it honestly rather than claiming synced
             // or hiding the coverage rows it does hold.
             None => warnings.push(
-                "committed index has rows but no source state — checkpoint unavailable".to_string(),
+                "committed index has content but no source state — checkpoint unavailable"
+                    .to_string(),
             ),
         }
     }

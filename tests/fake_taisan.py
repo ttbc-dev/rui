@@ -22,7 +22,8 @@ def flag(args, name):
     if name not in args:
         return None
     i = args.index(name)
-    return args[i + 1] if i + 1 < len(args) else None
+    v = args[i + 1] if i + 1 < len(args) else None
+    return v if v is not None and not v.startswith("-") else None
 
 
 def main():

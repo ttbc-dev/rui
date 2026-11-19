@@ -181,6 +181,39 @@ fn cli_status_never_synced_answers_empty() {
 }
 
 #[test]
+fn cli_status_warns_on_stateless_non_empty_store() {
+    let (_dir, home, tape) = registered_home();
+    // Initialize the graph store without any sync: non-empty, opens
+    // fine, but carries no committed source state.
+    rui::graph::GraphStore::open(&home.join("graph")).unwrap();
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "status",
+            "--source",
+            "taisan-fixture",
+        ],
+        &envs_for(tape.path()),
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["answer"]["status"], "answered");
+    let status = &env["bundles"][0];
+    assert_eq!(status["synced"], false);
+    assert_eq!(status["committed_at"], Value::Null);
+    assert!(
+        env["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("no source state")),
+        "expected a stateless-store warning: {}",
+        env["warnings"]
+    );
+}
+
+#[test]
 fn cli_sync_and_status_reject_unknown_or_missing_source() {
     let (_dir, home, tape) = registered_home();
     let envs = envs_for(tape.path());
