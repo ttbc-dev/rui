@@ -270,6 +270,94 @@ fn a_full_redelivery_of_stored_revisions_reports_unchanged() {
     );
 }
 
+/// The populated page 2 without its declared Artifact gap: the raw-log
+/// descriptor still declares the artifact unavailable, so the absence is
+/// known from the descriptor alone.
+fn unavailable_descriptor_page_without_gap() -> Vec<u8> {
+    mutated_doc("populated/export-page-02.json", |doc| {
+        let gaps = doc["envelope"]["result"]["gaps"]
+            .as_array_mut()
+            .expect("populated page has gaps");
+        gaps.retain(|gap| gap["scope"]["kind"] != "artifact");
+    })
+}
+
+#[test]
+fn a_descriptor_declared_absence_commits_and_resyncs_unchanged() {
+    // RM-9/source-contract Class B: a descriptor declaring `unavailable`
+    // commits as Artifact coverage even when the page carries no matching
+    // Artifact gap. A redelivery of the same declaration must add no row.
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(unavailable_descriptor_page_without_gap());
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let first = run(&home, &mut source).unwrap();
+    assert!(!first.unchanged, "a first sync is all new");
+    let store = open(&home);
+    let coverage = store.coverage().unwrap();
+    let raw_log: Vec<_> = coverage
+        .iter()
+        .filter(|c| {
+            c.class == EvidenceClass::Artifact
+                && matches!(
+                    &c.scope,
+                    rui::model::CoverageScope::Artifact { artifact_id, .. }
+                        if artifact_id == "raw-log"
+                )
+        })
+        .collect();
+    assert_eq!(raw_log.len(), 1, "coverage: {coverage:?}");
+    assert_eq!(raw_log[0].code, CoverageCode::SourceUnavailable);
+    assert!(
+        raw_log[0].reason.contains("raw-log") && raw_log[0].reason.contains("unavailable"),
+        "the synthesized reason is descriptor-derived: {}",
+        raw_log[0].reason
+    );
+    let coverage_rows = coverage.len();
+    drop(store);
+
+    // Redeliver the same pages and the same descriptor declaration.
+    let mut replay = FixtureSource::new();
+    replay.push_export_doc(mutated_doc("populated/export-page-01.json", |doc| {
+        doc["request"]["after"] = serde_json::json!("checkpoint-populated");
+        doc["envelope"]["result"]["after_seq"] = serde_json::json!(2);
+    }));
+    replay.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        let page = &mut doc["envelope"]["result"];
+        page["after_seq"] = serde_json::json!(2);
+        page["checkpoint"] = serde_json::json!("checkpoint-redelivered");
+        let gaps = page["gaps"]
+            .as_array_mut()
+            .expect("populated page has gaps");
+        gaps.retain(|gap| gap["scope"]["kind"] != "artifact");
+    }));
+    replay.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let report = run(&home, &mut replay).unwrap();
+    assert!(
+        report.unchanged,
+        "RM-21: an identical descriptor declaration adds no coverage row"
+    );
+    let coverage = open(&home).coverage().unwrap();
+    assert_eq!(coverage.len(), coverage_rows, "coverage: {coverage:?}");
+    assert_eq!(
+        coverage
+            .iter()
+            .filter(|c| c.class == EvidenceClass::Artifact)
+            .count(),
+        1,
+        "the artifact absence is not doubled"
+    );
+}
+
 #[test]
 fn a_new_coverage_row_alone_is_not_unchanged() {
     let (_dir, home) = init_home();
