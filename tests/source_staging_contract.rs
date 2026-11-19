@@ -9,6 +9,7 @@ use rui::source::{EvidenceSource, FixtureSource, SourceError};
 use rui::staging::{StagingDir, SyncId};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
@@ -54,7 +55,7 @@ fn fetch_then_stage_then_promote_reproduces_the_p2_pipeline() {
     let mut pages = Vec::new();
     let mut req = request(100, None);
     loop {
-        let fetched = source.export_page(&req).unwrap();
+        let fetched = source.export_page(&req, Duration::from_secs(30)).unwrap();
         let path = staging.write_page(pages.len(), &fetched.raw).unwrap();
         assert_eq!(fs::read(&path).unwrap(), fetched.raw);
         let finished = fetched.page.checkpoint.is_some();
@@ -90,11 +91,14 @@ fn fetch_then_stage_then_promote_reproduces_the_p2_pipeline() {
         payload.clone(),
     );
     let bytes = artifacts
-        .fetch_artifact(&ArtifactRequest {
-            protocol_version: ProtocolVersion::V1,
-            artifact_id: descriptor.artifact_id.clone(),
-            sha256: descriptor.sha256.clone(),
-        })
+        .fetch_artifact(
+            &ArtifactRequest {
+                protocol_version: ProtocolVersion::V1,
+                artifact_id: descriptor.artifact_id.clone(),
+                sha256: descriptor.sha256.clone(),
+            },
+            Duration::from_secs(30),
+        )
         .unwrap();
     let object = store_artifact(&objects_root, &staging.tmp_dir(), descriptor, &bytes).unwrap();
     assert_eq!(fs::read(&object).unwrap(), payload);
@@ -119,11 +123,14 @@ fn absent_descriptor_is_distinct_from_valid_and_tampered() {
         Vec::new(),
     );
     let err = source
-        .fetch_artifact(&ArtifactRequest {
-            protocol_version: ProtocolVersion::V1,
-            artifact_id: "observations".to_string(),
-            sha256: "x".to_string(),
-        })
+        .fetch_artifact(
+            &ArtifactRequest {
+                protocol_version: ProtocolVersion::V1,
+                artifact_id: "observations".to_string(),
+                sha256: "x".to_string(),
+            },
+            Duration::from_secs(30),
+        )
         .unwrap_err();
     assert!(matches!(err, SourceError::Protocol(_)));
 

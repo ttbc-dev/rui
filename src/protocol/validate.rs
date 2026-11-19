@@ -175,10 +175,10 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
             &a.identity.revision,
             a.identity.revision_seq,
         )?;
+        validate_descriptor(a)?;
         if let Some(previous) = seen_descriptors.insert(&a.artifact_id, a) {
             require(previous == a, repeated_descriptor_error(previous, a))?;
         }
-        validate_descriptor(a)?;
     }
     for source_ref in &source_refs {
         if let Some(descriptor) = seen_descriptors.get(&source_ref.artifact_id) {
@@ -532,15 +532,15 @@ fn validate_payload(body: &RecordBody) -> Result<(), ValidationError> {
     require(valid, InvalidField)
 }
 
-/// Repeated artifact descriptors must be identical. RM-5 makes a
-/// non-identical repeat a schema violation, while RM-7 makes the same
-/// identity with two digests an integrity conflict
-/// (`docs/source-contract.md:76,79`).
+/// Repeated artifact descriptors must be identical. RM-7 takes precedence
+/// for the same identity carrying two digests (an integrity conflict); every
+/// other non-identical repeat is RM-5, a schema violation — including a
+/// repeat whose descriptor is malformed (`docs/source-contract.md:76,79`).
 fn repeated_descriptor_error(
     previous: &ArtifactDescriptor,
     current: &ArtifactDescriptor,
 ) -> ValidationError {
-    if previous.sha256 != current.sha256 {
+    if previous.identity == current.identity && previous.sha256 != current.sha256 {
         ArtifactDigest
     } else {
         InvalidField

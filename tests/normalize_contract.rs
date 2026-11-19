@@ -187,6 +187,122 @@ fn gap_declared_endpoint_stays_out_with_coverage() {
     }
 }
 
+/// Remove every declared Artifact gap, leaving only the descriptors that
+/// name the same absent artifacts.
+fn without_artifact_gaps(page: &mut ExportPage) {
+    page.gaps
+        .retain(|g| !matches!(&g.scope, GapScope::Artifact { .. }));
+}
+
+fn artifact_coverage<'a>(
+    batch: &'a EvidenceBatch,
+    artifact_id: &str,
+) -> Vec<&'a rui::model::Coverage> {
+    batch
+        .coverage
+        .iter()
+        .filter(|c| {
+            c.class == rui::model::EvidenceClass::Artifact
+                && matches!(
+                    &c.scope,
+                    CoverageScope::Artifact { artifact_id: id, .. } if id == artifact_id
+                )
+        })
+        .collect()
+}
+
+#[test]
+fn unavailable_descriptor_without_a_gap_is_artifact_coverage() {
+    // RM-9/source-contract: a descriptor declaring `unavailable` is
+    // itself a committed absence, even when the page carries no matching
+    // Artifact gap. The known-absent fact must not be lost.
+    let mut pages = populated_pages();
+    without_artifact_gaps(&mut pages[1]);
+    assert!(
+        pages[1]
+            .gaps
+            .iter()
+            .all(|g| !matches!(&g.scope, GapScope::Artifact { .. }))
+    );
+    let batch = normalize(&WireBatch::new(&pages)).unwrap();
+
+    let rows = artifact_coverage(&batch, "raw-log");
+    assert_eq!(rows.len(), 1, "coverage: {:?}", batch.coverage);
+    assert_eq!(rows[0].code, CoverageCode::SourceUnavailable);
+    match &rows[0].scope {
+        CoverageScope::Artifact { sha256, .. } => {
+            assert_eq!(
+                sha256.as_str(),
+                "ac62af9a80de85abbb129f2e33caf0bade28f758f94e746e3d15e4ae4d88f174"
+            );
+        }
+        other => panic!("expected Artifact scope, got {other:?}"),
+    }
+    assert!(!rows[0].reason.is_empty());
+    // No node/edge invents the artifact's contents.
+    assert!(batch.nodes.iter().all(|n| {
+        n.provenance
+            .source_refs
+            .iter()
+            .all(|r| r.artifact_id != "raw-log")
+    }));
+}
+
+#[test]
+fn retention_expired_descriptor_without_a_gap_is_retention_coverage() {
+    // The retention variant maps to RetentionExpired, still Artifact class.
+    let mut pages = populated_pages();
+    without_artifact_gaps(&mut pages[1]);
+    pages[1].artifacts[0].availability = protocol::Availability::RetentionExpired;
+    let batch = normalize(&WireBatch::new(&pages)).unwrap();
+
+    let rows = artifact_coverage(&batch, "raw-log");
+    assert_eq!(rows.len(), 1, "coverage: {:?}", batch.coverage);
+    assert_eq!(rows[0].code, CoverageCode::RetentionExpired);
+    assert_eq!(rows[0].class, rui::model::EvidenceClass::Artifact);
+}
+
+#[test]
+fn available_descriptor_without_a_gap_yields_no_artifact_coverage() {
+    // The available `observations` descriptor is fetched in P3; declaring
+    // it available is not an absence and normalize must not invent one.
+    let pages = populated_pages();
+    let batch = normalize(&WireBatch::new(&pages)).unwrap();
+    assert!(
+        artifact_coverage(&batch, "observations").is_empty(),
+        "an available descriptor is not coverage: {:?}",
+        batch.coverage
+    );
+}
+
+#[test]
+fn no_artifacts_and_no_gaps_yields_zero_artifact_coverage() {
+    // Unknown is not absence: with neither descriptor nor gap the mapping
+    // records nothing about artifacts.
+    let batch = normalize(&WireBatch::new(&[synthetic_batch()])).unwrap();
+    assert!(
+        batch
+            .coverage
+            .iter()
+            .all(|c| c.class != rui::model::EvidenceClass::Artifact)
+    );
+}
+
+#[test]
+fn descriptor_with_a_matching_gap_yields_one_artifact_row() {
+    // Duplicate publisher form: the descriptor and the Artifact gap name
+    // the same artifact. Committed coverage keeps the declared gap (its
+    // reason), not a second synthesized row.
+    let pages = populated_pages();
+    let batch = normalize(&WireBatch::new(&pages)).unwrap();
+    let rows = artifact_coverage(&batch, "raw-log");
+    assert_eq!(rows.len(), 1, "coverage: {:?}", batch.coverage);
+    assert_eq!(
+        rows[0].reason, "Raw log artifact is unavailable from the source.",
+        "the declared gap reason is preserved"
+    );
+}
+
 #[test]
 fn corrections_and_tombstones_retain_prior_revisions() {
     let pages = populated_pages();
