@@ -107,16 +107,6 @@ fn non_utf8_argument_is_a_usage_error() {
 }
 
 #[test]
-fn unimplemented_subcommand_is_not_silently_accepted() {
-    for args in [&["sync"][..], &["status"][..]] {
-        let output = rui(args);
-        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
-        assert!(stdout(&output).is_empty(), "args: {args:?}");
-        assert!(stderr(&output).contains("unrecognized argument"));
-    }
-}
-
-#[test]
 fn usage_error_exit_code_comes_from_typed_classification() {
     let output = rui(&["--wat"]);
     let expected = rui::output::RuiError::usage("x").exit_code();

@@ -10,6 +10,8 @@ use crate::home::Home;
 use crate::lock::{HomeLock, LockMode};
 use crate::output::{AnswerStatus, Outcome, OutputEnvelope, RuiError};
 use crate::query::{self, HistoryQuery};
+use crate::source;
+use crate::sync;
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,13 +27,15 @@ Commands:
   history                  Repair attempts and verifications for a finding
   recall                   Findings matching an invariant or category, with their repair evidence
   explain                  One record's typed view, citations and incident edges
+  sync                     Pull the source's evidence and commit it to the index
+  status                   Show the committed index state and coverage
 
 Options:
       --home PATH          rui home directory (env: RUI_HOME; default: XDG data dir)
       --id ID              Source identifier (source add)
       --bin PATH           Source executable (source add)
       --config PATH        Source config file (source add)
-      --source ID          Registered source id (history, recall, explain)
+      --source ID          Registered source id (history, recall, explain, sync, status)
       --finding KEY        Finding's source finding key (history)
       --invariant ID       Invariant id to match findings by (recall; exclusive with --category)
       --category CATEGORY  Finding category to match (recall; exclusive with --invariant)
@@ -70,6 +74,14 @@ enum Command {
         home: Option<PathBuf>,
         source: String,
         record: String,
+    },
+    Sync {
+        home: Option<PathBuf>,
+        source: String,
+    },
+    Status {
+        home: Option<PathBuf>,
+        source: String,
     },
 }
 
@@ -141,6 +153,12 @@ where
             record,
         } => run_command(home, stdout, stderr, |home, query| {
             explain_command(home, query, &source, &record)
+        }),
+        Command::Sync { home, source } => run_command(home, stdout, stderr, |home, query| {
+            sync_command(home, query, &source)
+        }),
+        Command::Status { home, source } => run_command(home, stdout, stderr, |home, query| {
+            status_command(home, query, &source)
         }),
     }
 }
@@ -362,7 +380,44 @@ where
                 record: record.unwrap(),
             })
         }
-        [cmd, extra, ..] if cmd == "history" || cmd == "recall" || cmd == "explain" => {
+        [cmd] if cmd == "sync" || cmd == "status" => {
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                    ("--finding", finding.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
+                    ("--record", record.is_some()),
+                    ("--limit", limit.is_some()),
+                ],
+                &format!("for `{cmd}`"),
+            )?;
+            if source.is_none() {
+                return Err(RuiError::usage(format!(
+                    "missing required flag --source for `{cmd}`"
+                )));
+            }
+            if cmd == "sync" {
+                Ok(Command::Sync {
+                    home,
+                    source: source.unwrap(),
+                })
+            } else {
+                Ok(Command::Status {
+                    home,
+                    source: source.unwrap(),
+                })
+            }
+        }
+        [cmd, extra, ..]
+            if cmd == "history"
+                || cmd == "recall"
+                || cmd == "explain"
+                || cmd == "sync"
+                || cmd == "status" =>
+        {
             Err(RuiError::usage(format!("unrecognized argument `{extra}`")))
         }
         [cmd, extra, ..] if cmd == "init" => {
@@ -640,21 +695,7 @@ fn history_command(
     home.validate()?;
     let mut home_lock = HomeLock::open(&home.lock_path())?;
     let _guard = home_lock.acquire(LockMode::Shared)?;
-    let config = Config::load(&home.config_path())?;
-    match config.source.as_ref() {
-        Some(registered) if registered.id == source => {}
-        Some(registered) => {
-            return Err(RuiError::usage(format!(
-                "unknown source `{source}` (registered: `{}`)",
-                registered.id
-            )));
-        }
-        None => {
-            return Err(RuiError::usage(
-                "no source registered: run `rui source add` first".to_string(),
-            ));
-        }
-    }
+    resolve_registered_source(&Config::load(&home.config_path())?, source)?;
 
     query.insert("command".to_string(), "history".into());
     query.insert("finding".to_string(), finding.into());
@@ -682,21 +723,7 @@ fn recall_command(
     home.validate()?;
     let mut home_lock = HomeLock::open(&home.lock_path())?;
     let _guard = home_lock.acquire(LockMode::Shared)?;
-    let config = Config::load(&home.config_path())?;
-    match config.source.as_ref() {
-        Some(registered) if registered.id == source => {}
-        Some(registered) => {
-            return Err(RuiError::usage(format!(
-                "unknown source `{source}` (registered: `{}`)",
-                registered.id
-            )));
-        }
-        None => {
-            return Err(RuiError::usage(
-                "no source registered: run `rui source add` first".to_string(),
-            ));
-        }
-    }
+    resolve_registered_source(&Config::load(&home.config_path())?, source)?;
 
     query.insert("command".to_string(), "recall".into());
     match &target {
@@ -727,21 +754,7 @@ fn explain_command(
     home.validate()?;
     let mut home_lock = HomeLock::open(&home.lock_path())?;
     let _guard = home_lock.acquire(LockMode::Shared)?;
-    let config = Config::load(&home.config_path())?;
-    match config.source.as_ref() {
-        Some(registered) if registered.id == source => {}
-        Some(registered) => {
-            return Err(RuiError::usage(format!(
-                "unknown source `{source}` (registered: `{}`)",
-                registered.id
-            )));
-        }
-        None => {
-            return Err(RuiError::usage(
-                "no source registered: run `rui source add` first".to_string(),
-            ));
-        }
-    }
+    resolve_registered_source(&Config::load(&home.config_path())?, source)?;
 
     query.insert("command".to_string(), "explain".into());
     query.insert("record".to_string(), record.into());
@@ -751,6 +764,121 @@ fn explain_command(
         query::explain(store, &objects_root, &query::ExplainQuery { record })
     })?;
     report_envelope(query, source, report)
+}
+
+/// `rui sync --source ID`: run the evidence pipeline for the one
+/// registered source and commit the result. The engine takes the
+/// exclusive home lock itself — a conflicting lock surfaces as the busy
+/// exit class.
+fn sync_command(
+    home: &Home,
+    mut query: serde_json::Map<String, serde_json::Value>,
+    source: &str,
+) -> Result<OutputEnvelope, RuiError> {
+    home.validate()?;
+    let config = Config::load(&home.config_path())?;
+    let registered = resolve_registered_source(&config, source)?;
+
+    query.insert("command".to_string(), "sync".into());
+
+    let mut process = source::ProcessSource::new(
+        registered.bin.clone(),
+        registered.config.clone(),
+        config.limits.source_call_timeout,
+    );
+    let report = sync::sync(home, &mut process, &config.limits)?;
+
+    let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);
+    envelope.last_sync = Some(report.checkpoint.clone());
+    envelope.bundles = vec![
+        serde_json::to_value(&report)
+            .map_err(|e| RuiError::store(format!("serialize sync report: {e}")))?,
+    ];
+    Ok(envelope)
+}
+
+/// `rui status --source ID`: the committed index state — home and source
+/// identity, the last committed checkpoint and declared coverage.
+/// Read-only under the shared home lock; a never-synced home answers
+/// with `synced: false` and empty coverage rather than an error.
+fn status_command(
+    home: &Home,
+    mut query: serde_json::Map<String, serde_json::Value>,
+    source: &str,
+) -> Result<OutputEnvelope, RuiError> {
+    home.validate()?;
+    let mut home_lock = HomeLock::open(&home.lock_path())?;
+    let _guard = home_lock.acquire(LockMode::Shared)?;
+    let config = Config::load(&home.config_path())?;
+    let registered = resolve_registered_source(&config, source)?;
+
+    query.insert("command".to_string(), "status".into());
+
+    let graph_dir = home.path().join("graph");
+    let empty = graph_dir
+        .read_dir()
+        .map_err(|e| RuiError::store(format!("read graph dir: {e}")))?
+        .next()
+        .is_none();
+
+    let mut status = serde_json::json!({
+        "home": home.path().display().to_string(),
+        "source": {
+            "id": registered.id,
+            "kind": registered.kind,
+            "bin": registered.bin,
+            "config": registered.config,
+        },
+        "synced": false,
+        "checkpoint": null,
+        "installation_id": null,
+        "store_epoch": null,
+        "snapshot_seq": null,
+        "last_sync": null,
+    });
+    let mut coverage_rows: Vec<crate::model::Coverage> = Vec::new();
+    let mut last_sync: Option<String> = None;
+    if !empty {
+        let store = GraphStore::open_read_only(&graph_dir)?;
+        coverage_rows = store.coverage()?;
+        if let Some(state) = store.source_state()? {
+            status["synced"] = serde_json::Value::Bool(true);
+            status["checkpoint"] = serde_json::Value::from(state.checkpoint.clone());
+            status["installation_id"] = serde_json::Value::from(state.installation_id);
+            status["store_epoch"] = serde_json::Value::from(state.store_epoch);
+            status["snapshot_seq"] = serde_json::Value::from(state.snapshot_seq);
+            status["last_sync"] = serde_json::Value::from(state.last_sync);
+            last_sync = Some(state.checkpoint);
+        }
+    }
+
+    let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);
+    envelope.last_sync = last_sync;
+    envelope.bundles = vec![status];
+    envelope.coverage.insert(
+        "rows".to_string(),
+        serde_json::to_value(&coverage_rows)
+            .map_err(|e| RuiError::store(format!("serialize coverage: {e}")))?,
+    );
+    Ok(envelope)
+}
+
+/// Resolve the registered source or fail as a usage error — the same
+/// contract for every command that takes `--source`.
+fn resolve_registered_source<'a>(
+    config: &'a Config,
+    source: &str,
+) -> Result<&'a SourceConfig, RuiError> {
+    match config.source.as_ref() {
+        Some(registered) if registered.id == source => Ok(registered),
+        Some(registered) => Err(RuiError::usage(format!(
+            "unknown source `{source}` (registered: `{}`)",
+            registered.id
+        ))),
+        None => Err(RuiError::usage(
+            "no source registered: run `rui source add` first".to_string(),
+        )),
+    }
 }
 
 /// Open the committed index read-only and run one query over it, or
