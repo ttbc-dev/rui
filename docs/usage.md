@@ -41,9 +41,11 @@ a partially provisioned home. Home resolution order is `--home`, then
 
 ## 2. Register the evidence source
 
-Both `--bin` and `--config` must exist at registration time — create a
-placeholder executable and config first (only the executable needs the
-execute bit), in the same shell since the next command reuses `$DEMO`:
+Only `--config` is checked at registration time — it must name an
+existing regular file. `--bin` is recorded verbatim and resolved when
+the source is spawned, so a missing binary fails at `sync` as a source
+error, not here. Create the stub and config in the same shell since the
+next command reuses `$DEMO`:
 
 ```sh
 DEMO=/tmp/rui-demo-taisan && mkdir -p "$DEMO"
@@ -56,8 +58,9 @@ rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/tai
 {"schema_version":"rui-output/1","query":{"command":"source add","home":"/tmp/rui-demo","id":"taisan-local","kind":"taisan"},"source":"taisan-local","last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":261}
 ```
 
-A missing `--bin` or `--config` file is a usage error (exit 2). Exactly
-one source is registered per home. `source add` writes `config.toml`
+A missing or non-regular `--config` is a usage error (exit 2); `--bin`
+is not checked at registration. Exactly one source is registered per
+home. `source add` writes `config.toml`
 only — it never invokes the source.
 
 ## 3. Sync
