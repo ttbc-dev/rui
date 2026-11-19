@@ -316,6 +316,106 @@ fn absent_artifact_is_an_explicit_protocol_error() {
 }
 
 #[test]
+fn artifact_size_mismatch_taxonomy() {
+    // Under-delivered bytes are a source fault (3); over-delivered are
+    // a contract violation (2).
+    for (env, want) in [
+        (("RUI_FAKE_TAISAN_TRUNC", "10"), 3u8),
+        (("RUI_FAKE_TAISAN_PAD", "10"), 2u8),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tape = tape(
+            dir.path(),
+            &[
+                (
+                    "artifacts/fetch-observations.json",
+                    "artifact-observations.json",
+                ),
+                ("artifacts/observations.json", "artifact-observations.bin"),
+            ],
+        );
+        let bin = wrapper(
+            dir.path(),
+            &format!("fake-{want}"),
+            &[
+                ("RUI_FAKE_TAISAN_TAPE", tape.display().to_string()),
+                (env.0, env.1.to_string()),
+            ],
+        );
+        let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
+        let err = src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap_err();
+        assert_eq!(exit_code(&err), want, "{}: {err:?}", env.0);
+    }
+}
+
+#[test]
+fn stdout_bound_fires_exactly_at_cap_plus_one() {
+    for (bytes, over) in [(4096usize, false), (4097, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = wrapper(
+            dir.path(),
+            "fake",
+            &[
+                ("RUI_FAKE_TAISAN_MODE", "exact".to_string()),
+                ("RUI_FAKE_TAISAN_BYTES", bytes.to_string()),
+            ],
+        );
+        let mut src = process(&bin, Duration::from_secs(10), 4096);
+        let err = src.export_page(&export_req(None, None)).unwrap_err();
+        if over {
+            assert!(matches!(err, SourceError::Bound(_)), "{bytes}: {err:?}");
+        } else {
+            // Exactly at the cap reaches decode — which then fails as
+            // undecodable output, never a bound violation.
+            assert!(matches!(err, SourceError::Invalid(_)), "{bytes}: {err:?}");
+        }
+    }
+}
+
+#[test]
+fn error_envelope_with_nonzero_exit_stays_authoritative() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "fake",
+        &[
+            ("RUI_FAKE_TAISAN_MODE", "error".to_string()),
+            (
+                "RUI_FAKE_TAISAN_ERROR",
+                fixture_dir()
+                    .join("errors/checkpoint-expired.json")
+                    .display()
+                    .to_string(),
+            ),
+            ("RUI_FAKE_TAISAN_EXIT", "7".to_string()),
+        ],
+    );
+    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
+    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    assert!(matches!(err, SourceError::Protocol(_)), "{err:?}");
+    assert_eq!(exit_code(&err), 5);
+}
+
+#[test]
+fn stderr_tail_survives_a_giant_dump() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "fake",
+        &[("RUI_FAKE_TAISAN_MODE", "giant-stderr".to_string())],
+    );
+    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
+    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let SourceError::Unavailable(msg) = err else {
+        panic!("expected Unavailable, got {err:?}");
+    };
+    assert!(
+        msg.contains("END-MARKER"),
+        "diagnostic tail must keep the end of stderr: {msg}"
+    );
+}
+
+#[test]
 fn accepted_artifact_without_output_is_a_source_fault() {
     let dir = tempfile::tempdir().unwrap();
     let tape = tape(

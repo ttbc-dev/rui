@@ -434,6 +434,25 @@ fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, CappedRead> 
     }
 }
 
+/// Read the LAST `cap` bytes of `path` — the diagnostics that matter
+/// live at the end of a stderr dump, not its head.
+fn read_tail(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(cap)))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// The stderr tail for error messages: last `STDERR_CAP` bytes read,
+/// last 512 bytes kept.
+fn stderr_tail(path: &std::path::Path) -> String {
+    let bytes = read_tail(path, STDERR_CAP).unwrap_or_default();
+    tail_chars(String::from_utf8_lossy(&bytes).trim(), 512).to_string()
+}
+
 /// Byte-safe tail of `s`: at most `max` bytes ending on a char
 /// boundary — `String` slicing panics mid-codepoint.
 fn tail_chars(s: &str, max: usize) -> &str {
@@ -470,10 +489,16 @@ impl ProcessSource {
     /// Spawn `args`, bound the run to `call_timeout`, and drain the
     /// captured output files. A deadline breach kills the child and is
     /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
+    ///
+    /// File-size watches bound disk consumption while the child still
+    /// runs: captured stdout may not exceed `max_stdout_bytes`, stderr
+    /// `STDERR_CAP`, and each `watch` entry its own cap — a breach
+    /// kills the child and is a bound violation, not a timeout.
     fn call(
         &mut self,
         dir: &CallDir,
         args: &[&std::ffi::OsStr],
+        watch: &[(&std::path::Path, u64)],
     ) -> Result<CallOutput, SourceError> {
         let stdout_path = dir.path.join("stdout");
         let stderr_path = dir.path.join("stderr");
@@ -500,6 +525,32 @@ impl ProcessSource {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if std::time::Instant::now() < deadline => {
+                    // Bound disk consumption while the child still
+                    // runs: a producer filling $TMPDIR is killed
+                    // before the deadline, classified as the bound
+                    // violation it is.
+                    for (path, cap, name) in [
+                        (
+                            stdout_path.as_path(),
+                            self.max_stdout_bytes,
+                            "export_json_bytes",
+                        ),
+                        (stderr_path.as_path(), STDERR_CAP, "stderr capture"),
+                    ]
+                    .into_iter()
+                    .chain(watch.iter().map(|(p, cap)| (*p, *cap, "watch")))
+                    {
+                        if std::fs::metadata(path)
+                            .map(|m| m.len() > cap)
+                            .unwrap_or(false)
+                        {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(SourceError::Bound(format!(
+                                "limit_exceeded: {name} during source-call (cap {cap} bytes)"
+                            )));
+                        }
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Ok(None) => {
@@ -523,19 +574,25 @@ impl ProcessSource {
         // A failed stdout read is a local IO fault, not "empty
         // output" — propagate it instead of decoding silence into a
         // wrong class. Output is bounded BEFORE parse: a producer that
-        // writes past the configured bound hits a class-2 limit error,
-        // not an unbounded allocation or a truncated decode. stderr is
-        // diagnostic-only: bounded and best-effort so its read failure
-        // can't discard a decodable envelope.
+        // writes past the configured bound hits a class-2 limit error
+        // — or class-3 when it also crashed, a dying producer being a
+        // source fault first — never an unbounded allocation or a
+        // truncated decode. stderr is diagnostic-only: its tail is
+        // best-effort so a read failure can't discard a decodable
+        // envelope.
         let stdout = read_capped(&stdout_path, self.max_stdout_bytes).map_err(|e| match e {
             CappedRead::Io(e) => SourceError::Unavailable(format!("read captured stdout: {e}")),
+            CappedRead::Over if !status.success() => SourceError::Unavailable(format!(
+                "source exited non-zero after writing over-bound output: {}",
+                stderr_tail(&stderr_path)
+            )),
             CappedRead::Over => SourceError::Bound(format!(
                 "limit_exceeded: export_json_bytes during source-call (cap {} bytes)",
                 self.max_stdout_bytes
             )),
         })?;
-        let stderr = read_capped(&stderr_path, STDERR_CAP).unwrap_or_default();
-        let stderr_lossy = String::from_utf8_lossy(&stderr);
+        let stderr_bytes = read_tail(&stderr_path, STDERR_CAP).unwrap_or_default();
+        let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
         let stderr_tail = tail_chars(stderr_lossy.trim(), 512).to_string();
         Ok(CallOutput {
             stdout,
@@ -587,7 +644,7 @@ impl EvidenceSource for ProcessSource {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
         self.temp_counter = self.temp_counter.wrapping_add(1);
         let dir = CallDir::create(self.temp_counter)?;
-        let out = self.call(&dir, &args)?;
+        let out = self.call(&dir, &args, &[])?;
         let envelope =
             Self::decode_or_unavailable(&out, |raw| decode_and_validate_export(raw, request))?;
         let as_of = envelope.as_of;
@@ -621,7 +678,14 @@ impl EvidenceSource for ProcessSource {
         ];
         let args_refs: Vec<&std::ffi::OsStr> =
             args.iter().map(std::ffi::OsString::as_os_str).collect();
-        let out = self.call(&dir, &args_refs)?;
+        // The producer's output file may not exceed the contractual
+        // artifact cap — one byte over is already a violation, killed
+        // while it runs instead of after filling the disk.
+        let watch = [(
+            output_path.as_path(),
+            crate::protocol::MAX_ARTIFACT_BYTES as u64 + 1,
+        )];
+        let out = self.call(&dir, &args_refs, &watch)?;
         let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;
         let result = match envelope.status {
             crate::protocol::QueryStatus::Accepted => {
@@ -641,24 +705,24 @@ impl EvidenceSource for ProcessSource {
         if result.descriptor.sha256 != request.sha256 {
             return Err(SourceError::Invalid(ValidationError::ArtifactDigest));
         }
-        // `accepted` without a readable output file is a producer-side
-        // failure: the envelope claimed bytes_written the call did not
-        // deliver. The read is capped at the declared count + 1 — a
-        // producer that wrote far more than declared never causes an
-        // unbounded allocation.
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        std::fs::File::open(&output_path)
-            .map_err(|e| {
-                SourceError::Unavailable(format!(
-                    "source accepted but produced no readable artifact output: {e}"
-                ))
-            })?
-            .take(result.bytes_written.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| SourceError::Unavailable(format!("read artifact output: {e}")))?;
+        // Delivery taxonomy: an absent or SHORT file means the source
+        // could not deliver the bytes it accepted (source fault → 3);
+        // a LONGER file is a contract violation (bound → 2). The read
+        // is capped at the declared count, so a long file surfaces as
+        // `Over` — the declared count is wire-validated ≤ 8 MiB, so
+        // the cap never produces an unbounded allocation.
+        let bytes = read_capped(&output_path, result.bytes_written).map_err(|e| match e {
+            CappedRead::Io(e) => SourceError::Unavailable(format!(
+                "source accepted but produced no readable artifact output: {e}"
+            )),
+            CappedRead::Over => SourceError::Invalid(ValidationError::ArtifactLength),
+        })?;
         if bytes.len() as u64 != result.bytes_written {
-            return Err(SourceError::Invalid(ValidationError::ArtifactLength));
+            return Err(SourceError::Unavailable(format!(
+                "source accepted but delivered {} of {} declared artifact bytes",
+                bytes.len(),
+                result.bytes_written
+            )));
         }
         Ok(bytes)
     }

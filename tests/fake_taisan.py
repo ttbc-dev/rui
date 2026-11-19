@@ -27,6 +27,16 @@ Test hooks:
                           envelope's result.protocol_version to this value
 - RUI_FAKE_TAISAN_NO_BIN  in artifact replay, emit the accepted envelope
                           but skip writing the --output payload
+- RUI_FAKE_TAISAN_TRUNC   in artifact replay, truncate the --output
+                          payload to N bytes
+- RUI_FAKE_TAISAN_PAD     in artifact replay, append N 'z' bytes to the
+                          --output payload
+- RUI_FAKE_TAISAN_EXIT    override the exit code (error mode)
+- RUI_FAKE_TAISAN_BYTES   mode "exact": print exactly this many 'x'
+                          bytes (read_capped boundary pins)
+- RUI_FAKE_TAISAN_STDERR  mode "giant-stderr": dump N bytes (default
+                          8192) + END-MARKER to stderr, garbage to
+                          stdout, exit 7
 """
 
 import json
@@ -37,6 +47,9 @@ from pathlib import Path
 
 
 def flag(args, name):
+    # A value starting with '-' is treated as absent: it is the next
+    # flag, not a value. Tokens legitimately starting with '-' would
+    # need a different sentinel — none exist in the fixture corpus.
     if name not in args:
         return None
     i = args.index(name)
@@ -50,6 +63,10 @@ def main():
     if log:
         with open(log, "a") as f:
             f.write(json.dumps(args) + "\n")
+
+    rc_override = os.environ.get("RUI_FAKE_TAISAN_EXIT")
+    if rc_override is not None:
+        rc_override = int(rc_override)
 
     mode = os.environ.get("RUI_FAKE_TAISAN_MODE", "replay")
     if mode == "garbage":
@@ -66,9 +83,22 @@ def main():
     if mode == "huge":
         sys.stdout.write("x" * (1024 * 1024) + "\n")
         return 0
+    if mode == "exact":
+        sys.stdout.write("x" * int(os.environ["RUI_FAKE_TAISAN_BYTES"]))
+        return 0
+    if mode == "giant-stderr":
+        sys.stderr.write(
+            "y" * int(os.environ.get("RUI_FAKE_TAISAN_STDERR", "8192"))
+            + "END-MARKER"
+        )
+        print("this is not an envelope")
+        return 7
     if mode == "error":
         sys.stdout.write(Path(os.environ["RUI_FAKE_TAISAN_ERROR"]).read_text())
-        return 0
+        return rc_override or 0
+
+    if mode != "replay":
+        raise SystemExit(f"unknown RUI_FAKE_TAISAN_MODE {mode!r}")
 
     tape = Path(os.environ["RUI_FAKE_TAISAN_TAPE"])
     while args and args[0] == "--config":
@@ -111,9 +141,14 @@ def main():
             )
             return 9
         if not os.environ.get("RUI_FAKE_TAISAN_NO_BIN"):
-            Path(out).write_bytes(
-                (tape / f"artifact-{artifact_id}.bin").read_bytes()
-            )
+            payload = (tape / f"artifact-{artifact_id}.bin").read_bytes()
+            trunc = os.environ.get("RUI_FAKE_TAISAN_TRUNC")
+            pad = os.environ.get("RUI_FAKE_TAISAN_PAD")
+            if trunc is not None:
+                payload = payload[: int(trunc)]
+            if pad is not None:
+                payload = payload + b"z" * int(pad)
+            Path(out).write_bytes(payload)
         print(json.dumps(doc["envelope"]))
         return 0
 
