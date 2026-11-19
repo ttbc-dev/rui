@@ -781,11 +781,7 @@ fn sync_command(
 
     query.insert("command".to_string(), "sync".into());
 
-    let mut process = source::ProcessSource::new(
-        registered.bin.clone(),
-        registered.config.clone(),
-        config.limits.source_call_timeout,
-    );
+    let mut process = source::ProcessSource::new(registered.bin.clone(), registered.config.clone());
     let report = sync::sync(home, &mut process, &config.limits)?;
 
     let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);

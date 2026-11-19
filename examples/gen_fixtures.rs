@@ -337,6 +337,7 @@ fn main() {
         ("link-work-req", vec!["r1"]),
         ("link-work-inv", vec!["r1"]),
         ("binding-finding-inv", vec!["r1"]),
+        ("f-plain", vec!["r1"]),
     ] {
         let mut revs = Map::new();
         for revision in revisions {

@@ -35,6 +35,9 @@
   "exec-b": {
     "r1": "Synthetic retained observation for exec-b r1."
   },
+  "f-plain": {
+    "r1": "Synthetic retained observation for f-plain r1."
+  },
   "finding-a": {
     "r1": "Synthetic retained observation for finding-a r1.",
     "r2": "Synthetic retained observation for finding-a r2."
