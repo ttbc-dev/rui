@@ -277,8 +277,19 @@ fn mid_sequence_source_error_publishes_nothing() {
     assert_eq!(err.exit_class(), ExitClass::Source);
     assert_eq!(err.exit_code(), 3);
     assert!(state(&home).is_none(), "nothing published");
-    assert!(staging_entries(&home).is_empty(), "staging discarded");
+    // Issue #16 AC: a handled failure keeps its staging for diagnosis —
+    // the failed export's raw pages are the only copy (receipts only
+    // promote on a completed sequence). The next sync's P1 sweep
+    // reclaims it like a crash orphan.
+    assert_eq!(staging_entries(&home).len(), 1, "failed staging kept");
     assert!(receipt_dirs(&home).is_empty(), "no promoted receipts");
+
+    let mut retry = populated_source();
+    run(&home, &mut retry).unwrap();
+    assert!(
+        staging_entries(&home).is_empty(),
+        "next sync's P1 swept the failed staging"
+    );
 }
 
 #[test]

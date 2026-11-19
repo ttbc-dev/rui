@@ -1611,14 +1611,15 @@ fn sync_inner(
         return Err(e);
     }
 
-    // The merged s0 spec discards staging on failure as well as success —
-    // a later P1 sweep is the fallback if removal itself fails. (Issue
-    // #16's preserve-on-failure criterion diverges from the spec and is
-    // flagged for a human decision on its PR.)
+    // Failure paths keep their staging for diagnosis (issue #16 AC):
+    // the dir is unsearched scratch, and the next sync's P1 sweep
+    // reclaims it like a crash orphan — the same bound either way.
     let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at, started);
-    // Cleanup failure is non-fatal: an orphaned dir is reclaimed by the
-    // next sync's P1 sweep, so the report/error stands.
-    let _ = staging.cleanup();
+    if result.is_ok() {
+        // Cleanup failure is non-fatal: an orphaned dir is reclaimed by
+        // the next sync's P1 sweep, so the report stands.
+        let _ = staging.cleanup();
+    }
     result
 }
 
