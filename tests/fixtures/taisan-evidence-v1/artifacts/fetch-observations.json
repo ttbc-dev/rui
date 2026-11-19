@@ -11,11 +11,11 @@
     "execution_id": null,
     "reason": null,
     "result": {
-      "bytes_written": 4104,
+      "bytes_written": 4183,
       "descriptor": {
         "artifact_id": "observations",
         "availability": "available",
-        "byte_length": 4104,
+        "byte_length": 4183,
         "identity": {
           "installation_id": "install-fixture",
           "revision": "r1",
@@ -24,7 +24,7 @@
           "store_epoch": "epoch-fixture"
         },
         "media_type": "application/json",
-        "sha256": "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2"
+        "sha256": "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4"
       },
       "protocol_version": "rui-evidence/1"
     },
@@ -42,6 +42,6 @@
   "request": {
     "artifact_id": "observations",
     "protocol_version": "rui-evidence/1",
-    "sha256": "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2"
+    "sha256": "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4"
   }
 }

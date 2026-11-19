@@ -20,6 +20,7 @@ use crate::protocol::{
     decode_and_validate_export, decode_artifact_envelope,
 };
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 /// One export page plus the raw response bytes receipts store verbatim.
 #[derive(Debug)]
@@ -50,11 +51,14 @@ pub enum SourceError {
     Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
-    /// The per-call deadline was exceeded.
-    Timeout(String),
+    /// A local filesystem fault in the adapter's own scratch/capture
+    /// handling — never a source fault (exit 4, not 3).
+    Local(String),
     /// Captured output exceeded the configured bound — a bound
     /// violation (class 2), reported before any parse attempt.
     Bound(String),
+    /// The per-call deadline was exceeded.
+    Timeout(String),
 }
 
 impl SourceError {
@@ -71,8 +75,9 @@ impl SourceError {
             Self::Protocol(reason) => classify_reason(reason),
             Self::Invalid(error) => classify_validation(error),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
-            Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
+            Self::Local(msg) => RuiError::store(msg.clone()),
             Self::Bound(msg) => RuiError::schema(msg.clone()),
+            Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
         }
     }
 }
@@ -144,15 +149,33 @@ fn code_name(reason: &ProtocolError) -> String {
 
 /// Read-only evidence source (plan §9). `&mut self` because real
 /// adapters hold process state; the fixture replays a tape.
+///
+/// Both calls carry the configured per-call deadline
+/// (`Limits::source_call_timeout`, RM-2). Enforcing it is the adapter's
+/// responsibility — it owns the transport and must return
+/// [`SourceError::Timeout`] when the budget elapses, which the sync
+/// engine classifies as a source fault (exit 3). The engine checks the
+/// separate 180 s sync deadline (RM-13, exit 2) between calls only and
+/// never pre-empts a blocking adapter call.
 pub trait EvidenceSource {
     /// Fetch the next export page for `request` (initial or cursor /
-    /// checkpoint continuation). Success yields raw + validated page;
-    /// structured producer errors surface as `SourceError::Protocol`.
-    fn export_page(&mut self, request: &ExportRequest) -> Result<FetchedPage, SourceError>;
+    /// checkpoint continuation) within `timeout`. Success yields raw +
+    /// validated page; structured producer errors surface as
+    /// `SourceError::Protocol`.
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError>;
 
-    /// Fetch one artifact's bytes for `request`. The digest check is the
-    /// caller's job (object store); this call returns the raw payload.
-    fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError>;
+    /// Fetch one artifact's bytes for `request` within `timeout`. The
+    /// digest check is the caller's job (object store); this call returns
+    /// the raw payload.
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError>;
 }
 
 /// A source that replays `rui-evidence/1` fixture documents.
@@ -256,7 +279,11 @@ fn split_doc(doc_bytes: &[u8], doc: &serde_json::Value) -> (Option<serde_json::V
 }
 
 impl EvidenceSource for FixtureSource {
-    fn export_page(&mut self, request: &ExportRequest) -> Result<FetchedPage, SourceError> {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        _timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
         let doc = self
             .export_docs
             .pop_front()
@@ -282,7 +309,11 @@ impl EvidenceSource for FixtureSource {
         }
     }
 
-    fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError> {
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
         let doc = self
             .artifacts
             .get(&request.artifact_id)
@@ -321,7 +352,7 @@ impl EvidenceSource for FixtureSource {
 /// taisan --config CONFIG evidence artifact --id I --sha256 D --output P
 /// ```
 ///
-/// One spawned process per call, bounded by `call_timeout`. Child output
+/// One spawned process per call, bounded by the call's `timeout`. Child output
 /// is redirected to unique temporary files rather than pipes: a page may
 /// outgrow a pipe buffer and a `try_wait` poll would then see a child
 /// blocked mid-write as "still running" until the deadline fired. The
@@ -331,10 +362,10 @@ impl EvidenceSource for FixtureSource {
 pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
-    call_timeout: std::time::Duration,
-    /// Cap on captured stdout bytes, checked before any parse — the
+    /// Cap on each capture file, enforced while the child runs and
+    /// again before the stdout bytes are read into memory — the
     /// `export_json_bytes` bound applied per call.
-    max_stdout_bytes: u64,
+    max_capture_bytes: u64,
     /// Base counter for per-call scratch dir names; collisions are
     /// resolved by `CallDir::create` retrying with a bumped suffix.
     temp_counter: u64,
@@ -344,7 +375,6 @@ pub struct ProcessSource {
 /// store verbatim as receipts.
 struct CallOutput {
     stdout: Vec<u8>,
-    stderr_tail: String,
     exit_ok: bool,
 }
 
@@ -385,14 +415,14 @@ impl CallDir {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
-                    return Err(SourceError::Unavailable(format!(
+                    return Err(SourceError::Local(format!(
                         "create source call dir {}: {e}",
                         path.display()
                     )));
                 }
             }
         }
-        Err(SourceError::Unavailable(
+        Err(SourceError::Local(
             "could not allocate a unique source call dir".to_string(),
         ))
     }
@@ -406,112 +436,60 @@ impl Drop for CallDir {
     }
 }
 
-/// How `read_capped` failed: a real IO fault, or the bound tripped.
-enum CappedRead {
-    Io(std::io::Error),
-    Over,
-}
-
-/// Captured stderr is diagnostics for an error tail — 64 KiB is far
-/// more than the 512-byte tail keeps.
-const STDERR_CAP: u64 = 64 * 1024;
-
-/// Read at most `cap` bytes of `path`; one byte past the cap reports
-/// [`CappedRead::Over`] instead of a truncated buffer, so callers
-/// classify the bound violation rather than parse partial bytes.
-fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, CappedRead> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(CappedRead::Io)?;
-    let mut buf = Vec::new();
-    let n = file
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(CappedRead::Io)?;
-    if n as u64 > cap {
-        Err(CappedRead::Over)
-    } else {
-        Ok(buf)
+/// Bound check on the capture files: a child still running gets
+/// killed when either stream exceeds the cap; a metadata failure is
+/// ignored here because the post-exit read surfaces real IO errors.
+fn check_capture_bound(
+    stdout_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+    max: u64,
+) -> Result<(), SourceError> {
+    for (path, name) in [(stdout_path, "stdout"), (stderr_path, "stderr")] {
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > max {
+            return Err(SourceError::Bound(format!(
+                "source call {name} exceeded {max} bytes"
+            )));
+        }
     }
-}
-
-/// Read the LAST `cap` bytes of `path` — the diagnostics that matter
-/// live at the end of a stderr dump, not its head.
-fn read_tail(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(cap)))?;
-    let mut buf = Vec::new();
-    // `take` keeps the bound even if the file grew since `metadata`.
-    file.take(cap).read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-/// The stderr tail for error messages: last `STDERR_CAP` bytes read,
-/// last 512 bytes kept.
-fn stderr_tail(path: &std::path::Path) -> String {
-    let bytes = read_tail(path, STDERR_CAP).unwrap_or_default();
-    tail_chars(String::from_utf8_lossy(&bytes).trim(), 512).to_string()
-}
-
-/// Byte-safe tail of `s`: at most `max` bytes ending on a char
-/// boundary — `String` slicing panics mid-codepoint.
-fn tail_chars(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
+    Ok(())
 }
 
 impl ProcessSource {
     /// `bin` and `config` come from the registered [`SourceConfig`];
-    /// `call_timeout` is the per-call `source_call_timeout` limit and
-    /// `max_stdout_bytes` the `export_json_bytes` bound applied to each
-    /// captured response before it is parsed.
+    /// each call's deadline is the `timeout` the trait passes
+    /// (`source_call_timeout`, RM-2) and `max_capture_bytes` bounds
+    /// each captured stream before its bytes are decoded.
     pub fn new(
         bin: impl Into<std::ffi::OsString>,
         config: impl Into<std::ffi::OsString>,
-        call_timeout: std::time::Duration,
-        max_stdout_bytes: u64,
+        max_capture_bytes: u64,
     ) -> Self {
         Self {
             bin: bin.into(),
             config: config.into(),
-            call_timeout,
-            max_stdout_bytes,
+            max_capture_bytes,
             temp_counter: 0,
         }
     }
 
-    /// Spawn `args`, bound the run to `call_timeout`, and drain the
+    /// Spawn `args`, bound the run to `timeout`, and drain the
     /// captured output files. A deadline breach kills the child and is
     /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
-    ///
-    /// File-size watches bound disk consumption while the child still
-    /// runs: captured stdout may not exceed `max_stdout_bytes` and each
-    /// `watch` entry its own cap — a breach kills the child and is a
-    /// bound violation regardless of the child's exit state (the kill
-    /// is rui's own bound enforcement). stderr is intentionally NOT
-    /// watched: it is diagnostic-only and must never change the
-    /// answer; its tail is truncated at read time instead.
     fn call(
         &mut self,
         dir: &CallDir,
         args: &[&std::ffi::OsStr],
-        watch: &[(&std::path::Path, u64, &'static str)],
+        timeout: Duration,
     ) -> Result<CallOutput, SourceError> {
         let stdout_path = dir.path.join("stdout");
         let stderr_path = dir.path.join("stderr");
         // create_new: inside our own dir this can only fail on a real
         // IO problem, but staying exclusive keeps the invariant local.
         let stdout_file = std::fs::File::create_new(&stdout_path)
-            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
+            .map_err(|e| SourceError::Local(format!("prepare source call capture: {e}")))?;
         let stderr_file = std::fs::File::create_new(&stderr_path)
-            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
+            .map_err(|e| SourceError::Local(format!("prepare source call capture: {e}")))?;
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
             .arg(&self.config)
@@ -524,52 +502,19 @@ impl ProcessSource {
                 SourceError::Unavailable(format!("spawn {}: {e}", self.bin.to_string_lossy()))
             })?;
 
-        let deadline = std::time::Instant::now() + self.call_timeout;
+        // A deadline so large it overflows `Instant` means "no
+        // effective deadline" — never a panic on a config value.
+        let deadline = std::time::Instant::now().checked_add(timeout);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    // Bound disk consumption while the child still
-                    // runs — best-effort; the post-exit capped reads
-                    // are the hard bound. stdout/artifact breaches
-                    // kill and classify Bound (rui's own enforcement,
-                    // class 2 regardless of child exit state). stderr
-                    // is diagnostics: a breach kills the child to
-                    // bound the disk but never decides the answer —
-                    // classification falls through to the normal
-                    // exit-status + stdout rules.
-                    if std::fs::metadata(&stderr_path)
-                        .map(|m| m.len() > STDERR_CAP)
-                        .unwrap_or(false)
+                Ok(None) if deadline.is_none_or(|d| std::time::Instant::now() < d) => {
+                    if let Err(e) =
+                        check_capture_bound(&stdout_path, &stderr_path, self.max_capture_bytes)
                     {
                         let _ = child.kill();
-                        match child.wait() {
-                            Ok(status) => break status,
-                            Err(_) => {
-                                return Err(SourceError::Unavailable(
-                                    "reap source call after stderr bound kill".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    for (path, cap, name) in [(
-                        stdout_path.as_path(),
-                        self.max_stdout_bytes,
-                        "export_json_bytes",
-                    )]
-                    .into_iter()
-                    .chain(watch.iter().map(|(p, cap, name)| (*p, *cap, *name)))
-                    {
-                        if std::fs::metadata(path)
-                            .map(|m| m.len() > cap)
-                            .unwrap_or(false)
-                        {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(SourceError::Bound(format!(
-                                "limit_exceeded: {name} during source-call (cap {cap} bytes)"
-                            )));
-                        }
+                        let _ = child.wait();
+                        return Err(e);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -578,7 +523,7 @@ impl ProcessSource {
                     let _ = child.wait();
                     return Err(SourceError::Timeout(format!(
                         "source call exceeded {:?}",
-                        self.call_timeout
+                        timeout
                     )));
                 }
                 Err(e) => {
@@ -591,29 +536,18 @@ impl ProcessSource {
             }
         };
 
+        // The child may have flushed past the bound between the last
+        // poll and exit — re-check before paying the read.
+        check_capture_bound(&stdout_path, &stderr_path, self.max_capture_bytes)?;
         // A failed stdout read is a local IO fault, not "empty
         // output" — propagate it instead of decoding silence into a
-        // wrong class. Output is bounded BEFORE parse: a producer that
-        // writes past the configured bound hits a class-2 limit error
-        // — or class-3 when it also crashed, a dying producer being a
-        // source fault first — never an unbounded allocation or a
-        // truncated decode. stderr is diagnostic-only: its tail is
-        // best-effort so a read failure can't discard a decodable
-        // envelope.
-        let tail = stderr_tail(&stderr_path);
-        let stdout = read_capped(&stdout_path, self.max_stdout_bytes).map_err(|e| match e {
-            CappedRead::Io(e) => SourceError::Unavailable(format!("read captured stdout: {e}")),
-            CappedRead::Over if !status.success() => SourceError::Unavailable(format!(
-                "source exited non-zero after writing over-bound output: {tail}"
-            )),
-            CappedRead::Over => SourceError::Bound(format!(
-                "limit_exceeded: export_json_bytes during source-call (cap {} bytes)",
-                self.max_stdout_bytes
-            )),
-        })?;
+        // wrong class. stderr is producer-controlled text: it stays in
+        // the scratch dir and never enters rui's diagnostics, which the
+        // contract forbids from carrying host paths or credentials.
+        let stdout = std::fs::read(&stdout_path)
+            .map_err(|e| SourceError::Local(format!("read captured stdout: {e}")))?;
         Ok(CallOutput {
             stdout,
-            stderr_tail: tail,
             exit_ok: status.success(),
         })
     }
@@ -631,8 +565,7 @@ impl ProcessSource {
         match decode(&out.stdout) {
             Ok(d) => Ok(d),
             Err(e) if !out.exit_ok => Err(SourceError::Unavailable(format!(
-                "source exited with undecodable output ({e}): {}",
-                out.stderr_tail
+                "source exited with undecodable output ({e})"
             ))),
             Err(e) => Err(SourceError::Invalid(e)),
         }
@@ -640,7 +573,11 @@ impl ProcessSource {
 }
 
 impl EvidenceSource for ProcessSource {
-    fn export_page(&mut self, request: &ExportRequest) -> Result<FetchedPage, SourceError> {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
         let mut args: Vec<std::ffi::OsString> = vec![
             "evidence".into(),
             "export".into(),
@@ -661,7 +598,7 @@ impl EvidenceSource for ProcessSource {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
         self.temp_counter = self.temp_counter.wrapping_add(1);
         let dir = CallDir::create(self.temp_counter)?;
-        let out = self.call(&dir, &args, &[])?;
+        let out = self.call(&dir, &args, timeout)?;
         let envelope =
             Self::decode_or_unavailable(&out, |raw| decode_and_validate_export(raw, request))?;
         let as_of = envelope.as_of;
@@ -677,7 +614,11 @@ impl EvidenceSource for ProcessSource {
         }
     }
 
-    fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError> {
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
         // The call's scratch dir also holds the producer's output file —
         // it drops (removing leftovers) when this function returns.
         self.temp_counter = self.temp_counter.wrapping_add(1);
@@ -695,16 +636,7 @@ impl EvidenceSource for ProcessSource {
         ];
         let args_refs: Vec<&std::ffi::OsStr> =
             args.iter().map(std::ffi::OsString::as_os_str).collect();
-        // The producer's output file may not exceed the contractual
-        // artifact cap — past it, kill early instead of after filling
-        // the disk (an exactly-MAX+1 file is still caught by the
-        // post-call length check).
-        let watch = [(
-            output_path.as_path(),
-            crate::protocol::MAX_ARTIFACT_BYTES as u64,
-            "artifact output",
-        )];
-        let out = self.call(&dir, &args_refs, &watch)?;
+        let out = self.call(&dir, &args_refs, timeout)?;
         let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;
         let result = match envelope.status {
             crate::protocol::QueryStatus::Accepted => {
@@ -724,24 +656,16 @@ impl EvidenceSource for ProcessSource {
         if result.descriptor.sha256 != request.sha256 {
             return Err(SourceError::Invalid(ValidationError::ArtifactDigest));
         }
-        // Delivery taxonomy: an absent or SHORT file means the source
-        // could not deliver the bytes it accepted (source fault → 3);
-        // a LONGER file is a contract violation (bound → 2). The read
-        // is capped at the declared count, so a long file surfaces as
-        // `Over` — the declared count is wire-validated ≤ 8 MiB, so
-        // the cap never produces an unbounded allocation.
-        let bytes = read_capped(&output_path, result.bytes_written).map_err(|e| match e {
-            CappedRead::Io(e) => SourceError::Unavailable(format!(
+        // `accepted` without a readable output file is a producer-side
+        // failure: the envelope claimed bytes_written the call did not
+        // deliver.
+        let bytes = std::fs::read(&output_path).map_err(|e| {
+            SourceError::Unavailable(format!(
                 "source accepted but produced no readable artifact output: {e}"
-            )),
-            CappedRead::Over => SourceError::Invalid(ValidationError::ArtifactLength),
+            ))
         })?;
         if bytes.len() as u64 != result.bytes_written {
-            return Err(SourceError::Unavailable(format!(
-                "source accepted but delivered {} of {} declared artifact bytes",
-                bytes.len(),
-                result.bytes_written
-            )));
+            return Err(SourceError::Invalid(ValidationError::ArtifactLength));
         }
         Ok(bytes)
     }
@@ -756,19 +680,6 @@ mod tests {
 
     fn fixture_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
-    }
-
-    #[test]
-    fn tail_chars_never_splits_a_codepoint() {
-        // 600 bytes of multibyte text — a byte-level slice would panic.
-        let s = "あ".repeat(200); // 3 bytes each
-        let tail = tail_chars(&s, 512);
-        assert!(tail.len() <= 512);
-        assert!(s.is_char_boundary(s.len() - tail.len()));
-        assert!(tail.ends_with('あ'));
-
-        assert_eq!(tail_chars("short", 512), "short");
-        assert_eq!(tail_chars("", 512), "");
     }
 
     fn doc(rel: &str) -> Vec<u8> {
@@ -808,7 +719,7 @@ mod tests {
         let request: ExportRequest = serde_json::from_value(doc_value["request"].clone()).unwrap();
         let mut source = FixtureSource::new();
         source.push_export_doc(serde_json::to_vec(&doc_value).unwrap());
-        source.export_page(&request)
+        source.export_page(&request, Duration::from_secs(30))
     }
 
     /// Register the fixture artifact receipt after `mutate`, keeping the
@@ -840,10 +751,14 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let first = source.export_page(&request).unwrap();
+        let first = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         assert!(first.page.next_cursor.is_some());
         request = request_after(&first.page);
-        let second = source.export_page(&request).unwrap();
+        let second = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         // Mid-sequence snapshot pinning: both pages share snapshot_seq
         // even though the fixture models a moving source.
         assert_eq!(first.page.snapshot_seq, second.page.snapshot_seq);
@@ -860,7 +775,9 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let fetched = source.export_page(&request).unwrap();
+        let fetched = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&fetched.raw).unwrap();
         assert!(value.get("request").is_none(), "raw leaked the request doc");
         assert_eq!(value["status"], "accepted");
@@ -876,7 +793,7 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        match source.export_page(&request) {
+        match source.export_page(&request, Duration::from_secs(30)) {
             Err(SourceError::Protocol(reason)) => {
                 assert_eq!(reason.code, ErrorCode::CheckpointExpired);
             }
@@ -894,7 +811,7 @@ mod tests {
             cursor: Some("wrong-cursor".to_string()),
             limit: 100,
         };
-        let _ = source.export_page(&request);
+        let _ = source.export_page(&request, Duration::from_secs(30));
     }
 
     #[test]
@@ -907,7 +824,7 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let _ = source.export_page(&request);
+        let _ = source.export_page(&request, Duration::from_secs(30));
     }
 
     #[test]
@@ -922,9 +839,11 @@ mod tests {
         let request = ArtifactRequest {
             protocol_version: ProtocolVersion::V1,
             artifact_id: "observations".to_string(),
-            sha256: "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2".to_string(),
+            sha256: "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4".to_string(),
         };
-        let bytes = source.fetch_artifact(&request).unwrap();
+        let bytes = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap();
         assert_eq!(bytes, payload);
         assert_eq!(crate::protocol::sha256(&bytes), request.sha256);
     }
@@ -949,7 +868,7 @@ mod tests {
                 artifact_id: "observations".to_string(),
                 sha256: String::new(),
             };
-            match source.fetch_artifact(&request) {
+            match source.fetch_artifact(&request, Duration::from_secs(30)) {
                 Err(SourceError::Protocol(reason)) => {
                     assert_eq!(reason.code, code, "{rel}");
                 }
@@ -1038,7 +957,9 @@ mod tests {
             cursor: Some("cursor-page-2".to_string()),
             limit: 100,
         };
-        let err = source.export_page(&request).unwrap_err();
+        let err = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(&err, SourceError::Invalid(ValidationError::BodyDigest)),
             "{err:?}"
@@ -1121,7 +1042,9 @@ mod tests {
         let (mut source, request) = artifact_with(|doc| {
             doc["envelope"]["result"]["descriptor"]["artifact_id"] = json!("other");
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1135,7 +1058,9 @@ mod tests {
             doc["envelope"]["result"]["descriptor"]["sha256"] =
                 serde_json::Value::String("0".repeat(64));
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(&err, SourceError::Invalid(ValidationError::ArtifactDigest)),
             "{err:?}"
@@ -1145,7 +1070,9 @@ mod tests {
         let (mut source, request) = artifact_with(|doc| {
             doc["envelope"]["result"]["descriptor"]["availability"] = json!("unavailable");
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1158,7 +1085,9 @@ mod tests {
         let (mut source, request) = artifact_with(|doc| {
             doc["envelope"]["result"]["bytes_written"] = json!(4103);
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(&err, SourceError::Invalid(ValidationError::ArtifactLength)),
             "{err:?}"
@@ -1169,7 +1098,9 @@ mod tests {
             doc["envelope"]["result"]["descriptor"]["byte_length"] =
                 json!(crate::protocol::MAX_ARTIFACT_BYTES as u64 + 1);
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -1198,7 +1129,9 @@ mod tests {
             serde_json::to_vec(&doc_value).unwrap(),
             empty.clone(),
         );
-        let bytes = source.fetch_artifact(&request).unwrap();
+        let bytes = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap();
         assert!(bytes.is_empty());
         assert_eq!(crate::protocol::sha256(&bytes), request.sha256);
     }
@@ -1220,7 +1153,9 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let fetched = source.export_page(&request).unwrap();
+        let fetched = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         assert_eq!(fetched.raw, bare.into_bytes());
     }
 

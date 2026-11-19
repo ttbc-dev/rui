@@ -58,7 +58,7 @@ refer to them.
 | P0 | `acquire-lock` | Take the exclusive home lock. Busy fails fast (exit 4). |
 | P1 | `open-staging` | Create `staging/<sync-id>/`. Remove orphan `staging/*` left by dead syncs — only safe now, under the exclusive lock. |
 | P2 | `fetch-pages` | Pull export pages, write each page's raw bytes verbatim to `staging/<sync-id>/pages/NNNN.json`. Pages are parsed and wire-validated as they arrive; nothing enters `graph/`. When the final `checkpoint` is staged, the complete page set is renamed to `receipts/<sync-id>/pages/` — receipts become durable *before* any commit attempt, so a post-commit crash cannot lose them. |
-| P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. |
+| P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available` and whose digest is not already stored under `objects/sha256/`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. An already-stored digest verifies in place and is not re-fetched. |
 | P4 | `normalize` | Run `normalize` over the full batch (read from `receipts/<sync-id>/pages/`) plus the store's retained-revision index (`StoredIndex`). Output is domain nodes/edges plus coverage, in memory only. |
 | P5 | `commit` | One graph transaction (see Commit boundary). The only phase that mutates published state. |
 | P6 | `report` | Emit exactly one sync-report JSON document on stdout, remove `staging/<sync-id>/` — the success path only; a failed sync keeps its staging for diagnosis. |
@@ -86,20 +86,21 @@ Ordering rules:
 
 Process adapter (P2/P3 transport): `sync` spawns the registered
 executable via argv only — no shell is invoked and no command strings
-are interpolated. Each call runs in a private per-call scratch
-directory (mode 0700 on Unix) under the system temp dir; stdout and
-stderr are redirected to files, so a verbose producer cannot deadlock
-on a full pipe. The child is polled against the per-call deadline; a breach is
-killed and reaped. File-size watches bound disk consumption while the
-child runs: captured stdout may not exceed `export_json_bytes` and the
-artifact output may not exceed the 8 MiB contractual cap — a breach is
-a bound violation (exit 2) regardless of the child's exit state. A
-stderr breach kills the child to bound the disk — the call is then
-classified by the decode-first rules defined in
-`docs/source-contract.md`; stderr content itself never decides the
-answer. After exit, stdout is read under
-the same cap before any parse, so a bound violation is reported rather
-than truncated into a decode.
+are interpolated. stdout and stderr are pipes drained on side threads,
+so a verbose producer cannot deadlock on a full pipe; stdout retains at
+most `export_json_bytes + 1` bytes and stderr is drained and discarded —
+producer-controlled text never enters diagnostics. The artifact call's
+`--output` path lives in a private per-call scratch directory (mode 0700
+on Unix) under the system temp dir, removed on return. The child is
+polled against the per-call deadline; a breach is killed and reaped. A
+size watch bounds the artifact output file while the child runs — a
+breach kills the child, and classification then waits for the exit
+status: a natural non-zero exit stays a source fault (exit 3), otherwise
+the bound violation (exit 2) is rui's own enforcement. Over-bound
+stdout is likewise classified by the child's exit status after the
+pipes drain, so the same producer behavior always maps to the same
+class; a bound violation is reported rather than truncated into a
+decode.
 
 Retry rules inside one invocation:
 
@@ -226,7 +227,7 @@ one JSON document, errors are never converted into empty success).
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
 | RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Source/fixture must be fixed |
-| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the decode-first rules (a typical killed producer leaves output that fails decode or wire validation on a non-zero exit → exit 3). stderr content itself never decides the answer | A validated envelope proceeds normally; otherwise nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
+| RM-23 | P2/P3 | Captured output exceeds a configured bound while the child runs — stdout past `export_json_bytes`, or the artifact `--output` file past the 8 MiB artifact cap | Over-bound stdout is classified by the child's own exit status: a clean exit (or rui's bound kill) is the bound violation → exit 2; a natural non-zero exit stays a source fault → exit 3. A breached artifact file kills the child and classifies the same way. stderr volume never kills the child and never enters diagnostics — it is drained and discarded | A valid envelope still answers normally; otherwise nothing published | Retry; a producer that emits unboundedly must be quieted or shrunk upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
 "passing" implementation cannot smuggle in duplicates, rebinding, or
@@ -289,9 +290,9 @@ Contractual bounds (not configurable):
 
 The process-adapter guard announced above is the third, smaller kind: hardcoded
 guards that bound rui's own resource use rather than any contract.
-Captured stderr is guarded at 64 KiB — a breach is disk protection, not
-a contract or limit error, so it kills the child and classifies by the
-normal rules (RM-23) rather than reporting `limit_exceeded`.
+The stderr drain retains only a bounded buffer purely to keep the pipe
+moving — the bytes are discarded, never classified, and never kill the
+child (RM-23).
 
 The `[limits]` table of `config.toml` carries the configurable values as
 `records_per_page`, `records_per_export`, `export_json_bytes`,

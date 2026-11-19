@@ -9,10 +9,12 @@ use rui::limits::Limits;
 use rui::lock::{HomeLock, LockMode};
 use rui::model::{CoverageCode, EdgeState, EvidenceClass};
 use rui::output::{ExitClass, RuiError};
-use rui::source::{EvidenceSource, FixtureSource};
+use rui::protocol::{ArtifactRequest, ExportRequest};
+use rui::source::{EvidenceSource, FetchedPage, FixtureSource, SourceError};
 use rui::sync::{self, CrashPoint, SyncReport};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
@@ -149,7 +151,7 @@ fn initial_sync_commits_export_end_to_end() {
     let object = home
         .path()
         .join("objects/sha256")
-        .join("9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2");
+        .join("f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4");
     assert_eq!(
         fs::read(&object).unwrap(),
         fs::read(fixture_dir().join("artifacts/observations.json")).unwrap()
@@ -178,6 +180,22 @@ fn initial_sync_commits_export_end_to_end() {
             .iter()
             .any(|c| c.class == EvidenceClass::History && c.code == CoverageCode::RetentionExpired),
         "the retention gap is coverage"
+    );
+
+    // RM-18: the report itself carries the declared coverage rows —
+    // the rows this export surfaced, not just a count.
+    assert!(
+        report.coverage.iter().any(
+            |c| c.class == EvidenceClass::Artifact && c.code == CoverageCode::SourceUnavailable
+        ),
+        "the report carries the unavailable-artifact coverage row"
+    );
+    assert!(
+        report
+            .coverage
+            .iter()
+            .any(|c| c.class == EvidenceClass::History && c.code == CoverageCode::RetentionExpired),
+        "the report carries the retention coverage row"
     );
 
     // RM-20: the correction is current, history is retained, the
@@ -225,6 +243,217 @@ fn resync_over_same_checkpoint_reports_unchanged() {
 }
 
 #[test]
+fn redelivering_committed_content_is_unchanged_and_refetches_nothing() {
+    let (_dir, home) = init_home();
+    let mut first = populated_source();
+    run(&home, &mut first).unwrap();
+
+    // A delta re-delivering page-01's records, links, gaps and artifact
+    // descriptors verbatim: every endpoint resolves against retained
+    // history exactly as in the original export, so the whole batch is
+    // already held.
+    let page01: serde_json::Value =
+        serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+    let mut result = page01["envelope"]["result"].clone();
+    // The source re-emits the retained window under fresh change
+    // sequences: identical bodies, so every record is already held.
+    // Shifting every change_seq by the same offset preserves the
+    // page's required ordering.
+    for coll in ["entities", "links"] {
+        for rec in result[coll].as_array_mut().unwrap() {
+            let seq = rec["change_seq"].as_u64().unwrap();
+            rec["change_seq"] = serde_json::json!(seq + 40);
+        }
+    }
+    let mut second = FixtureSource::new();
+    second.push_export_doc(delta_doc(
+        "checkpoint-populated",
+        "checkpoint-replay",
+        60,
+        move |page| {
+            page["entities"] = result["entities"].clone();
+            page["links"] = result["links"].clone();
+            page["gaps"] = result["gaps"].clone();
+            page["artifacts"] = result["artifacts"].clone();
+        },
+    ));
+    let report = run(&home, &mut second).unwrap();
+    assert!(report.records > 0, "the delta re-delivers held records");
+    assert_eq!(
+        report.artifacts, 0,
+        "stored objects verify in place — content addressing skips the fetch"
+    );
+    assert!(
+        report.unchanged,
+        "RM-21: redelivery of already-held content reports unchanged"
+    );
+}
+
+#[test]
+fn a_full_redelivery_of_stored_revisions_reports_unchanged() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    let first = run(&home, &mut source).unwrap();
+    assert!(!first.unchanged, "a first sync is all new");
+    assert_eq!(open(&home).ledger_rows().unwrap().len(), 45);
+
+    // A legal delta that re-emits both populated pages: page 1 resumes
+    // from the stored checkpoint while both pages declare `after_seq` 2,
+    // below the retention boundary's first record (`change_seq` 3). All
+    // 45 delivered revisions are already in the ledger, so the upsert
+    // adds no rows even though `records` counts every delivered one.
+    let mut replay = FixtureSource::new();
+    replay.push_export_doc(mutated_doc("populated/export-page-01.json", |doc| {
+        doc["request"]["after"] = serde_json::json!("checkpoint-populated");
+        doc["envelope"]["result"]["after_seq"] = serde_json::json!(2);
+    }));
+    replay.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        doc["envelope"]["result"]["after_seq"] = serde_json::json!(2);
+        doc["envelope"]["result"]["checkpoint"] = serde_json::json!("checkpoint-redelivered");
+    }));
+    replay.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+
+    let report = run(&home, &mut replay).unwrap();
+    assert_eq!(report.records, 45, "records counts delivered revisions");
+    assert!(
+        report.unchanged,
+        "RM-21: redelivering stored revisions adds nothing to the store"
+    );
+    assert_eq!(report.checkpoint, "checkpoint-redelivered");
+    let store = open(&home);
+    assert_eq!(store.ledger_rows().unwrap().len(), 45);
+    assert_eq!(
+        store.source_state().unwrap().unwrap().checkpoint,
+        "checkpoint-redelivered",
+        "the checkpoint still advances on an idempotent re-sync"
+    );
+}
+
+/// The populated page 2 without its declared Artifact gap: the raw-log
+/// descriptor still declares the artifact unavailable, so the absence is
+/// known from the descriptor alone.
+fn unavailable_descriptor_page_without_gap() -> Vec<u8> {
+    mutated_doc("populated/export-page-02.json", |doc| {
+        let gaps = doc["envelope"]["result"]["gaps"]
+            .as_array_mut()
+            .expect("populated page has gaps");
+        gaps.retain(|gap| gap["scope"]["kind"] != "artifact");
+    })
+}
+
+#[test]
+fn a_descriptor_declared_absence_commits_and_resyncs_unchanged() {
+    // RM-9/source-contract Class B: a descriptor declaring `unavailable`
+    // commits as Artifact coverage even when the page carries no matching
+    // Artifact gap. A redelivery of the same declaration must add no row.
+    let (_dir, home) = init_home();
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(unavailable_descriptor_page_without_gap());
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let first = run(&home, &mut source).unwrap();
+    assert!(!first.unchanged, "a first sync is all new");
+    let store = open(&home);
+    let coverage = store.coverage().unwrap();
+    let raw_log: Vec<_> = coverage
+        .iter()
+        .filter(|c| {
+            c.class == EvidenceClass::Artifact
+                && matches!(
+                    &c.scope,
+                    rui::model::CoverageScope::Artifact { artifact_id, .. }
+                        if artifact_id == "raw-log"
+                )
+        })
+        .collect();
+    assert_eq!(raw_log.len(), 1, "coverage: {coverage:?}");
+    assert_eq!(raw_log[0].code, CoverageCode::SourceUnavailable);
+    assert!(
+        raw_log[0].reason.contains("raw-log") && raw_log[0].reason.contains("unavailable"),
+        "the synthesized reason is descriptor-derived: {}",
+        raw_log[0].reason
+    );
+    let coverage_rows = coverage.len();
+    drop(store);
+
+    // Redeliver the same pages and the same descriptor declaration.
+    let mut replay = FixtureSource::new();
+    replay.push_export_doc(mutated_doc("populated/export-page-01.json", |doc| {
+        doc["request"]["after"] = serde_json::json!("checkpoint-populated");
+        doc["envelope"]["result"]["after_seq"] = serde_json::json!(2);
+    }));
+    replay.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        let page = &mut doc["envelope"]["result"];
+        page["after_seq"] = serde_json::json!(2);
+        page["checkpoint"] = serde_json::json!("checkpoint-redelivered");
+        let gaps = page["gaps"]
+            .as_array_mut()
+            .expect("populated page has gaps");
+        gaps.retain(|gap| gap["scope"]["kind"] != "artifact");
+    }));
+    replay.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let report = run(&home, &mut replay).unwrap();
+    assert!(
+        report.unchanged,
+        "RM-21: an identical descriptor declaration adds no coverage row"
+    );
+    let coverage = open(&home).coverage().unwrap();
+    assert_eq!(coverage.len(), coverage_rows, "coverage: {coverage:?}");
+    assert_eq!(
+        coverage
+            .iter()
+            .filter(|c| c.class == EvidenceClass::Artifact)
+            .count(),
+        1,
+        "the artifact absence is not doubled"
+    );
+}
+
+#[test]
+fn a_new_coverage_row_alone_is_not_unchanged() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // No records arrive, but one newly declared gap is a coverage change.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(delta_doc(
+        "checkpoint-populated",
+        "checkpoint-delta-gap",
+        46,
+        |page| {
+            page["entities"] = serde_json::json!([]);
+            page["links"] = serde_json::json!([]);
+            page["gaps"] = serde_json::json!([{
+                "code": "not_recorded",
+                "scope": {
+                    "kind": "revision",
+                    "record": {"source_id": "finding-z", "revision": "r1"}
+                },
+                "evidence_class": "body",
+                "reason": "never recorded"
+            }]);
+        },
+    ));
+    let report = run(&home, &mut delta).unwrap();
+    assert_eq!(report.records, 0);
+    assert_eq!(report.coverage.len(), 1);
+    assert!(!report.unchanged, "a new coverage row is not unchanged");
+}
+
+#[test]
 fn delta_endpoints_resolve_against_stored_history() {
     let (_dir, home) = init_home();
     let mut source = populated_source();
@@ -236,6 +465,10 @@ fn delta_endpoints_resolve_against_stored_history() {
     delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
     let report = run(&home, &mut delta).unwrap();
     assert_eq!(report.records, 1);
+    assert!(
+        !report.unchanged,
+        "a genuinely new revision is not an unchanged sync"
+    );
     assert_eq!(report.checkpoint, "checkpoint-delta");
 
     let store = open(&home);
@@ -277,8 +510,19 @@ fn mid_sequence_source_error_publishes_nothing() {
     assert_eq!(err.exit_class(), ExitClass::Source);
     assert_eq!(err.exit_code(), 3);
     assert!(state(&home).is_none(), "nothing published");
-    assert!(staging_entries(&home).is_empty(), "staging discarded");
+    // Issue #16 AC: a handled failure keeps its staging for diagnosis —
+    // the failed export's raw pages are the only copy (receipts only
+    // promote on a completed sequence). The next sync's P1 sweep
+    // reclaims it like a crash orphan.
+    assert_eq!(staging_entries(&home).len(), 1, "failed staging kept");
     assert!(receipt_dirs(&home).is_empty(), "no promoted receipts");
+
+    let mut retry = populated_source();
+    run(&home, &mut retry).unwrap();
+    assert!(
+        staging_entries(&home).is_empty(),
+        "next sync's P1 swept the failed staging"
+    );
 }
 
 #[test]
@@ -582,6 +826,92 @@ fn configured_limits_abort_without_publishing() {
     }
 }
 
+/// A fixture source that records the per-call deadline each adapter
+/// method receives and can force a timeout, proving the configured
+/// budget reaches the boundary rather than being silently dropped.
+struct RecordingSource {
+    inner: FixtureSource,
+    export_timeouts: Vec<Duration>,
+    artifact_timeouts: Vec<Duration>,
+    timeout_on_export: bool,
+}
+
+impl RecordingSource {
+    fn new(inner: FixtureSource) -> Self {
+        Self {
+            inner,
+            export_timeouts: Vec::new(),
+            artifact_timeouts: Vec::new(),
+            timeout_on_export: false,
+        }
+    }
+}
+
+impl EvidenceSource for RecordingSource {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
+        self.export_timeouts.push(timeout);
+        if self.timeout_on_export {
+            return Err(SourceError::Timeout("forced export timeout".to_string()));
+        }
+        self.inner.export_page(request, timeout)
+    }
+
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.artifact_timeouts.push(timeout);
+        self.inner.fetch_artifact(request, timeout)
+    }
+}
+
+#[test]
+fn configured_source_call_timeout_reaches_both_adapter_calls() {
+    let (_dir, home) = init_home();
+    let limits = Limits {
+        source_call_timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let mut source = RecordingSource::new(populated_source());
+    sync::sync(&home, &mut source, &limits).unwrap();
+    assert!(!source.export_timeouts.is_empty());
+    assert!(
+        source
+            .export_timeouts
+            .iter()
+            .all(|t| *t == Duration::from_secs(5))
+    );
+    assert_eq!(source.artifact_timeouts, vec![Duration::from_secs(5)]);
+
+    // The default configuration passes the documented 30 s budget.
+    let (_dir, home) = init_home();
+    let mut source = RecordingSource::new(populated_source());
+    sync::sync(&home, &mut source, &Limits::default()).unwrap();
+    assert!(
+        source
+            .export_timeouts
+            .iter()
+            .all(|t| *t == Duration::from_secs(30))
+    );
+    assert_eq!(source.artifact_timeouts, vec![Duration::from_secs(30)]);
+}
+
+#[test]
+fn adapter_timeout_is_a_source_failure_not_a_sync_limit() {
+    let (_dir, home) = init_home();
+    let mut source = RecordingSource::new(populated_source());
+    source.timeout_on_export = true;
+    let err = sync::sync(&home, &mut source, &Limits::default()).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Source);
+    assert_eq!(err.exit_code(), 3);
+    assert!(state(&home).is_none());
+}
+
 #[test]
 fn sync_deadline_is_a_limit_not_a_timeout() {
     let (_dir, home) = init_home();
@@ -598,10 +928,11 @@ fn sync_deadline_is_a_limit_not_a_timeout() {
 }
 
 #[test]
-fn a_staging_write_fault_is_a_store_error() {
-    // RM-14: filesystem faults classify as store errors (exit 4). A
-    // regular file standing where `staging/` should be fails every uid,
-    // root included — no permission bits involved.
+fn a_malformed_staging_entry_is_a_store_error_before_sync() {
+    // RM-14 plus the P0 layout rule: a regular file standing where
+    // `staging/` should be makes home.validate() reject the home as
+    // malformed, before the lock, staging or store phases run. Fails
+    // every uid, root included — no permission bits involved.
     let (_dir, home) = init_home();
     fs::remove_dir_all(home.path().join("staging")).unwrap();
     fs::write(home.path().join("staging"), b"not a directory").unwrap();
@@ -609,27 +940,201 @@ fn a_staging_write_fault_is_a_store_error() {
     let err = run(&home, &mut source).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
     assert_eq!(err.exit_code(), 4);
+    // The message names the offending layout entry, distinguishing the
+    // P0 layout rejection from a staging-phase create/write failure.
+    assert!(
+        err.message().contains("not a directory"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("staging"), "{}", err.message());
+    // P0 ran before anything published: the graph layout is still valid,
+    // so the known-absent state is observable (None, not unknown).
+    assert!(state(&home).is_none(), "malformed home published nothing");
+}
+
+/// A fixture source that breaks its own staging dir on the first fetch,
+/// so the P2 `write_page` boundary — not `Home::validate` — sees the
+/// fault. The home itself stays valid.
+struct BreakPagesSource {
+    inner: FixtureSource,
+    staging_root: PathBuf,
+    broken: bool,
+}
+
+impl BreakPagesSource {
+    fn new(inner: FixtureSource, home: &Home) -> Self {
+        Self {
+            inner,
+            staging_root: home.path().join("staging"),
+            broken: false,
+        }
+    }
+}
+
+impl EvidenceSource for BreakPagesSource {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
+        if !self.broken {
+            self.broken = true;
+            let dir = fs::read_dir(&self.staging_root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            // Replace the live `pages/` directory with a regular file:
+            // the next `write_page` fails at the staging boundary.
+            fs::remove_dir(dir.join("pages")).unwrap();
+            fs::write(dir.join("pages"), b"not a directory").unwrap();
+        }
+        self.inner.export_page(request, timeout)
+    }
+
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.inner.fetch_artifact(request, timeout)
+    }
 }
 
 #[test]
-fn a_store_open_fault_is_a_store_error() {
-    // RM-14 at the store boundary: the store engine failing to open
-    // fails the sync — exit 4 and the prior published state is intact.
+fn a_malformed_graph_entry_is_a_store_error_before_sync() {
+    // RM-14 plus the P0 layout rule: `graph/` replaced by a regular
+    // file is rejected by home.validate() as malformed, before
+    // GraphStore::open runs.
     let (_dir, home) = init_home();
     let mut source = populated_source();
     run(&home, &mut source).unwrap();
 
-    // A corrupt store: graph/ replaced by a regular file — the open
-    // fails as a store error and nothing about the checkpoint moves.
     fs::remove_dir_all(home.path().join("graph")).unwrap();
     fs::write(home.path().join("graph"), b"not a store").unwrap();
     let mut delta = FixtureSource::new();
     delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
     let err = run(&home, &mut delta).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
-    // The failed commit attempt cannot move the checkpoint; the home is
-    // corrupted, so verify via a fresh graph instead: the error itself
-    // is the store-class assertion.
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("not a directory"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("graph"), "{}", err.message());
+    // No state assertion: the corrupted home's graph is unreadable, so
+    // the published state is unknown, not known-empty.
+}
+
+#[test]
+fn a_staging_write_fault_is_a_store_error() {
+    // RM-14: a filesystem fault after a valid home and a live staging
+    // dir surfaces at the P2 `write_page` boundary — exit 4 and nothing
+    // published. The home stays well-formed, so this is not the
+    // `Home::validate` short-circuit.
+    let (_dir, home) = init_home();
+    let mut source = BreakPagesSource::new(populated_source(), &home);
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("pages/0000.json"),
+        "the fault must surface at the staging write, not home validation: {}",
+        err.message()
+    );
+    assert!(state(&home).is_none(), "nothing committed");
+}
+
+#[test]
+fn a_store_open_fault_is_a_store_error_and_prior_state_survives() {
+    // RM-14 at the store-open boundary: with a valid home, sync reaches
+    // `GraphStore::open`, and a held writer makes that open fail busy.
+    // The failed run publishes nothing and the prior checkpoint and
+    // ledger stay intact.
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+    let before_state = state(&home).unwrap();
+    let before_ledger = open(&home).ledger_rows().unwrap();
+    assert_eq!(before_ledger.len(), 45);
+
+    let held = open(&home);
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
+    let err = run(&home, &mut delta).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("graph store already open"),
+        "the fault must surface at GraphStore::open, not home validation: {}",
+        err.message()
+    );
+    drop(held);
+
+    assert_eq!(state(&home).unwrap(), before_state);
+    assert_eq!(open(&home).ledger_rows().unwrap(), before_ledger);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_receipt_promotion_io_failure_is_a_store_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // RM-14: receipts/ read-only makes the P2 promote_pages rename
+    // fail — a store error (exit 4), staging retained for diagnosis,
+    // nothing published.
+    let (_dir, home) = init_home();
+    let receipts = home.path().join("receipts");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(
+        !staging_entries(&home).is_empty(),
+        "failed-sync staging is kept for diagnosis"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_artifact_rename_io_failure_is_a_store_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // RM-14: objects/sha256 read-only makes the P3 artifact rename fail
+    // after a successful fetch and digest verification — a store error,
+    // nothing published, staging retained.
+    let (_dir, home) = init_home();
+    let objects = home.path().join("objects").join("sha256");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(
+        !staging_entries(&home).is_empty(),
+        "failed-sync staging is kept for diagnosis"
+    );
+}
+
+#[test]
+fn graph_store_open_on_a_non_store_path_is_a_store_error() {
+    // The generic mapping: the store engine rejecting a path is a store
+    // failure (exit 4), never a success or an empty read.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph");
+    fs::write(&path, b"not a store").unwrap();
+    let err = match GraphStore::open(&path) {
+        Ok(_) => panic!("a non-store path must not open"),
+        Err(err) => err,
+    };
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
 }
 
 #[test]

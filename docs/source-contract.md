@@ -52,7 +52,9 @@ fails. Three branches:
 3. Output failing decode or wire validation on a zero exit is a schema
    failure (exit 2, RM-5).
 
-stderr is diagnostics only — it never decides the answer.
+stderr is drained and discarded — it never decides the answer and never
+enters rui's diagnostics (producer-controlled text is not a safe
+identifier).
 
 ## Snapshot and pagination guarantees rui relies on
 

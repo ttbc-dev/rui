@@ -784,13 +784,17 @@ fn sync_command(
     let mut process = source::ProcessSource::new(
         registered.bin.clone(),
         registered.config.clone(),
-        config.limits.source_call_timeout,
         config.limits.export_json_bytes,
     );
     let report = sync::sync(home, &mut process, &config.limits)?;
 
     let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);
     envelope.last_sync = Some(report.checkpoint.clone());
+    envelope.coverage.insert(
+        "rows".to_string(),
+        serde_json::to_value(&report.coverage)
+            .map_err(|e| RuiError::store(format!("serialize coverage: {e}")))?,
+    );
     envelope.bundles = vec![
         serde_json::to_value(&report)
             .map_err(|e| RuiError::store(format!("serialize sync report: {e}")))?,
