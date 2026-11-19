@@ -56,7 +56,7 @@ pub struct HistoryReport {
 }
 
 /// One attempt's verification evidence.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum VerificationBinding {
     /// An asserted `VALIDATES` edge exists: the check ran against the
     /// attempt's result head.
@@ -184,7 +184,14 @@ pub fn history_bounded(
     }
 
     // ---- attempts bound to the finding ----------------------------------
-    let section = attempt_evidence(store, &matched, &coverage, inspected, max_rows, query.limit)?;
+    let section = attempt_evidence(
+        store,
+        &matched,
+        &coverage,
+        inspected,
+        max_rows,
+        Some(query.limit),
+    )?;
     let AttemptSection {
         bundles,
         missing: section_missing,
@@ -192,6 +199,7 @@ pub fn history_bounded(
         truncated: section_truncated,
         dropped,
         total_attempts,
+        findings_with_attempts: _,
         inspected: section_inspected,
     } = section;
     missing.extend(section_missing);
@@ -253,20 +261,24 @@ struct AttemptSection {
     truncated: bool,
     dropped: u64,
     total_attempts: usize,
+    /// Matched findings at least one asserted ADDRESSES edge resolves to
+    /// — a grounded match with none has no attempt evidence at all.
+    findings_with_attempts: HashSet<String>,
     inspected: u64,
 }
 
 /// Collect the repair attempts bound to `matched` findings through
 /// asserted `ADDRESSES` edges, their `VALIDATES` evidence, and the
 /// declared-but-unbound verification bindings — under the shared
-/// bounded-scan budget.
+/// bounded-scan budget. `limit: None` collects every bundle uncapped
+/// (recall applies its own cap after §8 sorting).
 fn attempt_evidence(
     store: &GraphStore,
     matched: &[&Node],
     coverage: &[Coverage],
     mut inspected: u64,
     max_rows: u64,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<AttemptSection, RuiError> {
     let mut missing: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -282,12 +294,20 @@ fn attempt_evidence(
 
     // ADDRESSES edges pointing at a matched finding; asserted_edges
     // already kept only the edges of each link record's latest ledger
-    // revision. One attempt per remediation record; several edges could
-    // bind the same attempt, so dedupe by attempt source_id.
-    let mut attempt_sids: Vec<String> = Vec::new();
-    let mut binding_for: HashMap<String, Edge> = HashMap::new();
-    let mut finding_for: HashMap<String, Node> = HashMap::new();
+    // revision. An attempt can address several findings (a work-level
+    // relation fans out), so evidence is collected per (attempt,
+    // finding) pair — every grounded match keeps its own bundle.
+    let mut attempt_order: Vec<String> = Vec::new();
+    let mut seen_attempts: HashSet<String> = HashSet::new();
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut bindings: HashMap<String, Vec<(Node, Edge)>> = HashMap::new();
+    let mut findings_with_attempts: HashSet<String> = HashSet::new();
     for edge in &addresses {
+        if inspected >= max_rows {
+            truncated = true;
+            missing.push("scan limit reached while resolving binding edges".to_string());
+            break;
+        }
         let Some(to) = store.node_at(&edge.to)? else {
             continue;
         };
@@ -299,14 +319,17 @@ fn attempt_evidence(
             continue;
         };
         inspected = inspected.saturating_add(1);
-        let sid = from.provenance.identity.source_id.as_str().to_string();
-        if binding_for.insert(sid.clone(), edge.clone()).is_none() {
-            finding_for.insert(sid.clone(), to.clone());
-            attempt_sids.push(sid);
+        let attempt_sid = from.provenance.identity.source_id.as_str().to_string();
+        let finding_sid = to.provenance.identity.source_id.as_str().to_string();
+        findings_with_attempts.insert(finding_sid.clone());
+        if seen_pairs.insert((attempt_sid.clone(), finding_sid)) {
+            bindings
+                .entry(attempt_sid.clone())
+                .or_default()
+                .push((to.clone(), edge.clone()));
         }
-        if inspected >= max_rows {
-            truncated = true;
-            break;
+        if seen_attempts.insert(attempt_sid.clone()) {
+            attempt_order.push(attempt_sid);
         }
     }
 
@@ -373,9 +396,9 @@ fn attempt_evidence(
     }
 
     let mut bundles: Vec<AttemptBundle> = Vec::new();
-    let total_attempts = attempt_sids.len();
+    let total_attempts = attempt_order.len();
     let mut evaluated = 0usize;
-    for sid in attempt_sids {
+    for sid in attempt_order {
         if inspected >= max_rows {
             truncated = true;
             break;
@@ -387,7 +410,6 @@ fn attempt_evidence(
             continue;
         };
         inspected = inspected.saturating_add(1);
-        let binding_edge = binding_for[&sid].clone();
 
         // Bound verifications: asserted VALIDATES edges ending at the
         // attempt. Edge provenance source_id is the emitting link record.
@@ -488,12 +510,16 @@ fn attempt_evidence(
             key(a).cmp(&key(b))
         });
 
-        bundles.push(AttemptBundle {
-            finding: finding_for[&sid].clone(),
-            attempt,
-            binding_edge,
-            verifications,
-        });
+        // One bundle per (attempt, finding) pair: an attempt that
+        // addresses several matched findings surfaces under each.
+        for (finding, binding_edge) in bindings.remove(&sid).unwrap_or_default() {
+            bundles.push(AttemptBundle {
+                finding,
+                attempt: attempt.clone(),
+                binding_edge,
+                verifications: verifications.clone(),
+            });
+        }
     }
 
     // ---- ordering, cap, status -------------------------------------------
@@ -508,6 +534,7 @@ fn attempt_evidence(
                 seq(&b.attempt).is_none(),
                 seq(&b.attempt),
                 b.attempt.provenance.identity.source_id.as_str().to_string(),
+                b.finding.provenance.identity.source_id.as_str().to_string(),
             )
         };
         key(a).cmp(&key(b))
@@ -521,11 +548,14 @@ fn attempt_evidence(
         ));
     }
 
-    let limit = limit.clamp(1, MAX_BUNDLES);
-    let dropped = bundles.len().saturating_sub(limit) as u64;
-    if dropped > 0 {
-        truncated = true;
-        bundles.truncate(limit);
+    let mut dropped = 0u64;
+    if let Some(limit) = limit {
+        let limit = limit.clamp(1, MAX_BUNDLES);
+        dropped = bundles.len().saturating_sub(limit) as u64;
+        if dropped > 0 {
+            truncated = true;
+            bundles.truncate(limit);
+        }
     }
 
     Ok(AttemptSection {
@@ -535,6 +565,7 @@ fn attempt_evidence(
         truncated,
         dropped,
         total_attempts,
+        findings_with_attempts,
         inspected,
     })
 }
@@ -696,7 +727,10 @@ pub fn recall_bounded(
         RecallTarget::Invariant(invariant_id) => {
             let invariants = store.current_nodes(NodeKind::Invariant)?;
             inspected = inspected.saturating_add(invariants.len() as u64);
-            let mut anchor_sids: HashSet<String> = HashSet::new();
+            // Anchor identity is (source_id, revision): an edge written
+            // against an older invariant revision is not a match for the
+            // current anchor — endpoints bind the revision they saw.
+            let mut anchors: HashMap<String, String> = HashMap::new();
             let mut interpreted_anchor = false;
             for n in &invariants {
                 let NodeData::Invariant(d) = &n.data else {
@@ -714,17 +748,21 @@ pub fn recall_bounded(
                                 n.provenance.identity.source_id
                             ));
                         }
-                        anchor_sids.insert(n.provenance.identity.source_id.as_str().to_string());
+                        anchors.insert(
+                            n.provenance.identity.source_id.as_str().to_string(),
+                            n.provenance.identity.revision.as_str().to_string(),
+                        );
                     }
                 }
             }
-            if anchor_sids.is_empty() {
+            if anchors.is_empty() {
                 if interpreted_anchor {
                     // The id exists only as model interpretation: we can
                     // neither confirm the anchor nor rule it out.
                     missing.push(format!(
                         "invariant `{invariant_id}` exists only as model interpretation and cannot ground a match"
                     ));
+                    interpretation_only += 1;
                 }
                 anchor_absent = true;
             } else {
@@ -735,13 +773,19 @@ pub fn recall_bounded(
                 for edge in &edges {
                     if inspected >= max_rows {
                         truncated = true;
+                        missing
+                            .push("scan limit reached while resolving violates edges".to_string());
                         break;
                     }
                     let Some(to) = store.node_at(&edge.to)? else {
                         continue;
                     };
                     inspected = inspected.saturating_add(1);
-                    if !anchor_sids.contains(to.provenance.identity.source_id.as_str()) {
+                    if anchors
+                        .get(to.provenance.identity.source_id.as_str())
+                        .map(String::as_str)
+                        != Some(to.provenance.identity.revision.as_str())
+                    {
                         continue;
                     }
                     let Some(from) = store.node_at(&edge.from)? else {
@@ -766,12 +810,12 @@ pub fn recall_bounded(
             }
         }
         RecallTarget::Category(category) => {
+            // The node scan above was monolithic, so per-element
+            // evaluation costs nothing — an early break would only fake
+            // partial exploration and turn real matches into a false
+            // abstain. Over-budget scans are flagged after matching.
             let mut uncategorized = 0usize;
             for n in &findings {
-                if inspected >= max_rows {
-                    truncated = true;
-                    break;
-                }
                 let NodeData::Finding(f) = &n.data else {
                     continue;
                 };
@@ -799,24 +843,43 @@ pub fn recall_bounded(
         }
     }
 
+    // The monolithic scans cannot page: when they pushed the row count
+    // past the exploration bound, say so rather than pretend the bound
+    // held (the count itself is the honest evidence).
+    if inspected > max_rows {
+        truncated = true;
+        missing.push(format!(
+            "scan budget {max_rows} rows exceeded during matching: {inspected} rows inspected"
+        ));
+    }
+
     // Findings whose own record is model interpretation can never ground
-    // a match either — drop them after the edge/category pass.
-    let mut matched: Vec<&Node> = findings
+    // a match either — but exclusions must be attributed honestly: a
+    // matched sid with no current finding node was retracted, not
+    // interpretation-grounded.
+    let finding_by_sid: HashMap<&str, &Node> = findings
         .iter()
-        .filter(|n| matched_sids.contains(&n.provenance.identity.source_id.as_str().to_string()))
+        .map(|n| (n.provenance.identity.source_id.as_str(), n))
         .collect();
-    let kept: HashSet<String> = matched
-        .iter()
-        .filter(|n| grounding(&n.provenance.assertion) != AssertionKind::ModelInterpretation)
-        .map(|n| n.provenance.identity.source_id.as_str().to_string())
-        .collect();
-    let dropped_interp = matched_sids.iter().filter(|s| !kept.contains(*s)).count();
-    interpretation_only += dropped_interp;
-    matched.retain(|n| kept.contains(n.provenance.identity.source_id.as_str()));
-    for n in &matched {
-        if grounding(&n.provenance.assertion) == AssertionKind::HumanInference {
-            inference.insert(n.provenance.identity.source_id.as_str().to_string(), true);
+    let mut matched: Vec<&Node> = Vec::new();
+    let mut no_current = 0usize;
+    for sid in &matched_sids {
+        match finding_by_sid.get(sid.as_str()) {
+            Some(n) => match grounding(&n.provenance.assertion) {
+                AssertionKind::ModelInterpretation => interpretation_only += 1,
+                AssertionKind::HumanInference => {
+                    inference.insert(sid.clone(), true);
+                    matched.push(n);
+                }
+                _ => matched.push(n),
+            },
+            None => no_current += 1,
         }
+    }
+    if no_current > 0 {
+        missing.push(format!(
+            "{no_current} matched finding record(s) have no current revision — likely retracted"
+        ));
     }
     if interpretation_only > 0 {
         missing.push(format!(
@@ -835,45 +898,38 @@ pub fn recall_bounded(
     });
 
     if matched.is_empty() {
-        if anchor_absent {
-            // Same absence semantics as history: coverage gaps mean the
-            // anchor may simply never have reached us — abstain rather
-            // than conclude "does not exist" (plan §8).
-            let mut record_gaps = false;
-            for cov in &coverage {
-                match &cov.scope {
-                    CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
-                        "artifact {artifact_id} not retrievable: {}",
-                        cov.reason
-                    )),
-                    _ => {
-                        record_gaps = true;
-                        missing.push(describe_coverage(cov));
-                    }
+        // Same absence semantics as history: record-scope coverage gaps
+        // mean some evidence may never have reached us, so a gap always
+        // surfaces as a missing condition (artifact gaps warn); they
+        // never conclude absence (plan §8).
+        let mut record_gaps = false;
+        for cov in &coverage {
+            match &cov.scope {
+                CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                    "artifact {artifact_id} not retrievable: {}",
+                    cov.reason
+                )),
+                _ => {
+                    record_gaps = true;
+                    missing.push(describe_coverage(cov));
                 }
             }
-            return Ok(HistoryReport {
-                // Gaps or excluded interpretations mean "cannot conclude",
-                // not "does not exist" — abstain rather than fabricate.
-                status: if record_gaps || interpretation_only > 0 {
-                    AnswerStatus::Abstained
-                } else {
-                    AnswerStatus::Unanswerable
-                },
-                bundles: Vec::new(),
-                last_sync,
-                coverage,
-                missing_conditions: missing,
-                warnings,
-                truncated,
-                dropped_bundles: 0,
-                rows_inspected: inspected,
-            });
         }
-        // The anchor/category is in scope but nothing grounds a match —
-        // honest abstention, never an error shaped as an answer.
+        let status = if anchor_absent {
+            if record_gaps || interpretation_only > 0 {
+                AnswerStatus::Abstained
+            } else {
+                AnswerStatus::Unanswerable
+            }
+        } else {
+            // The anchor/category is in scope but nothing grounds a
+            // match — honest abstention, never an error shaped as an
+            // answer. Declared gaps and a bounded scan stay visible in
+            // the conditions above.
+            AnswerStatus::Abstained
+        };
         return Ok(HistoryReport {
-            status: AnswerStatus::Abstained,
+            status,
             bundles: Vec::new(),
             last_sync,
             coverage,
@@ -888,8 +944,8 @@ pub fn recall_bounded(
     // The §8 order is match-kind → finding (source seq, stable id) →
     // attempt — so the recall cap must drop the tail of THAT order, not
     // of the attempt-primary order inside attempt_evidence. Collect
-    // uncapped, sort, then drop.
-    let section = attempt_evidence(store, &matched, &coverage, inspected, max_rows, usize::MAX)?;
+    // uncapped (None skips the internal cap), sort, then drop.
+    let section = attempt_evidence(store, &matched, &coverage, inspected, max_rows, None)?;
     let AttemptSection {
         mut bundles,
         missing: section_missing,
@@ -897,6 +953,7 @@ pub fn recall_bounded(
         truncated: section_truncated,
         dropped: _,
         total_attempts,
+        findings_with_attempts,
         inspected: section_inspected,
     } = section;
     missing.extend(section_missing);
@@ -930,10 +987,18 @@ pub fn recall_bounded(
     }
     evidence_notes(&matched, &bundles, &coverage, &mut missing, &mut warnings);
 
+    // A grounded match without any bound attempt is still a match —
+    // name it honestly instead of letting it vanish into the bundle set.
+    for n in &matched {
+        let sid = n.provenance.identity.source_id.as_str();
+        if !findings_with_attempts.contains(sid) {
+            missing.push(format!("finding {sid} has no recorded repair attempts"));
+        }
+    }
     let status = if bundles.is_empty() {
-        if total_attempts == 0 {
-            missing.push("no repair attempts are recorded for the matched finding(s)".to_string());
-        } else if !truncated {
+        if total_attempts > 0 && !truncated {
+            // Attempts exist in the ledger but none has a current
+            // revision — retracted, not absent.
             missing.push(format!(
                 "{total_attempts} recorded attempt(s) have no current revision"
             ));

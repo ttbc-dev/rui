@@ -1580,21 +1580,22 @@ fn main() {
             sha,
         ),
     ];
-    // Six observed contract findings — one attempt each, so the default
-    // bundle cap of 5 drops at least one.
-    for (seq, key, sid) in [
-        (63, "rule-contract-1", "f-c1"),
-        (64, "rule-contract-2", "f-c2"),
-        (65, "rule-contract-3", "f-c3"),
-        (66, "rule-contract-4", "f-c4"),
-        (67, "rule-contract-5", "f-c5"),
-        (68, "rule-contract-6", "f-c6"),
-    ] {
-        let mut payload = finding_payload(key, Some("contract-mismatch"), vec![]);
+    // Twenty observed contract findings — one attempt each — so the
+    // grounded match set exceeds the 20-bundle cap: recall must collect
+    // uncapped and drop the §8-order tail, not whatever the collection
+    // order produced first. The first six keep the original seqs; the
+    // rest sit above the special-case findings (69–75).
+    for (i, seq) in (1..=20u64).map(|i| (i, if i <= 6 { 62 + i } else { 83 + i })) {
+        let sid = format!("f-c{i}");
+        let mut payload = finding_payload(
+            &format!("rule-contract-{i}"),
+            Some("contract-mismatch"),
+            vec![],
+        );
         if let EntityPayload::FindingOccurrence { occurrence_id, .. } = &mut payload {
-            *occurrence_id = sid.into();
+            *occurrence_id = sid.clone();
         }
-        recall_entities.push(entity(seq, sid, payload, sha));
+        recall_entities.push(entity(seq, &sid, payload, sha));
     }
     recall_entities.push(entity(
         69,
@@ -1644,6 +1645,58 @@ fn main() {
         finding_payload("rule-contract-hint", Some("contract-mismatch"), vec![]),
         sha,
     ));
+    // A grounded match with no repair attempt (inv-4 <- f-i3), and an
+    // invariant whose current revision is r2 while its only violates
+    // edge binds the stale r1 (inv-5 <- f-i4): the edge is not a match.
+    recall_entities.push(entity(
+        84,
+        "inv-4",
+        EntityPayload::Invariant {
+            invariant_id: "inv-4".into(),
+            text: Some("Violated but never repaired.".into()),
+            category: None,
+            provenance: Provenance::Annotation,
+            source_revision: None,
+        },
+        sha,
+    ));
+    recall_entities.push(entity(
+        84,
+        "inv-5",
+        EntityPayload::Invariant {
+            invariant_id: "inv-5".into(),
+            text: Some("Renegotiated invariant text.".into()),
+            category: None,
+            provenance: Provenance::Annotation,
+            source_revision: None,
+        },
+        sha,
+    ));
+    recall_entities.push(entity_rev(
+        85,
+        ("inv-5", "r2", 2),
+        Assertion::Observed,
+        EntityPayload::Invariant {
+            invariant_id: "inv-5".into(),
+            text: Some("Renegotiated invariant text, revision two.".into()),
+            category: None,
+            provenance: Provenance::Annotation,
+            source_revision: None,
+        },
+        sha,
+    ));
+    recall_entities.push(entity(
+        86,
+        "f-i3",
+        finding_payload("rule-inv-nowork", None, vec![revision_ref("inv-4", "r1")]),
+        sha,
+    ));
+    recall_entities.push(entity(
+        87,
+        "f-i4",
+        finding_payload("rule-inv-stale", None, vec![revision_ref("inv-5", "r1")]),
+        sha,
+    ));
     // One attempt + one bound verification per grounded finding.
     for (seq, repair, _finding, head, state) in [
         (80, "repair-c1", "f-c1", "head-c1", State::Passed),
@@ -1682,6 +1735,39 @@ fn main() {
                 state,
                 scope: VerificationScope::Targeted,
                 exit_code: Some(if state == State::Passed { 0 } else { 1 }),
+            },
+            sha,
+        ));
+    }
+    for i in 7..=20u64 {
+        let seq = 98 + i;
+        let repair = format!("repair-c{i}");
+        let check = format!("check-c{i}");
+        let head = format!("head-c{i}");
+        recall_entities.push(entity(
+            seq,
+            &repair,
+            EntityPayload::RepairAttempt {
+                attempt_id: repair.clone(),
+                execution: revision_ref("exec-rc", "r1"),
+                round: Some(revision_ref("round-rc", "r1")),
+                target_head: Some("head-rc0".into()),
+                result_head: Some(head.clone()),
+                state: State::Passed,
+                sequence: Some(1),
+            },
+            sha,
+        ));
+        recall_entities.push(entity(
+            seq,
+            &check,
+            EntityPayload::Verification {
+                check_id: check.clone(),
+                name: "recall check".into(),
+                tested_head: Some(head),
+                state: State::Passed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(0),
             },
             sha,
         ));
@@ -1747,6 +1833,25 @@ fn main() {
             ("inv-2", "r1"),
             sha,
         ),
+        // A grounded match with no repair evidence at all.
+        link(
+            120,
+            ("binding-inv-i3", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-i3", "r1"),
+            ("inv-4", "r1"),
+            sha,
+        ),
+        // A violates edge written against the STALE r1 anchor — the
+        // current invariant is r2, so this edge is not a match.
+        link(
+            121,
+            ("binding-inv-i4", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-i4", "r1"),
+            ("inv-5", "r1"),
+            sha,
+        ),
     ];
     for (seq, finding) in [
         (63, "f-c1"),
@@ -1762,6 +1867,22 @@ fn main() {
         (73, "f-nc"),
         (74, "f-mi2"),
         (75, "f-hc"),
+        (86, "f-i3"),
+        (87, "f-i4"),
+        (90, "f-c7"),
+        (91, "f-c8"),
+        (92, "f-c9"),
+        (93, "f-c10"),
+        (94, "f-c11"),
+        (95, "f-c12"),
+        (96, "f-c13"),
+        (97, "f-c14"),
+        (98, "f-c15"),
+        (99, "f-c16"),
+        (100, "f-c17"),
+        (101, "f-c18"),
+        (102, "f-c19"),
+        (103, "f-c20"),
     ] {
         recall_links.push(link(
             seq,
@@ -1783,6 +1904,20 @@ fn main() {
         (87, "repair-hi", "f-hi"),
         (88, "repair-i2", "f-i2"),
         (89, "repair-hc", "f-hc"),
+        (105, "repair-c7", "f-c7"),
+        (106, "repair-c8", "f-c8"),
+        (107, "repair-c9", "f-c9"),
+        (108, "repair-c10", "f-c10"),
+        (109, "repair-c11", "f-c11"),
+        (110, "repair-c12", "f-c12"),
+        (111, "repair-c13", "f-c13"),
+        (112, "repair-c14", "f-c14"),
+        (113, "repair-c15", "f-c15"),
+        (114, "repair-c16", "f-c16"),
+        (115, "repair-c17", "f-c17"),
+        (116, "repair-c18", "f-c18"),
+        (117, "repair-c19", "f-c19"),
+        (118, "repair-c20", "f-c20"),
     ] {
         recall_links.push(link(
             seq,
@@ -1810,30 +1945,63 @@ fn main() {
             sha,
         ));
     }
-    let recall_page = export_page(
-        ("snapshot-recall", 90, None),
-        recall_entities,
-        recall_links,
+    // The ~197-record snapshot splits across two pages of at most 100
+    // records — the fixture replay pins the engine's 100-record limit.
+    let mut entities = recall_entities.into_iter();
+    let entities_1: Vec<_> = entities.by_ref().take(60).collect();
+    let entities_2: Vec<_> = entities.collect();
+    let mut links = recall_links.into_iter();
+    let links_1: Vec<_> = links.by_ref().take(40).collect();
+    let links_2: Vec<_> = links.collect();
+    let recall_page_1 = export_page(
+        ("snapshot-recall", 130, None),
+        entities_1,
+        links_1,
+        vec![],
+        vec![],
+        (Some("cursor-recall-2".into()), None),
+    );
+    let recall_page_2 = export_page(
+        ("snapshot-recall", 130, None),
+        entities_2,
+        links_2,
         vec![],
         vec![],
         (None, Some("checkpoint-recall".into())),
     );
-    let recall_file = write_pretty(
-        &dir.join("retrieval/recall.json"),
+    let recall_file_1 = write_pretty(
+        &dir.join("retrieval/recall-page-01.json"),
         &doc(
             export_request(None, None),
-            accepted_export_envelope(&recall_page, 1_700_004_000),
+            accepted_export_envelope(&recall_page_1, 1_700_004_000),
         ),
     );
-    file_shas.push(("retrieval/recall.json".into(), recall_file.clone()));
+    let recall_file_2 = write_pretty(
+        &dir.join("retrieval/recall-page-02.json"),
+        &doc(
+            export_request(None, Some("cursor-recall-2")),
+            accepted_export_envelope(&recall_page_2, 1_700_004_600),
+        ),
+    );
+    file_shas.push((
+        "retrieval/recall-page-01.json".into(),
+        recall_file_1.clone(),
+    ));
+    file_shas.push((
+        "retrieval/recall-page-02.json".into(),
+        recall_file_2.clone(),
+    ));
     cases.push(json!({
         "id": "retrieval-recall",
         "kind": "export",
         "shape": "request_envelope",
-        "description": "Self-contained snapshot for R3 recall: six observed contract-mismatch findings plus human-inference and model-interpretation category candidates, observed/human-inference/model-interpretation violates bindings into inv-1, an observed binding into inv-2, an unviolated anchor inv-3, and an uncategorized finding.",
-        "files": [{"path": "retrieval/recall.json", "sha256": recall_file}],
+        "description": "Two-page self-contained snapshot for R3 recall: twenty observed contract-mismatch findings plus human-inference and model-interpretation category candidates, observed/human-inference/model-interpretation violates bindings into inv-1, an observed binding into inv-2, an unviolated anchor inv-3, a violated-but-unrepaired anchor inv-4, a stale-revision violates edge into inv-5, and an uncategorized finding.",
+        "files": [
+            {"path": "retrieval/recall-page-01.json", "sha256": recall_file_1},
+            {"path": "retrieval/recall-page-02.json", "sha256": recall_file_2},
+        ],
         "expect": {"outcome": "accept"},
-        "coverage": ["assertion", "retry"]
+        "coverage": ["assertion", "retry", "pagination"]
     }));
 
     // --- error envelopes ---

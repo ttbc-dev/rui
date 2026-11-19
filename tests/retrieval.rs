@@ -713,13 +713,16 @@ fn cli_history_usage_errors() {
 
 // ---- `rui recall` -------------------------------------------------------
 
-/// The recall snapshot: six observed contract findings (+1 inference, +1
-/// interpretation-only), observed/human-inference/model-interpretation
-/// violates bindings into inv-1, one observed binding into inv-2, an
-/// unviolated anchor inv-3, and an uncategorized finding.
+/// The recall snapshot (two pages): twenty observed contract findings
+/// (+1 inference, +1 interpretation-only), observed/human-inference/
+/// model-interpretation violates bindings into inv-1, one observed
+/// binding into inv-2, an unviolated anchor inv-3, a violated-but-
+/// unrepaired anchor inv-4, a stale-revision violates edge into inv-5,
+/// and an uncategorized finding.
 fn recall_source() -> FixtureSource {
     let mut source = FixtureSource::new();
-    source.push_export_doc(doc("retrieval/recall.json"));
+    source.push_export_doc(doc("retrieval/recall-page-01.json"));
+    source.push_export_doc(doc("retrieval/recall-page-02.json"));
     source
 }
 
@@ -806,15 +809,15 @@ fn recall_absent_anchor_is_unanswerable() {
 
 #[test]
 fn recall_category_matches_truncate_with_dropped_count() {
-    // contract-mismatch matches six observed findings plus the
+    // contract-mismatch matches twenty observed findings plus the
     // human-inference f-hc; the model-interpretation f-mi2 is excluded.
-    // Seven bundles over the default cap of five truncate honestly.
+    // Twenty-one bundles over the default cap of five truncate honestly.
     let (_dir, home) = synced_home(&mut recall_source());
     let report = recall_report(&home, query::RecallTarget::Category("contract-mismatch"));
 
     assert_eq!(report.bundles.len(), 5, "{:?}", report.missing_conditions);
     assert!(report.truncated);
-    assert_eq!(report.dropped_bundles, 2);
+    assert_eq!(report.dropped_bundles, 16);
     for b in &report.bundles {
         assert_eq!(b["match"], "category");
     }
@@ -839,6 +842,60 @@ fn recall_category_matches_truncate_with_dropped_count() {
         report.missing_conditions
     );
     assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn recall_category_cap_drops_finding_primary_tail() {
+    // Twenty-one grounded matches exceed the 20-bundle hard cap: the
+    // bundles must be collected uncapped, sorted by the §8 finding-first
+    // order, and only then dropped — a pre-sort cap in collection order
+    // would keep the wrong set and miscount the drop.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = query::recall(
+        &reader(&home),
+        &query::RecallQuery {
+            target: query::RecallTarget::Category("contract-mismatch"),
+            limit: 20,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.bundles.len(), 20, "{:?}", report.missing_conditions);
+    assert_eq!(report.dropped_bundles, 1);
+    // §8 order: f-c1..f-c6 (seq 63–68), f-hc (75), f-c7..f-c20 (90–103).
+    assert_eq!(finding_id(&report.bundles[0]), "f-c1");
+    assert_eq!(finding_id(&report.bundles[6]), "f-hc");
+    assert_eq!(finding_id(&report.bundles[19]), "f-c19");
+}
+
+#[test]
+fn recall_match_without_attempt_is_named() {
+    // inv-4 is violated by f-i3, which has no recorded repair attempt:
+    // the grounded match must be named, not silently dropped.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Invariant("inv-4"));
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(report.bundles.is_empty());
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("f-i3") && m.contains("no recorded repair attempts")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn recall_stale_anchor_revision_is_not_a_match() {
+    // inv-5's current revision is r2; its only violates edge binds the
+    // stale r1. The edge is not a match — honest abstention.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Invariant("inv-5"));
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Abstained);
+    assert!(report.bundles.is_empty());
 }
 
 #[test]
