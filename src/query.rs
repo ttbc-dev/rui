@@ -62,7 +62,7 @@ enum VerificationBinding {
     /// The source declared the binding but `tested_head == result_head`
     /// could not be confirmed, so no `VALIDATES` edge was written. The
     /// link record itself is the evidence; `verification` is the check
-    /// record when its current revision is still visible.
+    /// record's declared `from` revision when still visible.
     Unbound {
         verification: Option<Node>,
         link: LinkRow,
@@ -337,14 +337,15 @@ pub fn history_bounded(
             break;
         }
         evaluated += 1;
-        // The attempt's current revision; a retracted attempt is a
-        // tombstone and disappears from current reads.
-        let attempt = store.current_node(&sid)?;
+        let binding_edge = binding_for[&sid].clone();
+        // The ADDRESSES edge binds this exact attempt revision — report
+        // it, not whatever revision is current now. A retracted attempt
+        // is a tombstone and disappears from current reads.
+        let attempt = store.node_at(&binding_edge.from)?;
         inspected = inspected.saturating_add(1);
         let Some(attempt) = attempt else {
             continue;
         };
-        let binding_edge = binding_for[&sid].clone();
         // Snapshot of whether the binding observation was complete when
         // this attempt's enumeration started: a cut during this attempt
         // (or a globally truncated index) leaves the empty result
@@ -366,20 +367,23 @@ pub fn history_bounded(
             inspected = inspected.saturating_add(1);
             match from {
                 Some(vertex) => {
-                    // Report the check's current revision; a retracted
-                    // check retracts the validation fact.
+                    // The edge binds this exact check revision — report
+                    // it, never the record's current revision (plan §8:
+                    // no rebinding a corrected check to an old edge).
+                    // The current-revision read only detects a later
+                    // tombstone, which retracts the validation fact.
                     let verif_sid = vertex.provenance.identity.source_id.as_str().to_string();
                     if inspected >= max_rows {
                         scan_truncated = true;
                         binding_scan_incomplete = true;
                         break;
                     }
-                    let verification = store.current_node(&verif_sid)?;
+                    let current = store.current_node(&verif_sid)?;
                     inspected = inspected.saturating_add(1);
-                    match verification {
-                        Some(verification) => {
+                    match current {
+                        Some(_) => {
                             verifications.push(VerificationBinding::Bound {
-                                verification,
+                                verification: vertex,
                                 edge: (*edge).clone(),
                             });
                         }
@@ -427,7 +431,8 @@ pub fn history_bounded(
                     );
                     break;
                 }
-                let verification = store.current_node(&link.from_source_id)?;
+                let verification =
+                    store.node_revision(&link.from_source_id, &link.from_revision)?;
                 inspected = inspected.saturating_add(1);
                 let reason = coverage_reason
                     .get(&(link.source_id.as_str(), link.revision.as_str()))

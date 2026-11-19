@@ -357,6 +357,75 @@ fn retracted_declaration_is_never_reported_unbound() {
 }
 
 #[test]
+fn corrected_verification_is_reported_at_the_bound_revision() {
+    // A VALIDATES edge binds the exact endpoint revision the source
+    // named. When the check is later corrected — check-x1@r2 flips to
+    // passed — history must still report the bound r1 revision, never
+    // rebind the edge to the corrected body (plan §8).
+    let mut source = retrieval_source();
+    let (_dir, home) = synced_home(&mut source);
+
+    // Delta: check-x1 gains a corrected r2 revision; the binding link
+    // is untouched, so the VALIDATES edge still names r1.
+    let mut delta: Value = serde_json::from_slice(&doc("retrieval/retract-bindings.json")).unwrap();
+    let result = &mut delta["envelope"]["result"];
+    result["links"] = serde_json::json!([]);
+    result["gaps"] = serde_json::json!([]);
+
+    let export: Value = serde_json::from_slice(&doc("retrieval/export.json")).unwrap();
+    let check = export["envelope"]["result"]["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["source_id"] == "check-x1")
+        .unwrap()
+        .clone();
+    let mut body: Value = serde_json::from_str(check["body_json"].as_str().unwrap()).unwrap();
+    body["revision"] = serde_json::json!("r2");
+    body["revision_seq"] = serde_json::json!(2);
+    body["payload"]["state"] = serde_json::json!("passed");
+    body["payload"]["exit_code"] = serde_json::json!(0);
+    body["source_refs"][0]["locator"]["pointer"] = serde_json::json!("/check-x1/r2");
+    let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+    let mut record = check;
+    record["revision"] = serde_json::json!("r2");
+    record["revision_seq"] = serde_json::json!(2);
+    record["change_seq"] = serde_json::json!(70);
+    record["body_json"] = serde_json::json!(body_json.clone());
+    record["body_sha256"] = serde_json::json!(rui::protocol::sha256(body_json.as_bytes()));
+    result["entities"] = serde_json::json!([record]);
+
+    let mut delta_source = FixtureSource::new();
+    delta_source.push_export_doc(serde_json::to_vec(&delta).unwrap());
+    sync::sync(&home, &mut delta_source, &Limits::default()).unwrap();
+
+    let report = report(&home, "rule-ledger-flaky");
+    let repair_x1 = report
+        .bundles
+        .iter()
+        .find(|b| attempt_id(b) == "repair-x1")
+        .expect("repair-x1 bundle");
+    let verif = &repair_x1["verifications"][0];
+    assert_eq!(verif["binding"].as_str().unwrap(), "bound");
+    assert_eq!(
+        verif["verification"]["provenance"]["identity"]["revision"]
+            .as_str()
+            .unwrap(),
+        "r1",
+        "the bound revision is reported, not the corrected r2: {verif}"
+    );
+    // The corrected revision is current — proving the bundle did not
+    // simply fail to see it.
+    let store = reader(&home);
+    let current = store.current_node("check-x1").unwrap().unwrap();
+    assert_eq!(
+        current.provenance.identity.revision.as_str(),
+        "r2",
+        "sanity: r2 is the current revision"
+    );
+}
+
+#[test]
 fn scan_limit_downgrades_rather_than_claiming_completeness() {
     // The bounded-scan contract: cutting the row budget mid-evaluation
     // leaves an honest partial answer — truncated, Incomplete, and a
@@ -910,7 +979,8 @@ fn cut_verification_enumeration_is_unknown_not_a_known_zero() {
     assert!(!full.truncated);
     assert_eq!(full.bundles.len(), 2);
 
-    // Cut the last read: repair-x2's `current_node` verification lookup
+    // Cut the last read: repair-x2's verification lookup (the bound
+    // revision's `node_at` plus the retraction `current_node` check)
     // happens after its bundle has been resolved.
     let cut = query::history_bounded(
         &store,
