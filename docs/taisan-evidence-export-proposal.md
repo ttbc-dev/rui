@@ -1,6 +1,6 @@
 # Proposal: Read-only evidence history export for rui
 
-Status: proposal, not an implemented API. Tracking issue: #228. Date: 2026-11-17.
+Status: this document remains the origin proposal for the contract. The v1 requirements below are now implemented in a compatible producer and were checked in an isolated, fully synthetic live acceptance run (issue #26, recorded in `docs/taisan-live-interop-acceptance.md`). That acceptance is not general or production readiness: whether any particular taisan installation deploys this API must be checked, not assumed from this document. Tracking issue: #228. Date: 2026-11-17.
 
 ## Purpose
 
@@ -67,6 +67,8 @@ Keep the existing outer envelope's `schema_version`, `status`, `result`, `reason
 
 The example shows an empty final page, not a complete populated fixture. `snapshot_seq` must equal the outer query's `as_of`. The inner protocol version is independent of the outer CLI version. Consumers reject unknown major versions. Additive optional fields within version 1 are permitted and retained in raw receipts.
 
+`sources` and `as_of` placement is part of the contract. An accepted `evidence export` envelope MUST carry both keys, with `as_of` equal to `snapshot_seq`. `evidence artifact` receipts and error envelopes MUST omit both keys. "Additive optional fields" means new optional fields may appear in version 1; it does not license placing a known field where the contract omits it.
+
 Top-level `accepted` means the query ran successfully. It does not assert that all historical evidence exists. `gaps` carries domain coverage gaps separately from query failure.
 
 ## Records and identity
@@ -104,7 +106,7 @@ Use these entity types and fields:
 | outcome | identity, execution/review/publication scope, recorded state and head where applicable |
 | requirement / invariant | identity, text, explicit category when recorded, and dispatch/annotation provenance |
 
-Bodies and head values must come from retained records. Null means unknown and must not be replaced with the current head. If a body is not retained, expose the identity and gap rather than inventing text. Source finding keys are not globally unique; occurrence identity is authoritative.
+Bodies and head values must come from retained records. Null means unknown and must not be replaced with the current head. If a body is not retained, expose the identity and gap rather than inventing text. The gap rule is revision-scoped: a null finding `body` implies a gap naming the exact record revision with evidence class `body`, and a null work `intent` implies one of class `intent`. The record is still emitted; a revision-scoped gap on an emitted record is not a contradictory-class gap; it names evidence that specific revision lacks. Source finding keys are not globally unique; occurrence identity is authoritative.
 
 An endpoint revision must resolve in the full page sequence or in the retained history preceding the supplied checkpoint. If retention removed that endpoint, include a gap naming the exact missing ID/revision and retain the link as unsupported source evidence; a consumer archives it but does not index it as a supported relation. A dangling endpoint without such a gap is a malformed export. If evidence is later recovered, emit the recovered endpoint and a new revision of affected links in a delta so consumers can materialize the relation. Page order does not determine whether a reference exists.
 

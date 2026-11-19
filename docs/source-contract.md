@@ -1,12 +1,19 @@
 # rui source contract — the taisan evidence boundary from the consumer side
 
-Status: implemented for the fake-executable contract; live interop is
-separately gated (issue #26). This document describes what the current
+Status: implemented for the fake-executable contract, and additionally
+exercised once against a real compatible producer in an isolated,
+fully synthetic run recorded in
+`docs/taisan-live-interop-acceptance.md` (issue #26); that run is
+separate evidence from the fake-executable suite, not production
+certification.
+This document describes what the current
 code assumes the source guarantees and how it classifies every outcome
 of a source call into commit, archive-with-coverage, or fail — every
 reason code is exercised by the fake-executable suite
 (`tests/source_process.rs::every_reason_code_has_a_failing_fake_case`,
-which iterates all `ErrorCode` variants). The authoritative producer-side proposal is
+which iterates all `ErrorCode` variants). The fake suite remains the
+independent regression evidence for every future change. The
+authoritative producer-side proposal is
 `docs/taisan-evidence-export-proposal.md`; if the wire schema changes
 during taisan implementation, this document and the protocol fixtures
 change in the same commit (plan §5).
@@ -131,6 +138,12 @@ an *artifact*. They are not interchangeable.
 | `source_unavailable` | as declared | A declared scope of evidence the producer could not supply — distinct from a failed call (Class A). |
 | descriptor `unavailable` / `retention_expired` | `Artifact` | The artifact is named but not fetched (RM-9). |
 
+A gap may also be scoped to an emitted record's exact revision: a null
+finding `body` carries a gap naming that revision with evidence class
+`body`, and a null work `intent` one of class `intent`. The record is
+still emitted and normalized; the gap names evidence that revision
+lacks and is not a contradictory-class gap.
+
 Note the boundary: a gap **declared inside a successful page** is Class B;
 a structured error returned **by a failed call** is Class A. The same word
 ("unavailable") means coverage when the source asserts it about retained
@@ -177,6 +190,9 @@ committed in the sync transaction.
 - rui writes to a temp file, verifies the digest, then renames into
   `objects/sha256/`. An object already present under the same digest is not
   re-fetched — content addressing makes the write idempotent.
+- The `evidence artifact` receipt envelope omits `sources` and `as_of`;
+  they are accepted-export fields only, and a receipt that populates
+  either field is a schema violation.
 - Hash binding proves integrity of bytes, not that the artifact supports
   the record's claims. Source references are provenance, not
   corroboration.

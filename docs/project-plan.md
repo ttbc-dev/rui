@@ -1,6 +1,6 @@
 # rui — project plan and initial implementation spec
 
-Created: 2026-11-17. Status: design draft ready for implementation.
+Created: 2026-11-17. Status: historical plan. The consumer CLI is implemented, and an isolated, fully synthetic live acceptance run against a real compatible producer is recorded in `docs/taisan-live-interop-acceptance.md` (issue #26).
 
 ## 1. What we are building
 
@@ -75,7 +75,7 @@ taisan --config CONFIG evidence export [--after CHECKPOINT | --cursor PAGE_CURSO
 taisan --config CONFIG evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
 ```
 
-Both are proposed additions, not implemented APIs. Do not substitute the existing `work-list`/`work-detail` for a full-history export.
+Both began as proposed additions. A compatible producer implementation now exists and passed the isolated synthetic live acceptance recorded in `docs/taisan-live-interop-acceptance.md` (issue #26). That run covers one tested local execution and makes no claim about production deployment or general availability. Do not substitute the existing `work-list`/`work-detail` for a full-history export.
 
 - export returns immutable revisions in change order. Running, failed, and unconverged Work is included.
 - An entire page sequence is pinned to the same `installation_id`, `store_epoch`, and `snapshot_seq`. New changes after the first page are fetched by the next sync.

@@ -6,6 +6,13 @@ evidence-export proposal). This record covers a run against a locally built
 state was synthetic and throwaway; no real installation, lane, or operator
 data was touched.
 
+Provenance: this documents a one-time manual acceptance run executed
+against synthetic state. It is not reproduced by CI; CI evidence is the
+regression tests added on this branch, and the gate evidence is the
+recorded outcome below. Exact producer/consumer revisions and the
+private execution artifacts (seeds, argv audit, transcripts) are
+retained outside the published tree per #26; none are committed here.
+
 ## Method
 
 - Producer: `taisan evidence export` / `taisan evidence artifact` built from
