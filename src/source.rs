@@ -52,6 +52,9 @@ pub enum SourceError {
     Unavailable(String),
     /// The per-call deadline was exceeded.
     Timeout(String),
+    /// Captured output exceeded the configured bound — a bound
+    /// violation (class 2), reported before any parse attempt.
+    Bound(String),
 }
 
 impl SourceError {
@@ -69,6 +72,7 @@ impl SourceError {
             Self::Invalid(error) => classify_validation(error),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
             Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
+            Self::Bound(msg) => RuiError::schema(msg.clone()),
         }
     }
 }
@@ -328,6 +332,9 @@ pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
     call_timeout: std::time::Duration,
+    /// Cap on captured stdout bytes, checked before any parse — the
+    /// `export_json_bytes` bound applied per call.
+    max_stdout_bytes: u64,
     /// Base counter for per-call scratch dir names; collisions are
     /// resolved by `CallDir::create` retrying with a bumped suffix.
     temp_counter: u64,
@@ -399,6 +406,34 @@ impl Drop for CallDir {
     }
 }
 
+/// How `read_capped` failed: a real IO fault, or the bound tripped.
+enum CappedRead {
+    Io(std::io::Error),
+    Over,
+}
+
+/// Captured stderr is diagnostics for an error tail — 64 KiB is far
+/// more than the 512-byte tail keeps.
+const STDERR_CAP: u64 = 64 * 1024;
+
+/// Read at most `cap` bytes of `path`; one byte past the cap reports
+/// [`CappedRead::Over`] instead of a truncated buffer, so callers
+/// classify the bound violation rather than parse partial bytes.
+fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, CappedRead> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(CappedRead::Io)?;
+    let mut buf = Vec::new();
+    let n = file
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(CappedRead::Io)?;
+    if n as u64 > cap {
+        Err(CappedRead::Over)
+    } else {
+        Ok(buf)
+    }
+}
+
 /// Byte-safe tail of `s`: at most `max` bytes ending on a char
 /// boundary — `String` slicing panics mid-codepoint.
 fn tail_chars(s: &str, max: usize) -> &str {
@@ -414,16 +449,20 @@ fn tail_chars(s: &str, max: usize) -> &str {
 
 impl ProcessSource {
     /// `bin` and `config` come from the registered [`SourceConfig`];
-    /// `call_timeout` is the per-call `source_call_timeout` limit.
+    /// `call_timeout` is the per-call `source_call_timeout` limit and
+    /// `max_stdout_bytes` the `export_json_bytes` bound applied to each
+    /// captured response before it is parsed.
     pub fn new(
         bin: impl Into<std::ffi::OsString>,
         config: impl Into<std::ffi::OsString>,
         call_timeout: std::time::Duration,
+        max_stdout_bytes: u64,
     ) -> Self {
         Self {
             bin: bin.into(),
             config: config.into(),
             call_timeout,
+            max_stdout_bytes,
             temp_counter: 0,
         }
     }
@@ -483,11 +522,19 @@ impl ProcessSource {
 
         // A failed stdout read is a local IO fault, not "empty
         // output" — propagate it instead of decoding silence into a
-        // wrong class. stderr is diagnostic-only: keep it best-effort
-        // so its read failure can't discard a decodable envelope.
-        let stdout = std::fs::read(&stdout_path)
-            .map_err(|e| SourceError::Unavailable(format!("read captured stdout: {e}")))?;
-        let stderr = std::fs::read(&stderr_path).unwrap_or_default();
+        // wrong class. Output is bounded BEFORE parse: a producer that
+        // writes past the configured bound hits a class-2 limit error,
+        // not an unbounded allocation or a truncated decode. stderr is
+        // diagnostic-only: bounded and best-effort so its read failure
+        // can't discard a decodable envelope.
+        let stdout = read_capped(&stdout_path, self.max_stdout_bytes).map_err(|e| match e {
+            CappedRead::Io(e) => SourceError::Unavailable(format!("read captured stdout: {e}")),
+            CappedRead::Over => SourceError::Bound(format!(
+                "limit_exceeded: export_json_bytes during source-call (cap {} bytes)",
+                self.max_stdout_bytes
+            )),
+        })?;
+        let stderr = read_capped(&stderr_path, STDERR_CAP).unwrap_or_default();
         let stderr_lossy = String::from_utf8_lossy(&stderr);
         let stderr_tail = tail_chars(stderr_lossy.trim(), 512).to_string();
         Ok(CallOutput {
@@ -596,12 +643,20 @@ impl EvidenceSource for ProcessSource {
         }
         // `accepted` without a readable output file is a producer-side
         // failure: the envelope claimed bytes_written the call did not
-        // deliver.
-        let bytes = std::fs::read(&output_path).map_err(|e| {
-            SourceError::Unavailable(format!(
-                "source accepted but produced no readable artifact output: {e}"
-            ))
-        })?;
+        // deliver. The read is capped at the declared count + 1 — a
+        // producer that wrote far more than declared never causes an
+        // unbounded allocation.
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&output_path)
+            .map_err(|e| {
+                SourceError::Unavailable(format!(
+                    "source accepted but produced no readable artifact output: {e}"
+                ))
+            })?
+            .take(result.bytes_written.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| SourceError::Unavailable(format!("read artifact output: {e}")))?;
         if bytes.len() as u64 != result.bytes_written {
             return Err(SourceError::Invalid(ValidationError::ArtifactLength));
         }
