@@ -1021,13 +1021,14 @@ fn coverage_rows(batch: &EvidenceBatch) -> Vec<Value> {
 const SCHEMA_VERSION: i64 = 1;
 
 /// One schema-version value as stored on the source-state row: absent
-/// (pre-version stores) and 1 are this build's version; anything else —
-/// newer or malformed — refuses the read rather than mis-decode.
+/// (pre-version stores) and [`SCHEMA_VERSION`] are this build's version;
+/// anything else — newer, older, or malformed — refuses the read rather
+/// than mis-decode.
 fn check_schema_version_value(v: &Value) -> Result<(), RuiError> {
     match v {
-        Value::Null | Value::Int(1) => Ok(()),
+        Value::Null | Value::Int(SCHEMA_VERSION) => Ok(()),
         Value::Int(v) => Err(RuiError::store(format!(
-            "graph schema version {v} is newer than this build reads ({SCHEMA_VERSION})"
+            "graph schema version {v} is not the version this build reads ({SCHEMA_VERSION})"
         ))),
         _ => Err(RuiError::store(
             "graph schema_version is malformed".to_string(),
