@@ -3,13 +3,16 @@
 //! Drives the real path: fixture `EvidenceSource` → sync → read-only
 //! `GraphStore` → `query::history`, plus the `rui history` CLI.
 
-use rui::graph::GraphStore;
+use rui::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceState};
 use rui::home::Home;
 use rui::limits::Limits;
-use rui::model::{CoverageCode, CoverageScope};
+use rui::model::{
+    CoverageCode, CoverageScope, EvidenceBatch, InstallationId, NodeData, StoreEpoch,
+};
+use rui::protocol::ExportPage;
 use rui::query::{self, HistoryQuery};
 use rui::source::{EvidenceSource, FixtureSource};
-use rui::sync;
+use rui::sync::{self, WireBatch, normalize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -368,6 +371,75 @@ fn retracted_declaration_is_never_reported_unbound() {
 }
 
 #[test]
+fn corrected_verification_is_reported_at_the_bound_revision() {
+    // A VALIDATES edge binds the exact endpoint revision the source
+    // named. When the check is later corrected — check-x1@r2 flips to
+    // passed — history must still report the bound r1 revision, never
+    // rebind the edge to the corrected body (plan §8).
+    let mut source = retrieval_source();
+    let (_dir, home) = synced_home(&mut source);
+
+    // Delta: check-x1 gains a corrected r2 revision; the binding link
+    // is untouched, so the VALIDATES edge still names r1.
+    let mut delta: Value = serde_json::from_slice(&doc("retrieval/retract-bindings.json")).unwrap();
+    let result = &mut delta["envelope"]["result"];
+    result["links"] = serde_json::json!([]);
+    result["gaps"] = serde_json::json!([]);
+
+    let export: Value = serde_json::from_slice(&doc("retrieval/export.json")).unwrap();
+    let check = export["envelope"]["result"]["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["source_id"] == "check-x1")
+        .unwrap()
+        .clone();
+    let mut body: Value = serde_json::from_str(check["body_json"].as_str().unwrap()).unwrap();
+    body["revision"] = serde_json::json!("r2");
+    body["revision_seq"] = serde_json::json!(2);
+    body["payload"]["state"] = serde_json::json!("passed");
+    body["payload"]["exit_code"] = serde_json::json!(0);
+    body["source_refs"][0]["locator"]["pointer"] = serde_json::json!("/check-x1/r2");
+    let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+    let mut record = check;
+    record["revision"] = serde_json::json!("r2");
+    record["revision_seq"] = serde_json::json!(2);
+    record["change_seq"] = serde_json::json!(70);
+    record["body_json"] = serde_json::json!(body_json.clone());
+    record["body_sha256"] = serde_json::json!(rui::protocol::sha256(body_json.as_bytes()));
+    result["entities"] = serde_json::json!([record]);
+
+    let mut delta_source = FixtureSource::new();
+    delta_source.push_export_doc(serde_json::to_vec(&delta).unwrap());
+    sync::sync(&home, &mut delta_source, &Limits::default()).unwrap();
+
+    let report = report(&home, "rule-ledger-flaky");
+    let repair_x1 = report
+        .bundles
+        .iter()
+        .find(|b| attempt_id(b) == "repair-x1")
+        .expect("repair-x1 bundle");
+    let verif = &repair_x1["verifications"][0];
+    assert_eq!(verif["binding"].as_str().unwrap(), "bound");
+    assert_eq!(
+        verif["verification"]["provenance"]["identity"]["revision"]
+            .as_str()
+            .unwrap(),
+        "r1",
+        "the bound revision is reported, not the corrected r2: {verif}"
+    );
+    // The corrected revision is current — proving the bundle did not
+    // simply fail to see it.
+    let store = reader(&home);
+    let current = store.current_node("check-x1").unwrap().unwrap();
+    assert_eq!(
+        current.provenance.identity.revision.as_str(),
+        "r2",
+        "sanity: r2 is the current revision"
+    );
+}
+
+#[test]
 fn scan_limit_downgrades_rather_than_claiming_completeness() {
     // The bounded-scan contract: cutting the row budget mid-evaluation
     // leaves an honest partial answer — truncated, Incomplete, and a
@@ -404,6 +476,192 @@ fn scan_limit_downgrades_rather_than_claiming_completeness() {
             .any(|m| m.contains("no repair attempts")),
         "{:?}",
         cut.missing_conditions
+    );
+}
+
+/// A fresh home holding one finding node and nothing else — a fully
+/// scanned finding with a known-zero attempt set.
+fn home_with_isolated_finding(key: &str) -> (tempfile::TempDir, Home) {
+    let doc_value: Value = serde_json::from_slice(&doc("retrieval/export.json")).unwrap();
+    let page: ExportPage = serde_json::from_value(doc_value["envelope"]["result"].clone()).unwrap();
+    let full = normalize(&WireBatch::new(&[page])).unwrap();
+    let node = full
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.data, NodeData::Finding(f) if f.source_finding_key == key))
+        .unwrap()
+        .clone();
+    let id = node.provenance.identity.clone();
+    let record = RecordRevision {
+        source_id: id.source_id.as_str().to_string(),
+        revision: id.revision.as_str().to_string(),
+        revision_seq: id.revision_seq,
+        body_sha256: node.provenance.body_sha256.as_str().to_string(),
+        link: None,
+    };
+    let batch = EvidenceBatch {
+        installation: id.installation.clone(),
+        epoch: id.epoch.clone(),
+        snapshot_seq: 1,
+        nodes: vec![node],
+        edges: Vec::new(),
+        coverage: Vec::new(),
+    };
+    let state = SourceState {
+        installation_id: id.installation.as_str().to_string(),
+        store_epoch: id.epoch.as_str().to_string(),
+        protocol_version: "evidence-export/1".to_string(),
+        mapping_version: "1".to_string(),
+        checkpoint: "checkpoint-isolated".to_string(),
+        snapshot_seq: 1,
+        last_sync: 1,
+        receipt_id: None,
+        record_count: 1,
+        artifact_count: 0,
+    };
+    let (dir, home) = init_home();
+    GraphStore::open(&home.path().join("graph"))
+        .unwrap()
+        .commit(&CommitInput {
+            batch: &batch,
+            records: &[record],
+            source_state: &state,
+        })
+        .unwrap();
+    (dir, home)
+}
+
+#[test]
+fn large_store_unrelated_link_revisions_do_not_starve_history() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let small = report(&home, "rule-ledger-flaky");
+    assert_eq!(small.bundles.len(), 2);
+    assert!(!small.truncated);
+
+    // >1000 link revisions that history does not traverse. Before the
+    // witnessed-row accounting these charged the whole ledger twice and
+    // exhausted the 2000-row cap before any attempt was evaluated.
+    let mut store = GraphStore::open(&home.path().join("graph")).unwrap();
+    let state = store.source_state().unwrap().unwrap();
+    let records: Vec<RecordRevision> = (0..1001)
+        .map(|i| RecordRevision {
+            source_id: format!("unrelated-link-{i:04}"),
+            revision: "r1".to_string(),
+            revision_seq: 1000 + i as u64,
+            body_sha256: format!("{i:064x}"),
+            link: Some(RecordLink {
+                relation: "round_has_repair".to_string(),
+                from_source_id: "unrelated-round".to_string(),
+                from_revision: "r1".to_string(),
+                to_source_id: format!("unrelated-repair-{i:04}"),
+                to_revision: "r1".to_string(),
+                tombstone: false,
+            }),
+        })
+        .collect();
+    let batch = EvidenceBatch {
+        installation: InstallationId(state.installation_id.clone()),
+        epoch: StoreEpoch(state.store_epoch.clone()),
+        snapshot_seq: state.snapshot_seq,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        coverage: Vec::new(),
+    };
+    let mut ss = state.clone();
+    ss.record_count = records.len() as u64;
+    store
+        .commit(&CommitInput {
+            batch: &batch,
+            records: &records,
+            source_state: &ss,
+        })
+        .unwrap();
+    drop(store);
+
+    let large = report(&home, "rule-ledger-flaky");
+    assert_eq!(large.bundles, small.bundles);
+    assert_eq!(large.status, small.status);
+    assert!(!large.truncated);
+    assert!(
+        large.rows_inspected < query::MAX_ROWS_SCANNED,
+        "rows_inspected {} hit the cap",
+        large.rows_inspected
+    );
+}
+
+#[test]
+fn truncated_finding_scan_is_incomplete_never_absent() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let store = reader(&home);
+    let full = report(&home, "rule-ledger-order");
+    // Leave room for the coverage rows plus exactly one finding revision:
+    // the scan cuts after finding-x, before finding-y (the match).
+    let cap = full.coverage.len() as u64 + 1;
+    let cut = query::history_bounded(
+        &store,
+        &HistoryQuery {
+            finding: "rule-ledger-order",
+            limit: query::DEFAULT_BUNDLES,
+        },
+        cap,
+    )
+    .unwrap();
+
+    assert!(cut.truncated);
+    assert_eq!(cut.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached")),
+        "{:?}",
+        cut.missing_conditions
+    );
+    assert!(
+        !cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("no sync") || m.contains("finding absent")),
+        "{:?}",
+        cut.missing_conditions
+    );
+}
+
+#[test]
+fn early_return_under_cap_reports_truncation() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let store = reader(&home);
+    // The cap is consumed by coverage before the finding scan: with no
+    // match the early return must still report the cut, not completeness.
+    let cut = query::history_bounded(
+        &store,
+        &HistoryQuery {
+            finding: "no-such-finding",
+            limit: query::DEFAULT_BUNDLES,
+        },
+        1,
+    )
+    .unwrap();
+
+    assert!(cut.truncated);
+    assert_eq!(cut.status, rui::output::AnswerStatus::Incomplete);
+    assert_eq!(cut.dropped_bundles, 0);
+    assert!(cut.bundles.is_empty());
+}
+
+#[test]
+fn fully_scanned_finding_without_attempts_is_a_known_zero() {
+    let (_dir, home) = home_with_isolated_finding("rule-ledger-flaky");
+    let report = report(&home, "rule-ledger-flaky");
+
+    assert!(!report.truncated);
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(report.bundles.is_empty());
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("no repair attempts are recorded")),
+        "{:?}",
+        report.missing_conditions
     );
 }
 
@@ -819,6 +1077,28 @@ fn recall_absent_anchor_is_unanswerable() {
 
     assert_eq!(report.status, rui::output::AnswerStatus::Unanswerable);
     assert!(report.bundles.is_empty());
+}
+
+#[test]
+fn recall_truncated_scan_with_no_match_is_incomplete_not_abstained() {
+    // A bounded scan that exceeds its row budget cannot claim "nothing
+    // matched" — the empty result is an incomplete observation
+    // (plan §8), the same rule history applies to its truncated empty
+    // path. inv-3 is declared but violated by nothing.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let store = reader(&home);
+    let report = query::recall_bounded(
+        &store,
+        &query::RecallQuery {
+            target: query::RecallTarget::Invariant("inv-3"),
+            limit: query::DEFAULT_BUNDLES,
+        },
+        1,
+    )
+    .unwrap();
+    assert!(report.truncated);
+    assert!(report.bundles.is_empty());
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
 }
 
 #[test]
@@ -1562,4 +1842,64 @@ fn cli_explain_usage_errors() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn cut_verification_enumeration_is_unknown_not_a_known_zero() {
+    // A cut binding scan that leaves a pushed bundle with an empty
+    // `verifications` list is an incomplete observation, not evidence
+    // that the attempt has no verification. It must carry the scan-limit
+    // condition and never the definitive absence condition.
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let store = reader(&home);
+    let full = report(&home, "rule-ledger-flaky");
+    assert!(!full.truncated);
+    assert_eq!(full.bundles.len(), 2);
+
+    // Cut the last read: repair-x2's verification lookup (the bound
+    // revision's `node_at` plus the retraction `current_node` check)
+    // happens after its bundle has been resolved.
+    let cut = query::history_bounded(
+        &store,
+        &HistoryQuery {
+            finding: "rule-ledger-flaky",
+            limit: query::DEFAULT_BUNDLES,
+        },
+        full.rows_inspected - 1,
+    )
+    .unwrap();
+
+    assert!(cut.truncated);
+    assert_eq!(cut.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached before all verification bindings resolved")),
+        "{:?}",
+        cut.missing_conditions
+    );
+    // Suppression is per-attempt: repair-x1 was enumerated before the
+    // cut and keeps its bound verification.
+    let repair_x1 = cut
+        .bundles
+        .iter()
+        .find(|b| attempt_id(b) == "repair-x1")
+        .expect("repair-x1 was resolved before the cut");
+    assert_eq!(repair_x1["verifications"].as_array().unwrap().len(), 1);
+    let repair_x2 = cut
+        .bundles
+        .iter()
+        .find(|b| attempt_id(b) == "repair-x2")
+        .expect("repair-x2 remains visible as a bundle");
+    assert!(
+        repair_x2["verifications"].as_array().unwrap().is_empty(),
+        "{repair_x2:?}"
+    );
+    assert!(
+        !cut.missing_conditions
+            .iter()
+            .any(|m| m.contains("repair-x2") && m.contains("no recorded verification evidence")),
+        "{:?}",
+        cut.missing_conditions
+    );
 }

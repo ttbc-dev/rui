@@ -20,6 +20,7 @@ use crate::protocol::{
     decode_and_validate_export, decode_artifact_envelope,
 };
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 /// One export page plus the raw response bytes receipts store verbatim.
 #[derive(Debug)]
@@ -140,15 +141,33 @@ fn code_name(reason: &ProtocolError) -> String {
 
 /// Read-only evidence source (plan §9). `&mut self` because real
 /// adapters hold process state; the fixture replays a tape.
+///
+/// Both calls carry the configured per-call deadline
+/// (`Limits::source_call_timeout`, RM-2). Enforcing it is the adapter's
+/// responsibility — it owns the transport and must return
+/// [`SourceError::Timeout`] when the budget elapses, which the sync
+/// engine classifies as a source fault (exit 3). The engine checks the
+/// separate 180 s sync deadline (RM-13, exit 2) between calls only and
+/// never pre-empts a blocking adapter call.
 pub trait EvidenceSource {
     /// Fetch the next export page for `request` (initial or cursor /
-    /// checkpoint continuation). Success yields raw + validated page;
-    /// structured producer errors surface as `SourceError::Protocol`.
-    fn export_page(&mut self, request: &ExportRequest) -> Result<FetchedPage, SourceError>;
+    /// checkpoint continuation) within `timeout`. Success yields raw +
+    /// validated page; structured producer errors surface as
+    /// `SourceError::Protocol`.
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError>;
 
-    /// Fetch one artifact's bytes for `request`. The digest check is the
-    /// caller's job (object store); this call returns the raw payload.
-    fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError>;
+    /// Fetch one artifact's bytes for `request` within `timeout`. The
+    /// digest check is the caller's job (object store); this call returns
+    /// the raw payload.
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError>;
 }
 
 /// A source that replays `rui-evidence/1` fixture documents.
@@ -252,7 +271,11 @@ fn split_doc(doc_bytes: &[u8], doc: &serde_json::Value) -> (Option<serde_json::V
 }
 
 impl EvidenceSource for FixtureSource {
-    fn export_page(&mut self, request: &ExportRequest) -> Result<FetchedPage, SourceError> {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        _timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
         let doc = self
             .export_docs
             .pop_front()
@@ -278,7 +301,11 @@ impl EvidenceSource for FixtureSource {
         }
     }
 
-    fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError> {
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        _timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
         let doc = self
             .artifacts
             .get(&request.artifact_id)
@@ -358,7 +385,7 @@ mod tests {
         let request: ExportRequest = serde_json::from_value(doc_value["request"].clone()).unwrap();
         let mut source = FixtureSource::new();
         source.push_export_doc(serde_json::to_vec(&doc_value).unwrap());
-        source.export_page(&request)
+        source.export_page(&request, Duration::from_secs(30))
     }
 
     /// Register the fixture artifact receipt after `mutate`, keeping the
@@ -390,10 +417,14 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let first = source.export_page(&request).unwrap();
+        let first = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         assert!(first.page.next_cursor.is_some());
         request = request_after(&first.page);
-        let second = source.export_page(&request).unwrap();
+        let second = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         // Mid-sequence snapshot pinning: both pages share snapshot_seq
         // even though the fixture models a moving source.
         assert_eq!(first.page.snapshot_seq, second.page.snapshot_seq);
@@ -410,7 +441,9 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let fetched = source.export_page(&request).unwrap();
+        let fetched = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&fetched.raw).unwrap();
         assert!(value.get("request").is_none(), "raw leaked the request doc");
         assert_eq!(value["status"], "accepted");
@@ -426,7 +459,7 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        match source.export_page(&request) {
+        match source.export_page(&request, Duration::from_secs(30)) {
             Err(SourceError::Protocol(reason)) => {
                 assert_eq!(reason.code, ErrorCode::CheckpointExpired);
             }
@@ -444,7 +477,7 @@ mod tests {
             cursor: Some("wrong-cursor".to_string()),
             limit: 100,
         };
-        let _ = source.export_page(&request);
+        let _ = source.export_page(&request, Duration::from_secs(30));
     }
 
     #[test]
@@ -457,7 +490,7 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let _ = source.export_page(&request);
+        let _ = source.export_page(&request, Duration::from_secs(30));
     }
 
     #[test]
@@ -474,7 +507,9 @@ mod tests {
             artifact_id: "observations".to_string(),
             sha256: "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4".to_string(),
         };
-        let bytes = source.fetch_artifact(&request).unwrap();
+        let bytes = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap();
         assert_eq!(bytes, payload);
         assert_eq!(crate::protocol::sha256(&bytes), request.sha256);
     }
@@ -499,7 +534,7 @@ mod tests {
                 artifact_id: "observations".to_string(),
                 sha256: String::new(),
             };
-            match source.fetch_artifact(&request) {
+            match source.fetch_artifact(&request, Duration::from_secs(30)) {
                 Err(SourceError::Protocol(reason)) => {
                     assert_eq!(reason.code, code, "{rel}");
                 }
@@ -588,7 +623,9 @@ mod tests {
             cursor: Some("cursor-page-2".to_string()),
             limit: 100,
         };
-        let err = source.export_page(&request).unwrap_err();
+        let err = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(&err, SourceError::Invalid(ValidationError::BodyDigest)),
             "{err:?}"
@@ -671,7 +708,9 @@ mod tests {
         let (mut source, request) = artifact_with(|doc| {
             doc["envelope"]["result"]["descriptor"]["artifact_id"] = json!("other");
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -685,7 +724,9 @@ mod tests {
             doc["envelope"]["result"]["descriptor"]["sha256"] =
                 serde_json::Value::String("0".repeat(64));
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(&err, SourceError::Invalid(ValidationError::ArtifactDigest)),
             "{err:?}"
@@ -695,7 +736,9 @@ mod tests {
         let (mut source, request) = artifact_with(|doc| {
             doc["envelope"]["result"]["descriptor"]["availability"] = json!("unavailable");
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -708,7 +751,9 @@ mod tests {
         let (mut source, request) = artifact_with(|doc| {
             doc["envelope"]["result"]["bytes_written"] = json!(4103);
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(&err, SourceError::Invalid(ValidationError::ArtifactLength)),
             "{err:?}"
@@ -719,7 +764,9 @@ mod tests {
             doc["envelope"]["result"]["descriptor"]["byte_length"] =
                 json!(crate::protocol::MAX_ARTIFACT_BYTES as u64 + 1);
         });
-        let err = source.fetch_artifact(&request).unwrap_err();
+        let err = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -748,7 +795,9 @@ mod tests {
             serde_json::to_vec(&doc_value).unwrap(),
             empty.clone(),
         );
-        let bytes = source.fetch_artifact(&request).unwrap();
+        let bytes = source
+            .fetch_artifact(&request, Duration::from_secs(30))
+            .unwrap();
         assert!(bytes.is_empty());
         assert_eq!(crate::protocol::sha256(&bytes), request.sha256);
     }
@@ -770,7 +819,9 @@ mod tests {
             cursor: None,
             limit: 100,
         };
-        let fetched = source.export_page(&request).unwrap();
+        let fetched = source
+            .export_page(&request, Duration::from_secs(30))
+            .unwrap();
         assert_eq!(fetched.raw, bare.into_bytes());
     }
 
