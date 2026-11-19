@@ -1,11 +1,15 @@
 # rui source contract — the taisan evidence boundary from the consumer side
 
-Status: design specification for R2 (issue #14). This document fixes what
-rui assumes the source guarantees and how rui classifies every outcome of a
-source call into commit, archive-with-coverage, or fail. The authoritative
-producer-side proposal is `docs/taisan-evidence-export-proposal.md`; if the
-wire schema changes during taisan implementation, this document and the
-protocol fixtures change in the same commit (plan §5).
+Status: implemented for the fake-executable contract; live interop is
+separately gated (issue #26). This document describes what the current
+code assumes the source guarantees and how it classifies every outcome
+of a source call into commit, archive-with-coverage, or fail — every
+reason code is exercised by the fake-executable suite
+(`tests/source_process.rs::every_reason_code_has_a_failing_fake_case`,
+which iterates all `ErrorCode` variants). The authoritative producer-side proposal is
+`docs/taisan-evidence-export-proposal.md`; if the wire schema changes
+during taisan implementation, this document and the protocol fixtures
+change in the same commit (plan §5).
 
 ## Operations and identity
 
@@ -28,6 +32,29 @@ digests, are conflicts (RM-7).
 
 `checkpoint` and `next_cursor` are opaque. rui stores and returns them
 verbatim and never parses them.
+
+Process-adapter specifics (the implemented transport): the executable
+is spawned via argv only, never a shell. Captured stdout is bounded by
+`export_json_bytes` *per call* — the cap is enforced while the child
+runs and again before parsing, so oversized output is a bound violation
+(exit 2), never a truncated decode. Artifact output is bounded by the
+8 MiB contractual cap; the declared digest and `bytes_written` are
+validated before the payload is read.
+
+**Decode-first classification.** The captured stdout is decoded and
+wire-validated first; the exit status is consulted only when that
+fails. Three branches:
+
+1. An output that decodes and validates is authoritative — even on a
+   non-zero exit, a structured error envelope yields its own reason.
+2. Output failing decode or wire validation on a non-zero exit is a
+   source failure (exit 3).
+3. Output failing decode or wire validation on a zero exit is a schema
+   failure (exit 2, RM-5).
+
+stderr is drained and discarded — it never decides the answer and never
+enters rui's diagnostics (producer-controlled text is not a safe
+identifier).
 
 ## Snapshot and pagination guarantees rui relies on
 

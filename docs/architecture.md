@@ -1,11 +1,14 @@
 # rui architecture — sync boundaries, home layout, crash recovery
 
-Status: design specification for R2 (issue #14). This document fixes the
-decisions later R2 items implement. It specifies boundaries and observable
-outcomes only; Relate schema detail beyond what these boundaries require is
-out of scope. Authoritative inputs: `docs/project-plan.md` §5–§9 and
-`docs/taisan-evidence-export-proposal.md`. Wire-contract details and the
-full outcome-classification table live in `docs/source-contract.md`.
+Status: implemented for the fake-executable contract; live interop is
+separately gated (issue #26). This document describes the boundaries
+and observable outcomes the current code provides — originally fixed as
+the R2 design (issue #14) and carried through R3/R4. It specifies boundaries
+and observable outcomes only; Relate schema detail beyond what these
+boundaries require is out of scope. Authoritative inputs:
+`docs/project-plan.md` §5–§9 and `docs/taisan-evidence-export-proposal.md`.
+Wire-contract details and the full outcome-classification table live in
+`docs/source-contract.md`.
 
 Plan §8 fixes exit-code classes for query commands. This document
 **extends the same classes to the sync context** and fixes the mapping
@@ -81,6 +84,24 @@ Ordering rules:
 - A page sequence that ends without a final `checkpoint` never commits.
   Transport incompleteness is a failure, not a coverage signal.
 
+Process adapter (P2/P3 transport): `sync` spawns the registered
+executable via argv only — no shell is invoked and no command strings
+are interpolated. stdout and stderr are pipes drained on side threads,
+so a verbose producer cannot deadlock on a full pipe; stdout retains at
+most `export_json_bytes + 1` bytes and stderr is drained and discarded —
+producer-controlled text never enters diagnostics. The artifact call's
+`--output` path lives in a private per-call scratch directory (mode 0700
+on Unix) under the system temp dir, removed on return. The child is
+polled against the per-call deadline; a breach is killed and reaped. A
+size watch bounds the artifact output file while the child runs — a
+breach kills the child, and classification then waits for the exit
+status: a natural non-zero exit stays a source fault (exit 3), otherwise
+the bound violation (exit 2) is rui's own enforcement. Over-bound
+stdout is likewise classified by the child's exit status after the
+pipes drain, so the same producer behavior always maps to the same
+class; a bound violation is reported rather than truncated into a
+decode.
+
 Retry rules inside one invocation:
 
 - The only transparent retry is `snapshot_expired` (RM-3). It discards the
@@ -155,11 +176,14 @@ The published graph and the published checkpoint therefore always describe
 the same completed export.
 
 This boundary requires old-or-new atomicity from the store: a crash or
-abort mid-transaction must leave either the whole previous commit or the
-whole new one. The R2 implementation must verify the pinned Relate
-revision provides this; if it does not, P5 must implement an equivalent
-protocol (for example, staged writes plus a single-pointer swap) — the
-observable contract above does not change.
+abort mid-transaction must leave either the whole previous commit or
+the whole new one. The implementation performs P5 as a single Relate
+transaction over the pinned revision; a failure injected inside the
+transaction leaves the prior graph and checkpoint byte-identical
+(`tests/graph_contract.rs::injected_failure_inside_the_transaction_leaves_prior_state_unchanged`,
+`tests/sync_recovery.rs::a_commit_abort_rolls_back_the_transaction`),
+and a sync that fails before the commit publishes nothing
+(`tests/source_process.rs::failed_sync_commits_nothing`).
 
 Commit behavior by record class (acceptance: these are specified
 separately):
@@ -182,10 +206,10 @@ one JSON document, errors are never converted into empty success).
 | Row | Phase | Trigger | User-observable outcome | Persisted state | Recovery on next run |
 | --- | --- | --- | --- | --- | --- |
 | RM-1 | P0 | Another `rui` holds an incompatible lock | Exit 4 `busy`; stderr diagnostic | Nothing published; no staging created | Retry manually |
-| RM-2 | P2 | Source error or call timeout on any page | Exit 3 `source`; stderr names the failed request | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Re-runs `sync`; export restarts from the stored checkpoint |
+| RM-2 | P2 | Source error or call timeout on any page — a non-zero exit whose output fails decode or wire validation, or an unreachable/hanging call (a valid envelope stays authoritative per the decode-first rules) | Exit 3 `source`; stderr names the failed request | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Re-runs `sync`; export restarts from the stored checkpoint |
 | RM-3 | P2 | `snapshot_expired` mid-sequence | Staged pages discarded; one transparent restart inside the same invocation (`--after` the stored checkpoint, or a tokenless initial export when none exists; same budgets). A second expiry: exit 3 with reason `snapshot_expired` | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Re-runs `sync` |
 | RM-4 | P2 | `checkpoint_expired`, `installation_mismatch`, or `epoch_mismatch` | Exit 5 `conflict`; stderr states the identity/epoch conflict and that a separate home is required (plan §5: no auto-reset) | Nothing published | Human provisions a new home and runs a first sync there |
-| RM-5 | P2 | Wire/schema violation: malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors | Exit 2 `schema` | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Source/fixture must be fixed; retry reproduces |
+| RM-5 | P2 | Wire/schema violation on a completed call (a non-zero exit whose output fails decode or wire validation is RM-2 instead): malformed envelope or body, unknown protocol major version (`unsupported_protocol`), snapshot-pin inconsistency, `snapshot_seq != as_of`, body `source_id`/`revision` not matching its wrapper, non-identical repeated artifact descriptors other than a `sha256` difference (RM-7's digest conflict exits 5) | Exit 2 `schema` | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Source/fixture must be fixed; retry reproduces |
 | RM-6 | P2 | Record `body_sha256` does not match `body_json` bytes | Exit 5 `conflict` | Nothing published | Source data is corrupt or hostile; do not retry blindly |
 | RM-7 | P4 | Revision conflict: same `(source_id, revision_seq)` with two revisions, or same identity with a different digest | Exit 5 `conflict` | Nothing published | Producer error; report upstream |
 | RM-8 | P4 | Normalize failure: endpoint resolves in neither the staged batch nor retained history and no gap declares it (`DanglingEndpoint`), endpoint resolves to a non-node (`NonNodeEndpoint`), or endpoint kind violates the closed edge table (`WrongKindEndpoint`) | Exit 2 `schema` — a malformed export | Nothing published | Source must emit the missing record or a declared gap |
@@ -198,23 +222,28 @@ one JSON document, errors are never converted into empty success).
 | RM-15 | P5 | Store failure inside the commit transaction | Exit 4 `store`; transaction aborts | Nothing published | Retry after the store fault is fixed |
 | RM-16 | P2–P5 | Process killed before the transaction commits (crash, SIGKILL, power loss) | Command dies with no report; nothing visible to search | Nothing published; orphan `staging/`, `receipts/`, and `objects/` may remain — all unsearched | Next sync's P1 removes orphan staging; export refetches from the stored checkpoint, or restarts the tokenless initial export when none exists |
 | RM-17 | P5–P6 | Commit succeeded but the report or P6 cleanup is lost (kill after commit, broken stdout) | Caller sees no report, but the checkpoint and receipts are stored — receipts were already durable before the commit | Sync committed; receipts referenced via `receipt_id` | Re-running `sync` resumes from the stored checkpoint and is a no-op delta — no duplicates |
-| RM-18 | P2–P6 | Declared gaps present in a valid export | Exit 0; report carries the coverage rows | Committed with coverage | None; gaps stay visible in `coverage`/`last_sync` of later answers |
+| RM-18 | P2–P6 | Declared gaps present in a valid export | Exit 0; the committed coverage rows persist and the report carries their count | Committed with coverage | None; gaps stay visible in `coverage`/`last_sync` of later answers |
 | RM-19 | P2 | Source snapshot advances between page requests | Exit 0; pages stay pinned to the sequence's `snapshot_seq` — post-watermark records are not in this export | Committed normally | The next `sync` picks up the newer records as a delta |
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
 | RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging kept for diagnosis, swept at next sync's P1 | Source/fixture must be fixed |
+| RM-23 | P2/P3 | Captured output exceeds a configured bound while the child runs — stdout past `export_json_bytes`, or the artifact `--output` file past the 8 MiB artifact cap | Over-bound stdout is classified by the child's own exit status: a clean exit (or rui's bound kill) is the bound violation → exit 2; a natural non-zero exit stays a source fault → exit 3. A breached artifact file kills the child and classifies the same way. stderr volume never kills the child and never enters diagnostics — it is drained and discarded | A valid envelope still answers normally; otherwise nothing published | Retry; a producer that emits unboundedly must be quieted or shrunk upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
 "passing" implementation cannot smuggle in duplicates, rebinding, or
 silent re-fetch behavior.
 
-Two exit-class asymmetries are deliberate. The 30 s **per-call** deadline
-is a source timeout — the source did not answer — so it maps to exit 3
-like any other timeout (RM-2). The 180 s **sync** deadline is a local work
-bound: a sync that outgrows it will outgrow it again on a bare retry, so
-it maps to `limit_exceeded` like the volume limits (RM-13). And RM-22 is a
-contract violation (exit 2), not a transport failure, because the producer
-returned a terminally-malformed sequence rather than losing a call.
+Some exit-class asymmetries are deliberate. The 30 s **per-call**
+deadline is a source timeout — the source did not answer — so it maps
+to exit 3 like any other timeout (RM-2). The 180 s **sync** deadline is
+a local work bound: a sync that outgrows it will outgrow it again on a
+bare retry, so it maps to `limit_exceeded` like the volume limits
+(RM-13). RM-22 is a contract violation (exit 2), not a transport
+failure, because the producer returned a terminally-malformed sequence
+rather than losing a call. And RM-23 is a local disk guard: the guard
+kills the producer, so output that fails decode or wire validation on
+the non-zero exit classifies like a source fault (exit 3), while a
+complete envelope that decodes and validates stays authoritative.
 
 ## Checkpoint and cursor rules
 
@@ -230,7 +259,9 @@ returned a terminally-malformed sequence rather than losing a call.
 
 ## Limits
 
-Two kinds of bound appear here. **rui-configured limits** (plan §7) are
+Three kinds of bound appear here — the two below plus a hardcoded
+process-adapter guard described after the tables. **rui-configured
+limits** (plan §7) are
 typed, positive-validated values in `config.toml`; exceeding one is an
 explicit error (RM-13), never silent truncation published as a complete
 sync. **Contractual bounds** (proposal) are fixed by the wire contract —
@@ -256,6 +287,12 @@ Contractual bounds (not configurable):
 | Bytes per page (producer-side cap) | 4 MiB | RM-10 (`record_too_large`) |
 | Bytes per artifact | 8 MiB | RM-10 |
 | Snapshot TTL | ≥ 10 min (producer-side) | RM-3 (`snapshot_expired`) |
+
+The process-adapter guard announced above is the third, smaller kind: hardcoded
+guards that bound rui's own resource use rather than any contract.
+The stderr drain retains only a bounded buffer purely to keep the pipe
+moving — the bytes are discarded, never classified, and never kill the
+child (RM-23).
 
 The `[limits]` table of `config.toml` carries the configurable values as
 `records_per_page`, `records_per_export`, `export_json_bytes`,
