@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rui::graph::{CommitInput, GraphStore, RecordRevision, SourceState};
-use rui::model::{EvidenceBatch, Revision, SourceId};
+use rui::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceState};
+use rui::model::{EdgeKind, EvidenceBatch, Revision, SourceId};
 use rui::output::ExitClass;
 use rui::protocol::{self, ExportPage};
 use rui::sync::{WireBatch, normalize};
@@ -37,16 +37,48 @@ fn populated() -> (EvidenceBatch, Vec<RecordRevision>) {
         page("populated/export-page-02.json"),
     ];
     let batch = normalize(&WireBatch::new(&pages)).unwrap();
-    let records = pages
-        .iter()
-        .flat_map(|p| p.entities.iter().chain(p.links.iter()))
-        .map(|r| RecordRevision {
-            source_id: r.source_id.clone(),
-            revision: r.revision.clone(),
-            revision_seq: r.revision_seq,
-            body_sha256: r.body_sha256.clone(),
-        })
-        .collect();
+    let mut records = Vec::new();
+    for page in &pages {
+        for r in &page.entities {
+            records.push(RecordRevision {
+                source_id: r.source_id.clone(),
+                revision: r.revision.clone(),
+                revision_seq: r.revision_seq,
+                body_sha256: r.body_sha256.clone(),
+                link: None,
+            });
+        }
+        for r in &page.links {
+            let body = rui::protocol::parse_record(r, rui::protocol::RecordKind::Link).unwrap();
+            let (relation, from, to, tombstone) = match body.data {
+                rui::protocol::RecordData::Link { relation, from, to } => {
+                    (relation, from, to, false)
+                }
+                rui::protocol::RecordData::LinkTombstone {
+                    relation, from, to, ..
+                } => (relation, from, to, true),
+                _ => unreachable!(),
+            };
+            records.push(RecordRevision {
+                source_id: r.source_id.clone(),
+                revision: r.revision.clone(),
+                revision_seq: r.revision_seq,
+                body_sha256: r.body_sha256.clone(),
+                link: Some(rui::graph::RecordLink {
+                    relation: serde_json::to_value(relation)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    from_source_id: from.source_id,
+                    from_revision: from.revision,
+                    to_source_id: to.source_id,
+                    to_revision: to.revision,
+                    tombstone,
+                }),
+            });
+        }
+    }
     (batch, records)
 }
 
@@ -234,6 +266,7 @@ fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
         revision: "r1".to_string(),
         revision_seq: 1,
         body_sha256: node.provenance.body_sha256.as_str().to_string(),
+        link: None,
     });
 
     let mut edge = batch.edges[0].clone();
@@ -251,6 +284,7 @@ fn injected_failure_inside_the_transaction_leaves_prior_state_unchanged() {
         revision: "r1".to_string(),
         revision_seq: 1,
         body_sha256: edge.provenance.body_sha256.as_str().to_string(),
+        link: None,
     });
 
     let mut coverage = batch.coverage[0].clone();
@@ -425,6 +459,90 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
 }
 
 #[test]
+fn duplicate_intra_input_identity_is_conflict_regardless_of_order() {
+    // RM-7: the same identity delivered twice with differing digests is
+    // an integrity conflict (exit 5) in either delivery order. In
+    // particular, when the batch provenance carries the *second* twin's
+    // digest the first-delivery-wins provenance check must not pre-empt
+    // the conflict with a schema error.
+    let (batch, records) = populated();
+    let original = records
+        .iter()
+        .find(|r| r.source_id == "finding-a" && r.revision == "r1")
+        .unwrap()
+        .clone();
+    let mut conflicting = original.clone();
+    conflicting.body_sha256 = "e".repeat(64);
+
+    for conflicting_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let mut input_records = records.clone();
+        if conflicting_first {
+            input_records.insert(0, conflicting.clone());
+        } else {
+            input_records.push(conflicting.clone());
+        }
+        let mut batch_t = batch.clone();
+        for node in &mut batch_t.nodes {
+            if node.provenance.identity.source_id.as_str() == "finding-a"
+                && node.provenance.identity.revision.as_str() == "r1"
+            {
+                node.provenance.body_sha256 = rui::model::Digest(conflicting.body_sha256.clone());
+            }
+        }
+        let mut ss = source_state("checkpoint-populated", "sync-1");
+        ss.record_count = input_records.len() as u64;
+        let err = commit(&mut store, &batch_t, &input_records, &ss).unwrap_err();
+        assert_eq!(
+            err.exit_class(),
+            ExitClass::Conflict,
+            "conflicting_first={conflicting_first}"
+        );
+        assert!(store.ledger_rows().unwrap().is_empty());
+        assert!(store.source_state().unwrap().is_none());
+    }
+
+    // The same disagreement on revision_seq alone is also RM-7, and
+    // likewise independent of which twin the provenance matches.
+    let mut seq_conflicting = original.clone();
+    seq_conflicting.revision_seq += 1;
+    for conflicting_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let mut input_records = records.clone();
+        if conflicting_first {
+            input_records.insert(0, seq_conflicting.clone());
+        } else {
+            input_records.push(seq_conflicting.clone());
+        }
+        let mut batch_t = batch.clone();
+        for node in &mut batch_t.nodes {
+            if node.provenance.identity.source_id.as_str() == "finding-a"
+                && node.provenance.identity.revision.as_str() == "r1"
+            {
+                node.provenance.identity.revision_seq = seq_conflicting.revision_seq;
+            }
+        }
+        let mut ss = source_state("checkpoint-populated", "sync-1");
+        ss.record_count = input_records.len() as u64;
+        let err = commit(&mut store, &batch_t, &input_records, &ss).unwrap_err();
+        assert_eq!(err.exit_class(), ExitClass::Conflict);
+        assert!(store.ledger_rows().unwrap().is_empty());
+        assert!(store.source_state().unwrap().is_none());
+    }
+
+    // A twin with identical digest and sequence is an idempotent repeat,
+    // not a conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let mut input_records = records.clone();
+    input_records.push(original);
+    let mut ss = source_state("checkpoint-populated", "sync-1");
+    ss.record_count = input_records.len() as u64;
+    commit(&mut open(&dir), &batch, &input_records, &ss).unwrap();
+}
+
+#[test]
 fn invalid_batch_rolls_back_and_gap_declared_endpoints_stay_out() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();
@@ -510,6 +628,7 @@ fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
         store
             .current_edges("link-round-repair-c")
             .unwrap()
+            .0
             .is_empty(),
         "a retracted current revision emits no current edges"
     );
@@ -518,6 +637,101 @@ fn higher_revision_is_selected_and_prior_revisions_stay_retrievable() {
             .edge_revisions("link-round-repair-c", "r1")
             .unwrap()
             .contains(e1)
+    );
+}
+
+#[test]
+fn link_tombstone_without_edges_retracts_earlier_assertions() {
+    // A tombstone revision that emits no edge (e.g. a gap-covered
+    // endpoint or a withheld binding) still retracts the bindings its
+    // asserted revisions emitted: asserted/current reads key on the
+    // record's latest ledger revision, not the greatest edge revision.
+    let dir = tempfile::tempdir().unwrap();
+    let (batch, records) = populated();
+    let mut store = open(&dir);
+    commit(
+        &mut store,
+        &batch,
+        &records,
+        &source_state("checkpoint-populated", "sync-1"),
+    )
+    .unwrap();
+
+    // binding-check-a r1 emitted asserted VALIDATES edges.
+    let (before, _) = store.asserted_edges(EdgeKind::Validates).unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|e| e.provenance.identity.source_id.as_str() == "binding-check-a")
+    );
+
+    // r2 is a tombstone that emitted nothing: the batch carries no edge
+    // revision for it — only the ledger row.
+    let asserted = records
+        .iter()
+        .find(|r| r.source_id == "binding-check-a")
+        .unwrap();
+    let tombstone_records = vec![RecordRevision {
+        source_id: asserted.source_id.clone(),
+        revision: "r2".to_string(),
+        revision_seq: 2,
+        body_sha256: asserted.body_sha256.clone(),
+        link: Some(RecordLink {
+            tombstone: true,
+            ..asserted.link.clone().unwrap()
+        }),
+    }];
+    let tombstone_batch = EvidenceBatch {
+        installation: batch.installation.clone(),
+        epoch: batch.epoch.clone(),
+        snapshot_seq: 41,
+        nodes: vec![],
+        edges: vec![],
+        coverage: vec![],
+    };
+    let mut ss2 = source_state("checkpoint-2", "sync-2");
+    ss2.snapshot_seq = tombstone_batch.snapshot_seq;
+    ss2.record_count = tombstone_records.len() as u64;
+    commit(&mut store, &tombstone_batch, &tombstone_records, &ss2).unwrap();
+
+    let (after, _) = store.asserted_edges(EdgeKind::Validates).unwrap();
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.provenance.identity.source_id.as_str() == "binding-check-a")
+    );
+    assert!(store.current_edges("binding-check-a").unwrap().0.is_empty());
+    // History is kept: the r1 edge revision is still retrievable.
+    assert!(
+        !store
+            .edge_revisions("binding-check-a", "r1")
+            .unwrap()
+            .is_empty()
+    );
+
+    // A later re-asserted revision that emits no edge — the binding
+    // rechecked against a head it no longer matches, for example — must
+    // not resurrect the stale r1 edge either.
+    let reassert_records = vec![RecordRevision {
+        revision: "r3".to_string(),
+        revision_seq: 3,
+        link: Some(RecordLink {
+            tombstone: false,
+            ..asserted.link.clone().unwrap()
+        }),
+        ..asserted.clone()
+    }];
+    let mut reassert_batch = tombstone_batch.clone();
+    reassert_batch.snapshot_seq = 42;
+    let mut ss3 = source_state("checkpoint-3", "sync-3");
+    ss3.snapshot_seq = reassert_batch.snapshot_seq;
+    ss3.record_count = reassert_records.len() as u64;
+    commit(&mut store, &reassert_batch, &reassert_records, &ss3).unwrap();
+    let (still, _) = store.asserted_edges(EdgeKind::Validates).unwrap();
+    assert!(
+        !still
+            .iter()
+            .any(|e| e.provenance.identity.source_id.as_str() == "binding-check-a")
     );
 }
 
@@ -555,7 +769,7 @@ fn zero_edge_current_revision_reads_empty_not_the_previous_revisions_edges() {
     assert!(r1_edges.contains(anchor));
     // Before the newer revision exists the current read sees r1: this is
     // the observation the old edge-derived selection also made.
-    assert_eq!(store.current_edges(&source_id).unwrap(), r1_edges);
+    assert_eq!(store.current_edges(&source_id).unwrap().0, r1_edges);
 
     // r2 of the same source_id carries no edge at all — the shape
     // normalize emits for a gap-covered endpoint or an unplaceable
@@ -566,6 +780,7 @@ fn zero_edge_current_revision_reads_empty_not_the_previous_revisions_edges() {
         revision: r2.to_string(),
         revision_seq: r1_seq + 1,
         body_sha256: "d".repeat(64),
+        link: None,
     };
     let r2_batch = EvidenceBatch {
         installation: batch.installation.clone(),
@@ -583,7 +798,7 @@ fn zero_edge_current_revision_reads_empty_not_the_previous_revisions_edges() {
     // Known-absent: the ledger names r2 as current and r2 emitted no
     // edge, so the current read is empty — never r1's asserted edge.
     assert!(
-        store.current_edges(&source_id).unwrap().is_empty(),
+        store.current_edges(&source_id).unwrap().0.is_empty(),
         "a zero-edge current revision must read as empty, not as the previous revision"
     );
     assert!(store.edge_revisions(&source_id, r2).unwrap().is_empty());
@@ -600,7 +815,7 @@ fn zero_edge_current_revision_reads_empty_not_the_previous_revisions_edges() {
 
     // Unknown: no committed ledger row means the current revision is not
     // known, and the read is likewise empty.
-    assert!(store.current_edges("never-stored").unwrap().is_empty());
+    assert!(store.current_edges("never-stored").unwrap().0.is_empty());
     assert!(!ledger.iter().any(|r| r.source_id == "never-stored"));
 }
 
@@ -673,6 +888,7 @@ fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
         revision: "r9".to_string(),
         revision_seq: 9,
         body_sha256: node.provenance.body_sha256.as_str().to_string(),
+        link: None,
     }];
     let mut ss2 = source_state("checkpoint-2", "sync-2");
     ss2.snapshot_seq = evil_batch.snapshot_seq;
@@ -853,11 +1069,21 @@ fn folded_record_redelivered_as_link_is_not_a_remap_conflict() {
     commit(&mut store, &batch, &records, &ss).unwrap();
 
     // work@r1 is a folded record in the populated corpus.
-    let work = records
+    let mut work = records
         .iter()
         .find(|r| r.source_id == "work" && r.revision == "r1")
         .unwrap()
         .clone();
+    // Role derives from the record's wire kind: supplying link provenance
+    // makes the planned role `link`.
+    work.link = Some(RecordLink {
+        relation: "FIXES".to_string(),
+        from_source_id: "finding-a".to_string(),
+        from_revision: "r1".to_string(),
+        to_source_id: "work".to_string(),
+        to_revision: "r1".to_string(),
+        tombstone: false,
+    });
 
     // Redeliver it as the provenance of a new asserted edge between two
     // already-stored nodes: the ledger now plans role `link`.

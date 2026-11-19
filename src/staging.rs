@@ -168,6 +168,7 @@ fn store_err(op: &str, path: &Path, e: std::io::Error) -> RuiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::ExitClass;
 
     fn staging_root() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -191,6 +192,21 @@ mod tests {
         let id = SyncId::generate();
         let _staging = StagingDir::create(&root, &id).unwrap();
         let err = StagingDir::create(&root, &id).unwrap_err();
+        assert_eq!(err.exit_class(), ExitClass::Store);
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn write_page_failure_is_a_store_error() {
+        // RM-14 at the exact write boundary: `pages/` gone or not a
+        // directory after `create` fails the page write as a store
+        // error, not an empty success.
+        let (_dir, root) = staging_root();
+        let staging = StagingDir::create(&root, &SyncId::generate()).unwrap();
+        fs::remove_dir(staging.path().join("pages")).unwrap();
+        fs::write(staging.path().join("pages"), b"not a directory").unwrap();
+        let err = staging.write_page(0, b"page-zero").unwrap_err();
+        assert_eq!(err.exit_class(), ExitClass::Store);
         assert_eq!(err.exit_code(), 4);
     }
 

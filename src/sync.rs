@@ -24,6 +24,17 @@ pub struct StoredIndex {
     pub non_nodes: BTreeSet<(String, String)>,
 }
 
+impl StoredIndex {
+    /// `true` when the store's ledger already holds `(source_id,
+    /// revision)`. `nodes` and `non_nodes` partition the stored ledger
+    /// rows, so their union is exactly the stored ledger keys —
+    /// redelivering one of them upserts a row that is already there.
+    pub fn contains_record(&self, source_id: &str, revision: &str) -> bool {
+        let key = (source_id.to_string(), revision.to_string());
+        self.nodes.contains_key(&key) || self.non_nodes.contains(&key)
+    }
+}
+
 /// A verified export batch plus the time it was fetched (`envelope.as_of`).
 pub struct WireBatch<'a> {
     pub pages: &'a [ExportPage],
@@ -511,6 +522,59 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 code,
                 scope,
                 reason: gap.reason.clone(),
+            });
+        }
+    }
+
+    // Descriptor-declared absences commit as Artifact coverage even when
+    // the page carries no matching Artifact gap (source-contract.md:105,
+    // RM-9): the descriptor names an artifact the source will not supply.
+    // Only a declaration becomes coverage — an `available` descriptor's
+    // fetch failure stays a Class A error in P3, and an artifact with
+    // neither descriptor nor gap stays unknown. A declared Artifact gap
+    // for the same `(artifact_id, sha256)` already carries the fact, so no
+    // second competing row is synthesized. Wire validation requires
+    // repeated descriptors to be identical, so the identity pair is the
+    // dedupe key.
+    let declared_artifacts: BTreeSet<(&str, &str)> = batch
+        .pages
+        .iter()
+        .flat_map(|page| page.gaps.iter())
+        .filter_map(|gap| match &gap.scope {
+            protocol::GapScope::Artifact {
+                artifact_id,
+                sha256,
+            } => Some((artifact_id.as_str(), sha256.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut seen_descriptors: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for page in batch.pages {
+        for descriptor in &page.artifacts {
+            let availability = match descriptor.availability {
+                protocol::Availability::Available => continue,
+                protocol::Availability::Unavailable => {
+                    (CoverageCode::SourceUnavailable, "unavailable")
+                }
+                protocol::Availability::RetentionExpired => {
+                    (CoverageCode::RetentionExpired, "retention_expired")
+                }
+            };
+            let identity = (descriptor.artifact_id.as_str(), descriptor.sha256.as_str());
+            if !seen_descriptors.insert(identity) || declared_artifacts.contains(&identity) {
+                continue;
+            }
+            coverage.push(Coverage {
+                class: EvidenceClass::Artifact,
+                code: availability.0,
+                scope: CoverageScope::Artifact {
+                    artifact_id: descriptor.artifact_id.clone(),
+                    sha256: Digest(descriptor.sha256.clone()),
+                },
+                reason: format!(
+                    "artifact {} declared {} by the source",
+                    descriptor.artifact_id, availability.1
+                ),
             });
         }
     }
@@ -1423,7 +1487,11 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         );
                     }
                     // VALIDATES binds only when tested_head equals the
-                    // remediation's resulting head (plan §6).
+                    // remediation's resulting head (plan §6). A tombstone
+                    // retracts the relation outright — head confirmation
+                    // is meaningless for a retraction, and the endpoints
+                    // may live in stored history where the heads cannot
+                    // be re-evaluated.
                     let tested = entity_at(from).and_then(|b| match &b.data {
                         RecordData::Entity {
                             entity: protocol::EntityPayload::Verification { tested_head, .. },
@@ -1436,10 +1504,11 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         } => result_head.clone(),
                         _ => None,
                     });
-                    let bound = matches!(
-                        (tested.as_ref(), result_head.as_ref()),
-                        (Some(t), Some(r)) if t == r
-                    );
+                    let bound = matches!(state, EdgeState::Retracted { .. })
+                        || matches!(
+                            (tested.as_ref(), result_head.as_ref()),
+                            (Some(t), Some(r)) if t == r
+                        );
                     if !bound {
                         unplaceable(
                             &mut coverage,
@@ -1486,7 +1555,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
 // outside it. Failure classifications follow the s0 recovery matrix
 // (RM-1..RM-22) via `docs/source-contract.md`.
 
-use crate::graph::{CommitInput, GraphStore, RecordRevision, SourceState};
+use crate::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceState};
 use crate::home::Home;
 use crate::limits::{ARTIFACT_MAX_BYTES, Limits};
 use crate::lock::{HomeLock, LockMode};
@@ -1591,9 +1660,11 @@ fn sync_inner(
     crash_at: Option<CrashPoint>,
 ) -> Result<SyncReport, RuiError> {
     // The 180 s sync deadline bounds the wall-clock of the whole call
-    // (RM-13), lock and staging included. Per-call source timeouts are
-    // the adapter's job — it owns the transport and reports
-    // `SourceError::Timeout`; the engine can only check between calls.
+    // (RM-13), lock and staging included. The separate per-call source
+    // budget (`source_call_timeout`, RM-2) is handed to every adapter
+    // call below; the adapter owns the transport and reports
+    // `SourceError::Timeout`. The engine can only check the sync
+    // deadline between calls — never conflate the two classes.
     let started = Instant::now();
     // P0: validate the home, then take the exclusive writer lock (RM-1).
     home.validate()?;
@@ -1677,7 +1748,7 @@ fn run_sync_body(
         {
             panic!("sync crash injection at P2 fetch #{n}");
         }
-        match source.export_page(&request) {
+        match source.export_page(&request, limits.source_call_timeout) {
             // RM-3: one transparent restart — discard the staged
             // sequence and begin a new export from the stored
             // checkpoint on the same budgets. A second expiry fails.
@@ -1801,7 +1872,7 @@ fn run_sync_body(
             sha256: descriptor.sha256.clone(),
         };
         let bytes = source
-            .fetch_artifact(&request)
+            .fetch_artifact(&request, limits.source_call_timeout)
             .map_err(|e| e.to_rui_error())?;
         if bytes.len() as u64 > ARTIFACT_MAX_BYTES {
             return Err(RuiError::schema(format!(
@@ -1831,7 +1902,7 @@ fn run_sync_body(
     })
     .map_err(map_normalize_error)?;
     deadline("normalize")?;
-    let records = record_revisions(&pages);
+    let records = record_revisions(&pages).map_err(|e| classify_validation(&e))?;
 
     // ---- P5: commit -------------------------------------------------------
     deadline("commit")?;
@@ -1946,20 +2017,53 @@ fn page_limit(limits: &Limits) -> u16 {
 
 /// The commit's ledger input: every record revision as the wire emitted
 /// it — including folded records (works, invocations, rounds) the domain
-/// batch does not carry.
-fn record_revisions(pages: &[ExportPage]) -> Vec<RecordRevision> {
+/// batch does not carry. Link records carry their declared relation and
+/// endpoints into the ledger so reads can attribute bindings that
+/// produced no edge. Every record was already wire-validated in the page
+/// sequence, so a parse failure here is unreachable but still surfaced
+/// as its own classification.
+fn record_revisions(pages: &[ExportPage]) -> Result<Vec<RecordRevision>, ValidationError> {
     let mut records = Vec::new();
+    let push = |records: &mut Vec<RecordRevision>, r: &Record, link| {
+        records.push(RecordRevision {
+            source_id: r.source_id.clone(),
+            revision: r.revision.clone(),
+            revision_seq: r.revision_seq,
+            body_sha256: r.body_sha256.clone(),
+            link,
+        });
+    };
     for page in pages {
-        for r in page.entities.iter().chain(page.links.iter()) {
-            records.push(RecordRevision {
-                source_id: r.source_id.clone(),
-                revision: r.revision.clone(),
-                revision_seq: r.revision_seq,
-                body_sha256: r.body_sha256.clone(),
-            });
+        for r in &page.entities {
+            push(&mut records, r, None);
+        }
+        for r in &page.links {
+            let body = protocol::parse_record(r, protocol::RecordKind::Link)?;
+            let (relation, from, to, tombstone) = match body.data {
+                RecordData::Link { relation, from, to } => (relation, from, to, false),
+                RecordData::LinkTombstone {
+                    relation, from, to, ..
+                } => (relation, from, to, true),
+                _ => return Err(ValidationError::InvalidField),
+            };
+            push(
+                &mut records,
+                r,
+                Some(RecordLink {
+                    relation: serde_json::to_value(relation)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .ok_or(ValidationError::InvalidField)?,
+                    from_source_id: from.source_id,
+                    from_revision: from.revision,
+                    to_source_id: to.source_id,
+                    to_revision: to.revision,
+                    tombstone,
+                }),
+            );
         }
     }
-    records
+    Ok(records)
 }
 
 /// Normalize failure → exit class. Endpoint and consistency errors are

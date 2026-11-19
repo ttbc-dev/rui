@@ -20,7 +20,7 @@
 //! - `(:Coverage)` — one vertex per deduplicated coverage row.
 //! - `(:SourceState {id: "source"})` — the singleton source-state row.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,6 +53,21 @@ pub struct SourceState {
     pub artifact_count: u64,
 }
 
+/// Link-record endpoints carried into the ledger so reads can resolve a
+/// binding's declared endpoints without replaying receipts. `None` for
+/// entity and folded records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordLink {
+    pub relation: String,
+    pub from_source_id: String,
+    pub from_revision: String,
+    pub to_source_id: String,
+    pub to_revision: String,
+    /// `true` when this revision is the link's tombstone: the record
+    /// retracts its declared relation rather than asserting it.
+    pub tombstone: bool,
+}
+
 /// One source record revision as the wire emitted it. The commit's ledger
 /// input: domain nodes/edges carry `body_sha256` in their provenance, but
 /// folded records (works, invocations, rounds) do not, so the full record
@@ -63,6 +78,8 @@ pub struct RecordRevision {
     pub revision: String,
     pub revision_seq: u64,
     pub body_sha256: String,
+    /// Set for `link` records: the declared relation and endpoints.
+    pub link: Option<RecordLink>,
 }
 
 /// Everything one commit publishes: the normalized batch, the wire-level
@@ -86,6 +103,26 @@ pub struct LedgerRow {
     pub role: String,
     /// Set for `node` rows: the domain [`NodeId`] the revision mapped to.
     pub local_id: Option<String>,
+}
+
+/// A stored `link` ledger row: the declared relation and endpoints of a
+/// link record. Reads use it to attribute bindings (e.g. a
+/// `verification_tests_repair` declaration that produced no VALIDATES
+/// edge) without replaying raw receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRow {
+    pub source_id: String,
+    pub revision: String,
+    pub revision_seq: u64,
+    pub relation: String,
+    pub from_source_id: String,
+    pub from_revision: String,
+    pub to_source_id: String,
+    pub to_revision: String,
+    /// `true` when this revision is the link's tombstone. A link record
+    /// whose latest revision is a tombstone declares no binding — the
+    /// retraction is reported, never an "unbound" declaration.
+    pub tombstone: bool,
 }
 
 /// The graph store rooted at `graph/` under RUI_HOME.
@@ -117,6 +154,26 @@ impl GraphStore {
                 RuiError::store(format!("open graph store: {e}"))
             }
         })?;
+        Ok(Self { db })
+    }
+
+    /// Open the store read-only (relate `OpenMode::ReadOnly`): loads the
+    /// last committed snapshot + WAL and refuses writes. A missing store
+    /// is not created.
+    ///
+    /// At this store layer a read-only handle can sit beside a writable
+    /// owner in the same process, as exercised by
+    /// `read_only_open_coexists_with_a_relate_writer`. The CLI does not
+    /// use that coincidence concurrently: `history` takes the shared
+    /// home lock before opening the store, so while `sync` holds the
+    /// exclusive home lock `history` is `busy` (exit 4) per the
+    /// architecture lock table.
+    pub fn open_read_only(graph_dir: &Path) -> Result<Self, RuiError> {
+        let uri = graph_dir
+            .to_str()
+            .ok_or_else(|| RuiError::store("graph path is not valid UTF-8".to_string()))?;
+        let db = Database::open_read_only(uri)
+            .map_err(|e| RuiError::store(format!("open graph store read-only: {e}")))?;
         Ok(Self { db })
     }
 
@@ -510,8 +567,9 @@ impl GraphStore {
     /// relies on normalize's rule that a link tombstone revision emits
     /// `EdgeState::Retracted` edges for what it retracts. When the ledger
     /// holds no row for `source_id` the current revision is unknown and
-    /// the read is empty.
-    pub fn current_edges(&self, source_id: &str) -> Result<Vec<Edge>, RuiError> {
+    /// the read is empty. The second tuple element counts ledger rows
+    /// scanned.
+    pub fn current_edges(&self, source_id: &str) -> Result<(Vec<Edge>, u64), RuiError> {
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));
@@ -521,13 +579,14 @@ impl GraphStore {
                 params.clone(),
             )
             .map_err(store_err)?;
+        let scanned = ledger.rows.len() as u64;
         let mut top: Option<u64> = None;
         for row in &ledger.rows {
             let seq = prop_u64(&row[0], "record.revision_seq")?;
             top = Some(top.map_or(seq, |t| t.max(seq)));
         }
         let Some(top) = top else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), scanned));
         };
         let result = conn
             .query_with_params(
@@ -535,30 +594,52 @@ impl GraphStore {
                 params,
             )
             .map_err(store_err)?;
-        let edges: Vec<Edge> = result
-            .rows
-            .iter()
-            .map(|row| read_payload(&row[0]))
-            .collect::<Result<_, _>>()?;
-        Ok(edges
-            .into_iter()
-            .filter(|e| {
-                e.provenance.identity.revision_seq == top && matches!(e.state, EdgeState::Asserted)
-            })
-            .collect())
+        let mut edges = Vec::new();
+        for row in &result.rows {
+            let edge: Edge = read_payload(&row[0])?;
+            if edge.provenance.identity.revision_seq == top
+                && matches!(edge.state, EdgeState::Asserted)
+            {
+                edges.push(edge);
+            }
+        }
+        Ok((edges, scanned))
     }
 
     /// All committed coverage rows.
     pub fn coverage(&self) -> Result<Vec<Coverage>, RuiError> {
+        Ok(self.coverage_impl(None)?.0)
+    }
+
+    /// Coverage rows bounded by `max_rows` (the remaining `history`
+    /// scan budget). Returns the rows actually inspected and whether
+    /// more rows exist beyond the budget; the query carries a Cypher
+    /// `LIMIT` so the store never materializes the whole set.
+    pub fn coverage_bounded(&self, max_rows: u64) -> Result<(Vec<Coverage>, u64, bool), RuiError> {
+        self.coverage_impl(Some(max_rows))
+    }
+
+    fn coverage_impl(&self, max_rows: Option<u64>) -> Result<(Vec<Coverage>, u64, bool), RuiError> {
+        if max_rows == Some(0) {
+            return Ok((Vec::new(), 0, true));
+        }
+        let mut cypher = "MATCH (c:Coverage) RETURN c.payload ORDER BY c.key".to_string();
+        if let Some(max_rows) = max_rows {
+            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+        }
         let mut conn = self.connect()?;
-        let result = conn
-            .query("MATCH (c:Coverage) RETURN c.payload")
-            .map_err(store_err)?;
-        result
-            .rows
+        let result = conn.query(&cypher).map_err(store_err)?;
+        let keep = max_rows
+            .map(|n| n as usize)
+            .unwrap_or(result.rows.len())
+            .min(result.rows.len());
+        let truncated = result.rows.len() > keep;
+        let rows = &result.rows[..keep];
+        let coverage = rows
             .iter()
             .map(|row| read_payload(&row[0]))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((coverage, keep as u64, truncated))
     }
 
     /// Edge count across all revisions — idempotency and rollback checks.
@@ -573,6 +654,287 @@ impl GraphStore {
             .and_then(|row| row.first())
             .map(|v| prop_u64(v, "edge count"))
             .unwrap_or(Ok(0))
+    }
+
+    /// All current nodes of one kind: the max-`revision_seq` payload per
+    /// `source_id`, with retracted revisions excluded — same selection
+    /// rule as [`Self::current_node`], collected in one query for
+    /// read-side enumeration. Sorted by `source_id` for determinism.
+    pub fn current_nodes(&self, kind: NodeKind) -> Result<Vec<Node>, RuiError> {
+        Ok(self.current_nodes_impl(kind, None)?.0)
+    }
+
+    /// The current nodes of one kind, bounded by `max_rows` raw node
+    /// revisions. Ordering by `(source_id, revision_seq DESC)` makes the
+    /// returned prefix sound: every source's current revision appears
+    /// before its older revisions, so a cut can only omit whole later
+    /// sources, never promote a stale revision. Returns the rows actually
+    /// inspected and whether the cap cut the scan.
+    pub fn current_nodes_bounded(
+        &self,
+        kind: NodeKind,
+        max_rows: u64,
+    ) -> Result<(Vec<Node>, u64, bool), RuiError> {
+        self.current_nodes_impl(kind, Some(max_rows))
+    }
+
+    fn current_nodes_impl(
+        &self,
+        kind: NodeKind,
+        max_rows: Option<u64>,
+    ) -> Result<(Vec<Node>, u64, bool), RuiError> {
+        if max_rows == Some(0) {
+            return Ok((Vec::new(), 0, true));
+        }
+        let mut cypher = format!(
+            "MATCH (n:Node:{}) RETURN n.payload, n.source_id, n.revision_seq, n.retracted \
+             ORDER BY n.source_id, n.revision_seq DESC",
+            node_label(kind)
+        );
+        if let Some(max_rows) = max_rows {
+            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+        }
+        let mut conn = self.connect()?;
+        let result = conn.query(&cypher).map_err(store_err)?;
+        let keep = max_rows
+            .map(|n| n as usize)
+            .unwrap_or(result.rows.len())
+            .min(result.rows.len());
+        let truncated = result.rows.len() > keep;
+        let rows = &result.rows[..keep];
+        let mut latest: HashMap<String, (u64, &Value, bool)> = HashMap::new();
+        for row in rows {
+            let sid = prop_str(&row[1], "node.source_id")?;
+            let seq = prop_u64(&row[2], "node.revision_seq")?;
+            let retracted = matches!(row.get(3), Some(Value::Bool(true)));
+            match latest.entry(sid) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if seq > e.get().0 {
+                        e.insert((seq, &row[0], retracted));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((seq, &row[0], retracted));
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        for (_, (_, payload, retracted)) in latest {
+            if !retracted {
+                nodes.push(read_payload::<Node>(payload)?);
+            }
+        }
+        nodes.sort_by(|a, b| {
+            a.provenance
+                .identity
+                .source_id
+                .as_str()
+                .cmp(b.provenance.identity.source_id.as_str())
+        });
+        Ok((nodes, keep as u64, truncated))
+    }
+
+    /// All asserted edges of one kind: the edges each link record's
+    /// *latest ledger revision* emitted (one link revision can emit
+    /// several edges of the same kind — they share the record id and
+    /// revision, so all are kept), filtered to [`EdgeState::Asserted`].
+    /// An older revision's edge is dropped when a newer revision exists
+    /// — whether the newer revision is an assert, a tombstone that
+    /// emitted `Retracted` edges, or a revision that emitted none (a
+    /// gap-covered endpoint or a withheld binding): only the current
+    /// revision asserts. Edges bind the endpoint revision vertices they
+    /// were written against; use [`Self::node_at`] to resolve them. The
+    /// second tuple element counts edge rows plus ledger lookups actually
+    /// inspected.
+    pub fn asserted_edges(&self, kind: EdgeKind) -> Result<(Vec<Edge>, u64), RuiError> {
+        let (edges, inspected, _) = self.asserted_edges_impl(kind, None)?;
+        Ok((edges, inspected))
+    }
+
+    /// Asserted edges of one kind bounded by `max_rows` inspected rows.
+    /// Only the distinct link `source_id`s of the returned edge rows are
+    /// resolved against the ledger; an unrelated link revision costs
+    /// nothing. Returns the rows actually inspected and whether the cap
+    /// cut the scan (or left an edge's current-revision status unresolved).
+    pub fn asserted_edges_bounded(
+        &self,
+        kind: EdgeKind,
+        max_rows: u64,
+    ) -> Result<(Vec<Edge>, u64, bool), RuiError> {
+        self.asserted_edges_impl(kind, Some(max_rows))
+    }
+
+    fn asserted_edges_impl(
+        &self,
+        kind: EdgeKind,
+        max_rows: Option<u64>,
+    ) -> Result<(Vec<Edge>, u64, bool), RuiError> {
+        if max_rows == Some(0) {
+            return Ok((Vec::new(), 0, true));
+        }
+        let mut cypher = format!(
+            "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq \
+             ORDER BY e.source_id, e.revision_seq DESC",
+            rel_type(kind)
+        );
+        if let Some(max_rows) = max_rows {
+            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+        }
+        let mut conn = self.connect()?;
+        let result = conn.query(&cypher).map_err(store_err)?;
+        let keep = max_rows
+            .map(|n| n as usize)
+            .unwrap_or(result.rows.len())
+            .min(result.rows.len());
+        let mut truncated = result.rows.len() > keep;
+        let rows = &result.rows[..keep];
+        let mut inspected = keep as u64;
+
+        // Resolve current-revision status only for the distinct link
+        // records these edge rows belong to. The ledger is an index
+        // lookup per record; charging the whole store's link revisions
+        // would let unrelated history starve the scan.
+        let mut sids: BTreeSet<String> = BTreeSet::new();
+        for row in rows {
+            sids.insert(prop_str(&row[1], "edge.source_id")?);
+        }
+        let sids: Vec<String> = sids.into_iter().collect();
+        let mut latest: HashMap<String, u64> = HashMap::new();
+        for sid in &sids {
+            if max_rows.is_some_and(|max| inspected >= max) {
+                // No budget left to establish this record's current
+                // revision: its edges are dropped and the scan is cut.
+                truncated = true;
+                break;
+            }
+            let mut params = BTreeMap::new();
+            params.insert("sid".to_string(), v_str(sid));
+            let ledger = conn
+                .query_with_params(
+                    "MATCH (r:Record {role: \"link\", source_id: $sid}) \
+                     RETURN r.revision_seq ORDER BY r.revision_seq DESC LIMIT 1",
+                    params,
+                )
+                .map_err(store_err)?;
+            inspected += 1;
+            if let Some(row) = ledger.rows.first() {
+                latest.insert(sid.clone(), prop_u64(&row[0], "record.revision_seq")?);
+            }
+        }
+
+        let mut edges = Vec::new();
+        for row in rows {
+            let sid = prop_str(&row[1], "edge.source_id")?;
+            let seq = prop_u64(&row[2], "edge.revision_seq")?;
+            if latest.get(sid.as_str()) != Some(&seq) {
+                continue;
+            }
+            let edge: Edge = read_payload(&row[0])?;
+            if matches!(edge.state, EdgeState::Asserted) {
+                edges.push(edge);
+            }
+        }
+        edges.sort_by(|a, b| {
+            let pa = &a.provenance.identity;
+            let pb = &b.provenance.identity;
+            pa.source_id
+                .as_str()
+                .cmp(pb.source_id.as_str())
+                .then(a.id.as_str().cmp(b.id.as_str()))
+        });
+        Ok((edges, inspected, truncated))
+    }
+
+    /// The node revision stored at a specific vertex id — edges carry
+    /// vertex ids in `from`/`to`, so this resolves an edge endpoint to
+    /// the revision the edge was written against (which may not be the
+    /// record's current revision).
+    pub fn node_at(&self, id: &NodeId) -> Result<Option<Node>, RuiError> {
+        let mut conn = self.connect()?;
+        let mut params = BTreeMap::new();
+        params.insert("id".to_string(), v_str(id.as_str()));
+        let result = conn
+            .query_with_params("MATCH (n:Node {id: $id}) RETURN n.payload LIMIT 1", params)
+            .map_err(store_err)?;
+        match result.rows.first() {
+            Some(row) => Ok(Some(read_payload(&row[0])?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `link` ledger rows for one relation — the declared endpoints of
+    /// binding records, all revisions including tombstones. Reads
+    /// attribute bindings a link revision declared, including ones that
+    /// produced no edge (an unbound `verification_tests_repair`).
+    /// `relation` is interpolated as a literal since relate binds params
+    /// only to values; the charset guard confines callers to
+    /// identifier-shaped names.
+    pub fn link_rows(&self, relation: &str) -> Result<Vec<LinkRow>, RuiError> {
+        Ok(self.link_rows_impl(relation, None)?.0)
+    }
+
+    /// `link` ledger rows for one relation bounded by `max_rows`, with
+    /// order `(source_id, revision_seq DESC)` so a cut keeps each
+    /// included record's latest revision first. Returns the rows
+    /// actually inspected and whether the cap cut the scan.
+    pub fn link_rows_bounded(
+        &self,
+        relation: &str,
+        max_rows: u64,
+    ) -> Result<(Vec<LinkRow>, u64, bool), RuiError> {
+        self.link_rows_impl(relation, Some(max_rows))
+    }
+
+    fn link_rows_impl(
+        &self,
+        relation: &str,
+        max_rows: Option<u64>,
+    ) -> Result<(Vec<LinkRow>, u64, bool), RuiError> {
+        if !relation
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(RuiError::usage(format!(
+                "invalid link relation name `{relation}`"
+            )));
+        }
+        if max_rows == Some(0) {
+            return Ok((Vec::new(), 0, true));
+        }
+        let mut cypher = format!(
+            "MATCH (r:Record {{role: \"link\", relation: \"{relation}\"}}) \
+             RETURN r.source_id, r.revision, r.revision_seq, r.from_sid, r.from_rev, \
+             r.to_sid, r.to_rev, r.tombstone \
+             ORDER BY r.source_id, r.revision_seq DESC"
+        );
+        if let Some(max_rows) = max_rows {
+            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+        }
+        let mut conn = self.connect()?;
+        let result = conn.query(&cypher).map_err(store_err)?;
+        let keep = max_rows
+            .map(|n| n as usize)
+            .unwrap_or(result.rows.len())
+            .min(result.rows.len());
+        let truncated = result.rows.len() > keep;
+        let rows = &result.rows[..keep];
+        let links = rows
+            .iter()
+            .map(|row| {
+                Ok(LinkRow {
+                    source_id: prop_str(&row[0], "record.source_id")?,
+                    revision: prop_str(&row[1], "record.revision")?,
+                    revision_seq: prop_u64(&row[2], "record.revision_seq")?,
+                    relation: relation.to_string(),
+                    from_source_id: prop_str(&row[3], "record.from_sid")?,
+                    from_revision: prop_str(&row[4], "record.from_rev")?,
+                    to_source_id: prop_str(&row[5], "record.to_sid")?,
+                    to_revision: prop_str(&row[6], "record.to_rev")?,
+                    tombstone: matches!(row.get(7), Some(Value::Bool(true))),
+                })
+            })
+            .collect::<Result<Vec<_>, RuiError>>()?;
+        Ok((links, keep as u64, truncated))
     }
 
     fn connect(&self) -> Result<Connection, RuiError> {
@@ -893,12 +1255,10 @@ fn check_conflicts(
             }
             // A stored record is immutable: what the graph mapped it to
             // cannot change between syncs (RM-7's meaning-change case).
-            // The `link`/`folded` split is bookkeeping derived from edge
-            // emission — both roles are existence-only for endpoint
-            // resolution, so drift between them on redelivery (a
-            // gap-covered link whose endpoints have since arrived plans
-            // `link` where it once stored `folded`) is not a meaning
-            // change. Node-ness and the mapped local id are.
+            // `role` derives from the record's wire kind, which the
+            // body digest already pins — a same-digest redelivery cannot
+            // legitimately drift `link`/`folded`, and node-ness plus the
+            // mapped local id are the only remap signals that matter.
             if let Some(next) = planned_by_identity.get(&key) {
                 let was_node = prev.role == "node";
                 let is_node = next.role == "node";
@@ -954,6 +1314,7 @@ struct PlannedRecord {
     body_sha256: String,
     role: &'static str,
     local_id: Option<String>,
+    link: Option<RecordLink>,
 }
 
 fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
@@ -966,21 +1327,15 @@ fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
             ((id.source_id.as_str(), id.revision.as_str()), n.id.as_str())
         })
         .collect();
-    let link_ids: HashSet<(&str, &str)> = input
-        .batch
-        .edges
-        .iter()
-        .map(|e| {
-            let id = &e.provenance.identity;
-            (id.source_id.as_str(), id.revision.as_str())
-        })
-        .collect();
     input
         .records
         .iter()
         .map(|r| {
             let key = (r.source_id.as_str(), r.revision.as_str());
-            let (role, local_id) = match (node_ids.get(&key), link_ids.contains(&key)) {
+            // `link` is the record's wire kind, not whether it emitted an
+            // edge: a declared binding whose VALIDATES edge was withheld
+            // still needs its link row for read-side attribution.
+            let (role, local_id) = match (node_ids.get(&key), r.link.is_some()) {
                 (Some(id), _) => ("node", Some(id.to_string())),
                 (None, true) => ("link", None),
                 (None, false) => ("folded", None),
@@ -993,6 +1348,7 @@ fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
                 body_sha256: r.body_sha256.clone(),
                 role,
                 local_id,
+                link: r.link.clone(),
             }
         })
         .collect()
@@ -1002,6 +1358,7 @@ fn record_rows(planned: &[PlannedRecord]) -> Vec<Value> {
     planned
         .iter()
         .map(|r| {
+            let link = r.link.as_ref();
             row(
                 r.key.clone(),
                 vec![
@@ -1014,6 +1371,32 @@ fn record_rows(planned: &[PlannedRecord]) -> Vec<Value> {
                     (
                         "local_id",
                         r.local_id.as_deref().map(v_str).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "relation",
+                        link.map(|l| v_str(&l.relation)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "from_sid",
+                        link.map(|l| v_str(&l.from_source_id))
+                            .unwrap_or(Value::Null),
+                    ),
+                    (
+                        "from_rev",
+                        link.map(|l| v_str(&l.from_revision)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "to_sid",
+                        link.map(|l| v_str(&l.to_source_id)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "to_rev",
+                        link.map(|l| v_str(&l.to_revision)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "tombstone",
+                        link.map(|l| Value::Bool(l.tombstone))
+                            .unwrap_or(Value::Null),
                     ),
                 ],
             )

@@ -8,6 +8,7 @@ pub mod model;
 pub mod objects;
 pub mod output;
 pub mod protocol;
+pub mod query;
 pub mod source;
 pub mod staging;
 pub mod sync;
