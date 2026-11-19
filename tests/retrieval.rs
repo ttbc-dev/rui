@@ -1272,22 +1272,58 @@ fn explain_binding_record_reports_produced_edges() {
 #[test]
 fn explain_scan_cap_truncates_endpoint_resolution() {
     let (_dir, home) = synced_home(&mut populated_source());
-    let report = query::explain_bounded(
-        &reader(&home),
-        &home.path().join("objects/sha256"),
-        &query::ExplainQuery { record: "repair-a" },
-        1,
-    )
-    .unwrap();
+    let run = |cap: u64| {
+        query::explain_bounded(
+            &reader(&home),
+            &home.path().join("objects/sha256"),
+            &query::ExplainQuery { record: "repair-a" },
+            cap,
+        )
+        .unwrap()
+    };
+    let full = run(u64::MAX);
+    let full_edges = full.bundles[0]["edges"].as_array().unwrap().len();
+    assert!(full_edges > 1, "fixture must keep multiple incident edges");
 
+    // Cap two rows short of the full scan: the edge loop resolves
+    // every edge but the last before the budget check breaks it.
+    let report = run(full.rows_inspected - 2);
     assert!(report.truncated);
     assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert_eq!(
+        report.bundles[0]["edges"].as_array().unwrap().len(),
+        full_edges - 1
+    );
     assert!(
         report
             .missing_conditions
             .iter()
             .any(|m| m.contains("scan limit"))
     );
+}
+
+#[test]
+fn explain_unresolvable_artifact_is_distinguished() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // Replace the cited object file with a directory — the read fails
+    // for a reason other than absence.
+    let cited = rui::protocol::sha256(
+        &fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let target = home.path().join("objects/sha256").join(&cited);
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+
+    let report = explain_report(&home, "repair-a");
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["artifacts"][0]["resolution"], "unresolvable");
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("unresolvable"))
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
 }
 
 fn registered_and_explain_synced() -> (tempfile::TempDir, Home) {

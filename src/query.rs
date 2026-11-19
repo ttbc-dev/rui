@@ -1243,19 +1243,29 @@ pub fn explain_bounded(
     let mut artifacts: Vec<serde_json::Value> = Vec::new();
     if let Some(n) = &node {
         for r in &n.provenance.source_refs {
+            if inspected >= max_rows {
+                truncated = true;
+                missing.push("scan limit reached while resolving cited artifacts".to_string());
+                break;
+            }
             inspected = inspected.saturating_add(1);
             let path = objects_root.join(r.sha256.as_str());
+            let mut detail = String::new();
             let resolution = match std::fs::read(&path) {
                 Ok(bytes) if sha256(&bytes) == r.sha256.as_str() => "resolvable",
                 Ok(_) => "tampered",
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
                 // One unreadable artifact is answer content, not a store
-                // failure — the same granularity as absent/tampered.
-                Err(_) => "unresolvable",
+                // failure — the same granularity as absent/tampered. Keep
+                // the io error kind so the cause stays diagnosable.
+                Err(e) => {
+                    detail = format!(" ({:?})", e.kind());
+                    "unresolvable"
+                }
             };
             if resolution != "resolvable" {
                 missing.push(format!(
-                    "artifact {} cited by record `{}` is {resolution}",
+                    "artifact {} cited by record `{}` is {resolution}{detail}",
                     r.artifact_id, query.record
                 ));
             }
@@ -1269,10 +1279,11 @@ pub fn explain_bounded(
     }
 
     // ---- incident edges --------------------------------------------------
+    // ledger_scanned already counts both the link-ledger pass and every
+    // edge row the endpoint predicate read — the kept edges are a subset
+    // of those rows, so they are not added again here.
     let (edges, ledger_scanned) = store.incident_edges(query.record)?;
-    inspected = inspected
-        .saturating_add(ledger_scanned)
-        .saturating_add(edges.len() as u64);
+    inspected = inspected.saturating_add(ledger_scanned);
     let mut edge_reports: Vec<serde_json::Value> = Vec::new();
     for e in &edges {
         if inspected >= max_rows {
@@ -1310,8 +1321,12 @@ pub fn explain_bounded(
                 "artifact {artifact_id} not retrievable: {}",
                 cov.reason
             )),
-            CoverageScope::History { .. } => warnings.push(describe_coverage(cov)),
-            CoverageScope::Revision { .. } => {}
+            // History boundary and other records' gaps do not threaten
+            // this record's own view — surfaced as warnings, mirroring
+            // the absent path.
+            CoverageScope::History { .. } | CoverageScope::Revision { .. } => {
+                warnings.push(describe_coverage(cov));
+            }
         }
     }
 
@@ -1361,6 +1376,7 @@ fn endpoint(id: &crate::model::NodeId, node: Option<&Node>) -> serde_json::Value
             "id": id,
             "source_id": n.provenance.identity.source_id,
             "revision": n.provenance.identity.revision,
+            "missing": false,
         }),
         None => serde_json::json!({
             "id": id,
