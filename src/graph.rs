@@ -1082,3 +1082,30 @@ fn prop_i64(v: &Value, what: &str) -> Result<i64, RuiError> {
         _ => Err(RuiError::store(format!("{what} is not an int"))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::ExitClass;
+
+    #[test]
+    fn open_maps_a_non_directory_path_to_a_store_error() {
+        // The store phase's own mapping: a path occupied by a regular
+        // file cannot be opened as a Relate directory store. It must be
+        // a store fault (exit 4) with the open message — never a busy
+        // passthrough.
+        let dir = tempfile::tempdir().unwrap();
+        let graph_dir = dir.path().join("graph");
+        std::fs::write(&graph_dir, b"not a store").unwrap();
+        let err = match GraphStore::open(&graph_dir) {
+            Ok(_) => panic!("a regular file must not open as a graph store"),
+            Err(err) => err,
+        };
+        assert_eq!(err.exit_class(), ExitClass::Store);
+        assert!(
+            err.message().contains("open graph store"),
+            "{}",
+            err.message()
+        );
+    }
+}

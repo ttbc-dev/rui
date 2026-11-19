@@ -598,10 +598,11 @@ fn sync_deadline_is_a_limit_not_a_timeout() {
 }
 
 #[test]
-fn a_staging_write_fault_is_a_store_error() {
-    // RM-14: filesystem faults classify as store errors (exit 4). A
-    // regular file standing where `staging/` should be fails every uid,
-    // root included — no permission bits involved.
+fn a_malformed_staging_entry_is_a_store_error_before_sync() {
+    // RM-14 plus the P0 layout rule: a regular file standing where
+    // `staging/` should be makes home.validate() reject the home as
+    // malformed, before the lock, staging or store phases run. Fails
+    // every uid, root included — no permission bits involved.
     let (_dir, home) = init_home();
     fs::remove_dir_all(home.path().join("staging")).unwrap();
     fs::write(home.path().join("staging"), b"not a directory").unwrap();
@@ -609,27 +610,43 @@ fn a_staging_write_fault_is_a_store_error() {
     let err = run(&home, &mut source).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
     assert_eq!(err.exit_code(), 4);
+    // The message names the offending layout entry, distinguishing the
+    // P0 layout rejection from a staging-phase create/write failure.
+    assert!(
+        err.message().contains("not a directory"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("staging"), "{}", err.message());
+    // P0 ran before anything published: the graph layout is still valid,
+    // so the known-absent state is observable (None, not unknown).
+    assert!(state(&home).is_none(), "malformed home published nothing");
 }
 
 #[test]
-fn a_store_open_fault_is_a_store_error() {
-    // RM-14 at the store boundary: the store engine failing to open
-    // fails the sync — exit 4 and the prior published state is intact.
+fn a_malformed_graph_entry_is_a_store_error_before_sync() {
+    // RM-14 plus the P0 layout rule: `graph/` replaced by a regular
+    // file is rejected by home.validate() as malformed, before
+    // GraphStore::open runs.
     let (_dir, home) = init_home();
     let mut source = populated_source();
     run(&home, &mut source).unwrap();
 
-    // A corrupt store: graph/ replaced by a regular file — the open
-    // fails as a store error and nothing about the checkpoint moves.
     fs::remove_dir_all(home.path().join("graph")).unwrap();
     fs::write(home.path().join("graph"), b"not a store").unwrap();
     let mut delta = FixtureSource::new();
     delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
     let err = run(&home, &mut delta).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
-    // The failed commit attempt cannot move the checkpoint; the home is
-    // corrupted, so verify via a fresh graph instead: the error itself
-    // is the store-class assertion.
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("not a directory"),
+        "{}",
+        err.message()
+    );
+    assert!(err.message().contains("graph"), "{}", err.message());
+    // No state assertion: the corrupted home's graph is unreadable, so
+    // the published state is unknown, not known-empty.
 }
 
 #[test]

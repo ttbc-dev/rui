@@ -199,6 +199,24 @@ mod tests {
     }
 
     #[test]
+    fn create_maps_a_non_directory_root_to_a_store_error() {
+        // The staging phase's own mapping: a root that cannot hold a
+        // child directory is a store fault (exit 4), and the message
+        // names the directory create failed on.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        fs::write(&root, b"not a directory").unwrap();
+        let id = SyncId::generate();
+        let err = StagingDir::create(&root, &id).unwrap_err();
+        assert_eq!(err.exit_class(), crate::output::ExitClass::Store);
+        assert_eq!(err.exit_code(), 4);
+        let message = err.message();
+        assert!(message.contains("failed to create"), "{message}");
+        assert!(message.contains("staging"), "{message}");
+        assert!(message.contains(id.as_str()), "{message}");
+    }
+
+    #[test]
     fn staged_pages_persist_verbatim_and_survive_crash() {
         let (_dir, root) = staging_root();
         let id = SyncId::generate();
