@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Shadow retrieval logger for rui — emits `rui-shadow/1` JSONL records.
 
-Read-only and fail-open: every `rui` invocation is bounded by a timeout,
+Read-only toward the producer and the caller's decision path: the
+wrapper writes nothing but its own log — the `rui sync` it performs is
+rui's normal refresh of its own committed index, not a write to the
+source. It is fail-open: every `rui` invocation is bounded by a timeout,
 every failure is classified into a log record, and this wrapper always
 exits 0 so a caller (e.g. a Converge run) is never blocked by shadow
 collection. The full schema, outcome classes, and immutable-ID rules are
@@ -89,7 +92,10 @@ def parse_envelope(raw: bytes):
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(doc, dict) or "answer" not in doc:
+    if not isinstance(doc, dict) or doc.get("schema_version") != "rui-output/1":
+        return None
+    answer = doc.get("answer")
+    if not isinstance(answer, dict) or not isinstance(answer.get("status"), str):
         return None
     return doc
 
@@ -258,6 +264,8 @@ def classify_retrieval(result: dict, envelope, sync: dict, index: dict, max_age)
     if envelope is None:
         return OUTCOME_ERROR, None, None
     status = (envelope.get("answer") or {}).get("status")
+    if status not in ("answered", "incomplete", "abstained", "unanswerable"):
+        return OUTCOME_ERROR, status, None
     committed_checkpoint = envelope.get("last_sync") or index.get("checkpoint")
     if sync.get("attempted") and not index.get("refreshed") and committed_checkpoint:
         return OUTCOME_STALE, status, "sync_failed"
@@ -310,6 +318,7 @@ def retrieval_record(
                 else index.get("coverage_count")
             ),
             "refreshed": index.get("refreshed"),
+            "status_error": index.get("status_error"),
         },
         "query": query_desc,
         "outcome": outcome,
@@ -523,7 +532,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv) -> int:
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit:
+        # argparse already wrote usage diagnostics to stderr; the wrapper
+        # still never exits nonzero.
+        return 0
     try:
         args.func(args)
     except Exception as exc:  # fail-open: logging must never block the caller

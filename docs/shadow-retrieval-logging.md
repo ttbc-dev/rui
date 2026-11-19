@@ -1,11 +1,14 @@
 # Shadow retrieval logging (`rui-shadow/1`)
 
-Shadow logging for issue #29: a read-only, fail-open wrapper that sits
-between a Converge-style caller and `rui`, and appends one structured
-JSON-lines record per retrieval plus later repair/verification outcome
-records. It changes no decision path — it observes `rui` invocations and
-records what came back, so retrieval usefulness can be analyzed later
-from the log alone.
+Shadow logging for issue #29: a fail-open wrapper that sits between a
+Converge-style caller and `rui`, and appends one structured JSON-lines
+record per retrieval plus later repair/verification outcome records. It
+is read-only toward the producer and the caller's decision path — the
+only writes it performs are its own log lines and the `rui sync`
+refresh of rui's own committed index, which is rui's normal designed
+write path and writes nothing to the source. It changes no decision —
+it observes `rui` invocations and records what came back, so retrieval
+usefulness can be analyzed later from the log alone.
 
 Deliverables:
 
@@ -92,6 +95,7 @@ One JSON object per line. `schema_version` is the string
 | `index.committed_at` | Epoch seconds when the index was last committed. |
 | `index.coverage_count` | Number of declared coverage rows in force. |
 | `index.refreshed` | Whether this run's sync committed a checkpoint. |
+| `index.status_error` | `{kind, exit_code}` when the best-effort `rui status` call failed; `null` otherwise. |
 | `query` | The verbatim query identity: `command` (`history` or `recall`), `finding` or `invariant`/`category`, `limit`. |
 | `outcome` | The single outcome class (below). |
 | `retrieval.exit_code` / `retrieval.duration_ms` | rui's exit code and wall time. |
@@ -188,9 +192,10 @@ Two caveats for operators publishing logs:
 
 ```sh
 # before the repair decision — never blocks, always exits 0
+# (add --category "$FINDING_CATEGORY" or --invariant "$INVARIANT_ID"
+# only when the finding has an explicit anchor)
 shadow_retrieval.py retrieve --home "$RUI_HOME" --source taisan-local \
     --finding "$FINDING_KEY" --finding-id "$FINDING_ID" \
-    --category "$FINDING_CATEGORY" \   # omit when no anchor exists
     --log "$LOG_DIR/shadow.jsonl"
 
 # after the repair/verification outcome is recorded
