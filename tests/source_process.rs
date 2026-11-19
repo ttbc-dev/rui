@@ -4,7 +4,7 @@
 //! version, non-zero exits, timeouts, oversized output, structured
 //! error envelopes, and artifact fetch paths.
 
-use rui::protocol::{ArtifactRequest, ExportRequest, ProtocolVersion};
+use rui::protocol::{ArtifactRequest, ErrorCode, ExportRequest, ProtocolVersion, ValidationError};
 use rui::source::{EvidenceSource, ProcessSource, SourceError};
 use serde_json::Value;
 use std::fs;
@@ -606,45 +606,84 @@ fn cli_installation_change_is_a_conflict() {
         &envs2,
     );
     assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("install-other"), "{stderr}");
+}
+
+/// Expected exit class per reason code — the class-A table in
+/// docs/source-contract.md. Exhaustive on purpose: adding an
+/// `ErrorCode` variant fails the build until the sweep is updated.
+fn expected_exit(code: ErrorCode) -> u8 {
+    match code {
+        ErrorCode::UnsupportedProtocol
+        | ErrorCode::InvalidRequest
+        | ErrorCode::RecordTooLarge
+        | ErrorCode::ArtifactTooLarge
+        | ErrorCode::Usage
+        | ErrorCode::Forbidden => 2,
+        ErrorCode::InvalidCursor
+        | ErrorCode::SnapshotExpired
+        | ErrorCode::ArtifactUnavailable
+        | ErrorCode::StoreUnavailable => 3,
+        ErrorCode::Config | ErrorCode::Store => 4,
+        ErrorCode::CheckpointExpired
+        | ErrorCode::InstallationMismatch
+        | ErrorCode::EpochMismatch
+        | ErrorCode::DigestMismatch => 5,
+    }
 }
 
 #[test]
 fn every_reason_code_has_a_failing_fake_case() {
     // AC: every reason code the proposal names has a failing
     // fake-executable case asserting its mapped error and exit class
-    // (docs/source-contract.md's class-A table).
-    for (code, want) in [
-        ("unsupported_protocol", 2u8),
-        ("invalid_request", 2),
-        ("invalid_cursor", 3),
-        ("snapshot_expired", 3),
-        ("checkpoint_expired", 5),
-        ("installation_mismatch", 5),
-        ("epoch_mismatch", 5),
-        ("record_too_large", 2),
-        ("artifact_unavailable", 3),
-        ("artifact_too_large", 2),
-        ("digest_mismatch", 5),
-        ("usage", 2),
-        ("config", 4),
-        ("store", 4),
-        ("forbidden", 2),
-        ("store_unavailable", 3),
+    // (docs/source-contract.md's class-A table). The error envelope
+    // reuses the fixture shape as its single source of truth; only the
+    // code/message differ per case.
+    let template: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("errors/checkpoint-expired.json")).unwrap(),
+    )
+    .unwrap();
+    for code in [
+        ErrorCode::UnsupportedProtocol,
+        ErrorCode::InvalidRequest,
+        ErrorCode::InvalidCursor,
+        ErrorCode::SnapshotExpired,
+        ErrorCode::CheckpointExpired,
+        ErrorCode::InstallationMismatch,
+        ErrorCode::EpochMismatch,
+        ErrorCode::RecordTooLarge,
+        ErrorCode::ArtifactUnavailable,
+        ErrorCode::ArtifactTooLarge,
+        ErrorCode::DigestMismatch,
+        ErrorCode::Usage,
+        ErrorCode::Config,
+        ErrorCode::Store,
+        ErrorCode::Forbidden,
+        ErrorCode::StoreUnavailable,
     ] {
+        let name = serde_json::to_value(code).unwrap();
+        let name = name.as_str().unwrap();
+        let want = expected_exit(code);
         let dir = tempfile::tempdir().unwrap();
+        let mut doc = template.clone();
+        doc["reason"]["code"] = Value::from(name);
+        doc["reason"]["message"] = Value::from(format!("{name} case"));
+        // Artifact-scoped codes travel the artifact path — its
+        // envelope validation requires the artifact command kind; the
+        // rest are export answers. The sweep pins the reason→class
+        // mapping, not each subcommand's plumbing.
+        let artifact_scoped = matches!(
+            code,
+            ErrorCode::ArtifactUnavailable
+                | ErrorCode::ArtifactTooLarge
+                | ErrorCode::DigestMismatch
+        );
+        if artifact_scoped {
+            doc["command"]["kind"] = Value::from("evidence_artifact");
+        }
         let errdoc = dir.path().join("err.json");
-        fs::write(
-            &errdoc,
-            serde_json::json!({
-                "schema_version": "1",
-                "status": "error",
-                "result": null,
-                "reason": {"code": code, "message": format!("{code} case")},
-                "evidence_refs": [],
-            })
-            .to_string(),
-        )
-        .unwrap();
+        fs::write(&errdoc, serde_json::to_vec(&doc).unwrap()).unwrap();
         let bin = wrapper(
             dir.path(),
             "err",
@@ -654,14 +693,16 @@ fn every_reason_code_has_a_failing_fake_case() {
             ],
         );
         let mut src = process(&bin, Duration::from_secs(5), 1 << 20);
-        let err = src.export_page(&export_req(None, None)).unwrap_err();
-        let SourceError::Protocol(reason) = err else {
-            panic!("{code}: expected a protocol error, got {err:?}");
+        let err = if artifact_scoped {
+            src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap_err()
+        } else {
+            src.export_page(&export_req(None, None)).unwrap_err()
         };
-        // The wire code round-trips — a typoed name fails deserialize.
-        let named = serde_json::to_value(reason.code).unwrap();
-        assert_eq!(named.as_str().unwrap(), code, "{code}");
-        assert_eq!(exit_code(&SourceError::Protocol(reason)), want, "{code}");
+        let SourceError::Protocol(reason) = err else {
+            panic!("{name}: expected a protocol error, got {err:?}");
+        };
+        assert_eq!(reason.code, code, "{name}");
+        assert_eq!(exit_code(&SourceError::Protocol(reason)), want, "{name}");
     }
 }
 
@@ -709,6 +750,10 @@ fn epoch_change_mid_sequence_is_a_conflict() {
         &sync_envs(&tape2, None),
     );
     assert_eq!(out.status.code(), Some(5), "{out:?}");
+    // Exit 5 alone would not name the cause — the identity-conflict
+    // message must cite the epoch that actually changed.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("epoch-other"), "{stderr}");
 }
 
 #[test]
@@ -750,6 +795,10 @@ fn failed_sync_commits_nothing() {
         serde_json::to_vec(&delta).unwrap(),
     )
     .unwrap();
+    // Page 2 is requested by cursor only (after=null) — the fake
+    // matches taped docs on the full {after, cursor, limit} triple, so
+    // this stubbed request is exactly what the engine sends for a
+    // non-terminal continuation.
     fs::write(
         tape2.join("export-02.json"),
         serde_json::to_vec(&serde_json::json!({
@@ -789,8 +838,10 @@ fn failed_sync_commits_nothing() {
     );
     assert!(out.status.success(), "status: {out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bundles = v["bundles"].as_array().unwrap();
+    assert_eq!(bundles.len(), 1, "{v}");
     assert_eq!(
-        v["bundles"][0]["checkpoint"].as_str().unwrap(),
+        bundles[0]["checkpoint"].as_str().unwrap(),
         "checkpoint-populated"
     );
 
@@ -807,10 +858,48 @@ fn failed_sync_commits_nothing() {
         ],
         &[],
     );
+    assert!(out.status.success(), "explain: {out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
         v["bundles"].as_array().unwrap().is_empty(),
         "staged record leaked into committed state: {v}"
+    );
+
+    // Positive control: the same page-1 doc commits `delta-addresses`
+    // when page 2 does not fail — otherwise the absence above proves
+    // nothing.
+    let tape3 = tape(
+        &dir.path().join("t3"),
+        &[("retry/delta-after-checkpoint.json", "export-01.json")],
+    );
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape3, None),
+    );
+    assert!(out.status.success(), "control sync: {out:?}");
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "explain",
+            "--source",
+            "taisan-fixture",
+            "--record",
+            "delta-addresses",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "control explain: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !v["bundles"].as_array().unwrap().is_empty(),
+        "delta-addresses missing after a successful resume: {v}"
     );
 }
 
@@ -842,6 +931,12 @@ fn valid_outer_with_invalid_inner_is_a_schema_violation() {
     );
     let mut src = process(&bin, Duration::from_secs(5), 1 << 20);
     let err = src.export_page(&export_req(None, None)).unwrap_err();
-    assert!(matches!(err, SourceError::Invalid(_)), "{err:?}");
+    // Name the exact variant: malformed JSON lands on InvalidJson and
+    // an unknown inner version on UnsupportedProtocol — a plain
+    // `Invalid(_)` match could not tell the three cases apart.
+    assert!(
+        matches!(err, SourceError::Invalid(ValidationError::InvalidField)),
+        "{err:?}"
+    );
     assert_eq!(exit_code(&err), 2);
 }
