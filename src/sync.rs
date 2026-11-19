@@ -1523,10 +1523,12 @@ pub struct SyncReport {
     pub records: u64,
     /// Artifact descriptors fetched and verified this sync.
     pub artifacts: u64,
-    /// Domain nodes, edges and coverage rows the normalized batch carried.
+    /// Domain nodes and edges the normalized batch carried.
     pub nodes: u64,
     pub edges: u64,
-    pub coverage: u64,
+    /// Coverage rows the normalized batch carried — the declared gaps
+    /// and unplaceable relations this export surfaced (RM-18).
+    pub coverage: Vec<Coverage>,
     /// `true` when the export delivered nothing the store does not
     /// already hold — no record revisions and no new coverage rows.
     /// The idempotent re-sync case (RM-21): a delta re-declaring an
@@ -1885,7 +1887,7 @@ fn run_sync_body(
         artifacts: artifact_count,
         nodes: batch.nodes.len() as u64,
         edges: batch.edges.len() as u64,
-        coverage: batch.coverage.len() as u64,
+        coverage: batch.coverage,
         unchanged: record_count == 0 && !new_coverage,
     })
 }
