@@ -11,7 +11,9 @@
 //! rather than being silently completed (plan §8).
 
 use crate::graph::{GraphStore, LinkRow};
-use crate::model::{Coverage, CoverageScope, Edge, EdgeKind, Node, NodeData, NodeKind};
+use crate::model::{
+    Assertion, AssertionKind, Coverage, CoverageScope, Edge, EdgeKind, Node, NodeData, NodeKind,
+};
 use crate::output::{AnswerStatus, RuiError};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -73,6 +75,9 @@ enum VerificationBinding {
 /// One ordered repair attempt and its verification evidence.
 #[derive(Debug)]
 struct AttemptBundle {
+    /// The finding revision the binding edge resolves to — the exact
+    /// vertex the repair addressed.
+    finding: Node,
     attempt: Node,
     binding_edge: Edge,
     verifications: Vec<VerificationBinding>,
@@ -179,6 +184,93 @@ pub fn history_bounded(
     }
 
     // ---- attempts bound to the finding ----------------------------------
+    let section = attempt_evidence(store, &matched, &coverage, inspected, max_rows, query.limit)?;
+    let AttemptSection {
+        bundles,
+        missing: section_missing,
+        warnings: section_warnings,
+        truncated: section_truncated,
+        dropped,
+        total_attempts,
+        inspected: section_inspected,
+    } = section;
+    missing.extend(section_missing);
+    warnings.extend(section_warnings);
+    truncated |= section_truncated;
+    inspected = section_inspected;
+
+    // Coverage relevant to this query's scope plus the
+    // no-verification-evidence notes; both callers share the rule.
+    evidence_notes(&matched, &bundles, &coverage, &mut missing, &mut warnings);
+
+    let status = if bundles.is_empty() {
+        if total_attempts == 0 {
+            missing.push("no repair attempts are recorded for this finding".to_string());
+        } else if !truncated {
+            // Attempts exist in the ledger but none has a current
+            // revision — retracted, not absent.
+            missing.push(format!(
+                "{total_attempts} recorded attempt(s) have no current revision"
+            ));
+        }
+        // A scan-truncated empty result is already explained by the
+        // scan-limit missing above; never claim the attempts absent.
+        AnswerStatus::Incomplete
+    } else if truncated || !missing.is_empty() {
+        AnswerStatus::Incomplete
+    } else {
+        AnswerStatus::Answered
+    };
+
+    missing.sort();
+    missing.dedup();
+    warnings.sort();
+    warnings.dedup();
+
+    Ok(HistoryReport {
+        status,
+        bundles: bundles
+            .iter()
+            .map(serialize_bundle)
+            .collect::<Result<_, _>>()?,
+        last_sync,
+        coverage,
+        missing_conditions: missing,
+        warnings,
+        truncated,
+        dropped_bundles: dropped,
+        rows_inspected: inspected,
+    })
+}
+
+/// The attempt/verification evidence over a set of matched findings —
+/// the shared machinery behind `history` and `recall` (INV: every bundle
+/// traces to stored nodes, edges, ledger rows and coverage).
+struct AttemptSection {
+    bundles: Vec<AttemptBundle>,
+    missing: Vec<String>,
+    warnings: Vec<String>,
+    truncated: bool,
+    dropped: u64,
+    total_attempts: usize,
+    inspected: u64,
+}
+
+/// Collect the repair attempts bound to `matched` findings through
+/// asserted `ADDRESSES` edges, their `VALIDATES` evidence, and the
+/// declared-but-unbound verification bindings — under the shared
+/// bounded-scan budget.
+fn attempt_evidence(
+    store: &GraphStore,
+    matched: &[&Node],
+    coverage: &[Coverage],
+    mut inspected: u64,
+    max_rows: u64,
+    limit: usize,
+) -> Result<AttemptSection, RuiError> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut truncated = false;
     let finding_sids: HashSet<&str> = matched
         .iter()
         .map(|n| n.provenance.identity.source_id.as_str())
@@ -194,6 +286,7 @@ pub fn history_bounded(
     // bind the same attempt, so dedupe by attempt source_id.
     let mut attempt_sids: Vec<String> = Vec::new();
     let mut binding_for: HashMap<String, Edge> = HashMap::new();
+    let mut finding_for: HashMap<String, Node> = HashMap::new();
     for edge in &addresses {
         let Some(to) = store.node_at(&edge.to)? else {
             continue;
@@ -208,6 +301,7 @@ pub fn history_bounded(
         inspected = inspected.saturating_add(1);
         let sid = from.provenance.identity.source_id.as_str().to_string();
         if binding_for.insert(sid.clone(), edge.clone()).is_none() {
+            finding_for.insert(sid.clone(), to.clone());
             attempt_sids.push(sid);
         }
         if inspected >= max_rows {
@@ -268,7 +362,7 @@ pub fn history_bounded(
 
     // Coverage reason per scoped record (revision or link identity).
     let mut coverage_reason: HashMap<(&str, &str), &str> = HashMap::new();
-    for cov in &coverage {
+    for cov in coverage {
         if let CoverageScope::Revision {
             source_id,
             revision,
@@ -395,6 +489,7 @@ pub fn history_bounded(
         });
 
         bundles.push(AttemptBundle {
+            finding: finding_for[&sid].clone(),
             attempt,
             binding_edge,
             verifications,
@@ -426,13 +521,34 @@ pub fn history_bounded(
         ));
     }
 
-    let limit = query.limit.clamp(1, MAX_BUNDLES);
+    let limit = limit.clamp(1, MAX_BUNDLES);
     let dropped = bundles.len().saturating_sub(limit) as u64;
     if dropped > 0 {
         truncated = true;
         bundles.truncate(limit);
     }
 
+    Ok(AttemptSection {
+        bundles,
+        missing,
+        warnings,
+        truncated,
+        dropped,
+        total_attempts,
+        inspected,
+    })
+}
+
+/// Push the coverage rows relevant to this answer's scope plus the
+/// per-attempt "no recorded verification evidence" notes — shared by
+/// `history` and `recall`.
+fn evidence_notes(
+    matched: &[&Node],
+    bundles: &[AttemptBundle],
+    coverage: &[Coverage],
+    missing: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
     // Coverage relevant to this query's scope: a history boundary could
     // hide earlier attempts; a revision-scope row on a (record, revision)
     // this answer actually uses names a concrete gap — an unrelated older
@@ -448,7 +564,7 @@ pub fn history_bounded(
         .iter()
         .map(|n| pair(&n.provenance.identity))
         .collect();
-    for b in &bundles {
+    for b in bundles {
         in_scope.insert(pair(&b.attempt.provenance.identity));
         in_scope.insert(pair(&b.binding_edge.provenance.identity));
         for v in &b.verifications {
@@ -470,7 +586,7 @@ pub fn history_bounded(
             }
         }
     }
-    for cov in &coverage {
+    for cov in coverage {
         match &cov.scope {
             CoverageScope::History { before_seq } => missing.push(format!(
                 "retained history starts at change_seq {before_seq}; earlier attempts may exist"
@@ -495,7 +611,7 @@ pub fn history_bounded(
     }
 
     // Attempts without any verification evidence are partial by contract.
-    for b in &bundles {
+    for b in bundles {
         if b.verifications.is_empty() {
             missing.push(format!(
                 "attempt {} has no recorded verification evidence",
@@ -503,19 +619,325 @@ pub fn history_bounded(
             ));
         }
     }
+}
+
+/// `recall` match target: exactly one of `--invariant` / `--category`
+/// (the CLI enforces the exclusivity; the enum keeps the library API
+/// honest too).
+pub enum RecallTarget<'a> {
+    /// Match findings whose asserted `VIOLATES` edge binds a revision of
+    /// a current invariant record declaring this `invariant_id`.
+    Invariant(&'a str),
+    /// Match findings whose declared `category` equals this value.
+    Category(&'a str),
+}
+
+/// One `recall` request.
+pub struct RecallQuery<'a> {
+    pub target: RecallTarget<'a>,
+    /// Bundle cap; the CLI enforces `1..=MAX_BUNDLES`.
+    pub limit: usize,
+}
+
+/// The `recall` answer shares the §8 envelope shape with `history`.
+pub type RecallReport = HistoryReport;
+
+/// The report for a home whose store has never committed.
+pub fn no_index_recall() -> RecallReport {
+    no_index_report()
+}
+
+/// Answer `recall` against the committed index. Read-only.
+pub fn recall(store: &GraphStore, query: &RecallQuery<'_>) -> Result<RecallReport, RuiError> {
+    recall_bounded(store, query, MAX_ROWS_SCANNED)
+}
+
+/// `recall` with an explicit scan cap — see [`history_bounded`].
+#[doc(hidden)]
+pub fn recall_bounded(
+    store: &GraphStore,
+    query: &RecallQuery<'_>,
+    max_rows: u64,
+) -> Result<RecallReport, RuiError> {
+    let mut inspected: u64 = 0;
+    let mut missing: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    let state = store.source_state()?;
+    let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
+    let coverage = store.coverage()?;
+    inspected = inspected.saturating_add(coverage.len() as u64);
+
+    let findings = store.current_nodes(NodeKind::Finding)?;
+    inspected = inspected.saturating_add(findings.len() as u64);
+
+    // Grounding rules (INV-003): a match may rest only on committed
+    // evidence asserted by observed/source_claim. model_interpretation
+    // never grounds; human_inference grounds but is rendered as
+    // inference on the bundle.
+    let grounding = |a: &Assertion| match a {
+        Assertion::ModelInterpretation { .. } => AssertionKind::ModelInterpretation,
+        Assertion::HumanInference { .. } => AssertionKind::HumanInference,
+        _ => AssertionKind::Observed,
+    };
+    let mut inference: HashMap<String, bool> = HashMap::new();
+    // matched sids -> the current finding node; interpretation-only
+    // candidates are counted for an honest exclusion note.
+    let mut matched_sids: Vec<String> = Vec::new();
+    let mut interpretation_only = 0usize;
+    let mut anchor_absent = false;
+    let match_kind = match query.target {
+        RecallTarget::Invariant(_) => "invariant",
+        RecallTarget::Category(_) => "category",
+    };
+
+    match query.target {
+        RecallTarget::Invariant(invariant_id) => {
+            let invariants = store.current_nodes(NodeKind::Invariant)?;
+            inspected = inspected.saturating_add(invariants.len() as u64);
+            let mut anchor_sids: HashSet<String> = HashSet::new();
+            let mut interpreted_anchor = false;
+            for n in &invariants {
+                let NodeData::Invariant(d) = &n.data else {
+                    continue;
+                };
+                if d.invariant_id.as_str() != invariant_id {
+                    continue;
+                }
+                match grounding(&n.provenance.assertion) {
+                    AssertionKind::ModelInterpretation => interpreted_anchor = true,
+                    k => {
+                        if k == AssertionKind::HumanInference {
+                            warnings.push(format!(
+                                "invariant {} rests on human inference",
+                                n.provenance.identity.source_id
+                            ));
+                        }
+                        anchor_sids.insert(n.provenance.identity.source_id.as_str().to_string());
+                    }
+                }
+            }
+            if anchor_sids.is_empty() {
+                if interpreted_anchor {
+                    // The id exists only as model interpretation: we can
+                    // neither confirm the anchor nor rule it out.
+                    missing.push(format!(
+                        "invariant `{invariant_id}` exists only as model interpretation and cannot ground a match"
+                    ));
+                }
+                anchor_absent = true;
+            } else {
+                let (edges, ledger_rows) = store.asserted_edges(EdgeKind::Violates)?;
+                inspected = inspected
+                    .saturating_add(edges.len() as u64)
+                    .saturating_add(ledger_rows);
+                for edge in &edges {
+                    if inspected >= max_rows {
+                        truncated = true;
+                        break;
+                    }
+                    let Some(to) = store.node_at(&edge.to)? else {
+                        continue;
+                    };
+                    inspected = inspected.saturating_add(1);
+                    if !anchor_sids.contains(to.provenance.identity.source_id.as_str()) {
+                        continue;
+                    }
+                    let Some(from) = store.node_at(&edge.from)? else {
+                        continue;
+                    };
+                    inspected = inspected.saturating_add(1);
+                    let sid = from.provenance.identity.source_id.as_str().to_string();
+                    match grounding(&edge.provenance.assertion) {
+                        AssertionKind::ModelInterpretation => {
+                            interpretation_only += 1;
+                            continue;
+                        }
+                        AssertionKind::HumanInference => {
+                            inference.insert(sid.clone(), true);
+                        }
+                        _ => {}
+                    }
+                    if !matched_sids.contains(&sid) {
+                        matched_sids.push(sid);
+                    }
+                }
+            }
+        }
+        RecallTarget::Category(category) => {
+            let mut uncategorized = 0usize;
+            for n in &findings {
+                if inspected >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                let NodeData::Finding(f) = &n.data else {
+                    continue;
+                };
+                match &f.category {
+                    None => uncategorized += 1,
+                    Some(c) if c.as_str() == category => {
+                        let sid = n.provenance.identity.source_id.as_str().to_string();
+                        match grounding(&n.provenance.assertion) {
+                            AssertionKind::ModelInterpretation => interpretation_only += 1,
+                            AssertionKind::HumanInference => {
+                                inference.insert(sid.clone(), true);
+                                matched_sids.push(sid);
+                            }
+                            _ => matched_sids.push(sid),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if uncategorized > 0 {
+                missing.push(format!(
+                    "{uncategorized} finding record(s) declare no category and cannot be excluded"
+                ));
+            }
+        }
+    }
+
+    // Findings whose own record is model interpretation can never ground
+    // a match either — drop them after the edge/category pass.
+    let mut matched: Vec<&Node> = findings
+        .iter()
+        .filter(|n| matched_sids.contains(&n.provenance.identity.source_id.as_str().to_string()))
+        .collect();
+    let kept: HashSet<String> = matched
+        .iter()
+        .filter(|n| grounding(&n.provenance.assertion) != AssertionKind::ModelInterpretation)
+        .map(|n| n.provenance.identity.source_id.as_str().to_string())
+        .collect();
+    let dropped_interp = matched_sids.iter().filter(|s| !kept.contains(*s)).count();
+    interpretation_only += dropped_interp;
+    matched.retain(|n| kept.contains(n.provenance.identity.source_id.as_str()));
+    for n in &matched {
+        if grounding(&n.provenance.assertion) == AssertionKind::HumanInference {
+            inference.insert(n.provenance.identity.source_id.as_str().to_string(), true);
+        }
+    }
+    if interpretation_only > 0 {
+        missing.push(format!(
+            "{interpretation_only} candidate match(es) rest on model interpretation and cannot ground an answer"
+        ));
+    }
+    // Deterministic match order: source sequence, then stable id.
+    matched.sort_by(|a, b| {
+        a.provenance.source_seq.cmp(&b.provenance.source_seq).then(
+            a.provenance
+                .identity
+                .source_id
+                .as_str()
+                .cmp(b.provenance.identity.source_id.as_str()),
+        )
+    });
+
+    if matched.is_empty() {
+        if anchor_absent {
+            // Same absence semantics as history: coverage gaps mean the
+            // anchor may simply never have reached us — abstain rather
+            // than conclude "does not exist" (plan §8).
+            let mut record_gaps = false;
+            for cov in &coverage {
+                match &cov.scope {
+                    CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                        "artifact {artifact_id} not retrievable: {}",
+                        cov.reason
+                    )),
+                    _ => {
+                        record_gaps = true;
+                        missing.push(describe_coverage(cov));
+                    }
+                }
+            }
+            return Ok(HistoryReport {
+                // Gaps or excluded interpretations mean "cannot conclude",
+                // not "does not exist" — abstain rather than fabricate.
+                status: if record_gaps || interpretation_only > 0 {
+                    AnswerStatus::Abstained
+                } else {
+                    AnswerStatus::Unanswerable
+                },
+                bundles: Vec::new(),
+                last_sync,
+                coverage,
+                missing_conditions: missing,
+                warnings,
+                truncated,
+                dropped_bundles: 0,
+                rows_inspected: inspected,
+            });
+        }
+        // The anchor/category is in scope but nothing grounds a match —
+        // honest abstention, never an error shaped as an answer.
+        return Ok(HistoryReport {
+            status: AnswerStatus::Abstained,
+            bundles: Vec::new(),
+            last_sync,
+            coverage,
+            missing_conditions: missing,
+            warnings,
+            truncated,
+            dropped_bundles: 0,
+            rows_inspected: inspected,
+        });
+    }
+
+    // The §8 order is match-kind → finding (source seq, stable id) →
+    // attempt — so the recall cap must drop the tail of THAT order, not
+    // of the attempt-primary order inside attempt_evidence. Collect
+    // uncapped, sort, then drop.
+    let section = attempt_evidence(store, &matched, &coverage, inspected, max_rows, usize::MAX)?;
+    let AttemptSection {
+        mut bundles,
+        missing: section_missing,
+        warnings: section_warnings,
+        truncated: section_truncated,
+        dropped: _,
+        total_attempts,
+        inspected: section_inspected,
+    } = section;
+    missing.extend(section_missing);
+    warnings.extend(section_warnings);
+    truncated |= section_truncated;
+    inspected = section_inspected;
+
+    let attempt_seq = |n: &Node| match &n.data {
+        NodeData::Remediation(d) => d.sequence,
+        _ => None,
+    };
+    bundles.sort_by(|a, b| {
+        let fa = &a.finding.provenance;
+        let fb = &b.finding.provenance;
+        let key = |f: &crate::model::Provenance, n: &Node| {
+            (
+                f.source_seq,
+                f.identity.source_id.as_str().to_string(),
+                attempt_seq(n).is_none(),
+                attempt_seq(n),
+                n.provenance.identity.source_id.as_str().to_string(),
+            )
+        };
+        key(fa, &a.attempt).cmp(&key(fb, &b.attempt))
+    });
+    let limit = query.limit.clamp(1, MAX_BUNDLES);
+    let dropped = bundles.len().saturating_sub(limit) as u64;
+    if dropped > 0 {
+        truncated = true;
+        bundles.truncate(limit);
+    }
+    evidence_notes(&matched, &bundles, &coverage, &mut missing, &mut warnings);
 
     let status = if bundles.is_empty() {
         if total_attempts == 0 {
-            missing.push("no repair attempts are recorded for this finding".to_string());
+            missing.push("no repair attempts are recorded for the matched finding(s)".to_string());
         } else if !truncated {
-            // Attempts exist in the ledger but none has a current
-            // revision — retracted, not absent.
             missing.push(format!(
                 "{total_attempts} recorded attempt(s) have no current revision"
             ));
         }
-        // A scan-truncated empty result is already explained by the
-        // scan-limit missing above; never claim the attempts absent.
         AnswerStatus::Incomplete
     } else if truncated || !missing.is_empty() {
         AnswerStatus::Incomplete
@@ -528,12 +950,23 @@ pub fn history_bounded(
     warnings.sort();
     warnings.dedup();
 
+    let bundles = bundles
+        .iter()
+        .map(|b| {
+            let mut v = serialize_bundle(b)?;
+            let sid = b.finding.provenance.identity.source_id.as_str();
+            v["match"] = serde_json::json!(match_kind);
+            v["finding"] = serde_json::json!(&b.finding);
+            if inference.get(sid).copied().unwrap_or(false) {
+                v["inference"] = serde_json::json!("human_inference");
+            }
+            Ok(v)
+        })
+        .collect::<Result<Vec<_>, RuiError>>()?;
+
     Ok(HistoryReport {
         status,
-        bundles: bundles
-            .iter()
-            .map(serialize_bundle)
-            .collect::<Result<_, _>>()?,
+        bundles,
         last_sync,
         coverage,
         missing_conditions: missing,

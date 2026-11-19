@@ -91,6 +91,25 @@
     },
     {
       "coverage": [
+        "assertion",
+        "retry"
+      ],
+      "description": "Self-contained snapshot for R3 recall: six observed contract-mismatch findings plus human-inference and model-interpretation category candidates, observed/human-inference/model-interpretation violates bindings into inv-1, an observed binding into inv-2, an unviolated anchor inv-3, and an uncategorized finding.",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "retrieval/recall.json",
+          "sha256": "5098ab3fe36938a6130e3f71a60df4d8fa12ef3dfaa87fe9d582504e3f0c3b5e"
+        }
+      ],
+      "id": "retrieval-recall",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
         "expired_token"
       ],
       "description": "Typed error envelope for an expired export token.",

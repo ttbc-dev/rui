@@ -710,3 +710,309 @@ fn cli_history_usage_errors() {
         "3",
     ]);
 }
+
+// ---- `rui recall` -------------------------------------------------------
+
+/// The recall snapshot: six observed contract findings (+1 inference, +1
+/// interpretation-only), observed/human-inference/model-interpretation
+/// violates bindings into inv-1, one observed binding into inv-2, an
+/// unviolated anchor inv-3, and an uncategorized finding.
+fn recall_source() -> FixtureSource {
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("retrieval/recall.json"));
+    source
+}
+
+fn recall_report(home: &Home, target: query::RecallTarget<'_>) -> query::HistoryReport {
+    query::recall(
+        &reader(home),
+        &query::RecallQuery {
+            target,
+            limit: query::DEFAULT_BUNDLES,
+        },
+    )
+    .unwrap()
+}
+
+fn finding_id(bundle: &Value) -> &str {
+    bundle["finding"]["provenance"]["identity"]["source_id"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn recall_invariant_matches_bound_and_inferred_findings() {
+    // inv-1 is violated through three link records: observed (f-i1),
+    // human_inference (f-hi) and model_interpretation (f-mi). The first
+    // two match — the inference rendered explicitly — the third can
+    // never ground a match and is counted as an exclusion.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Invariant("inv-1"));
+
+    assert_eq!(report.bundles.len(), 2, "{:?}", report.missing_conditions);
+    assert_eq!(finding_id(&report.bundles[0]), "f-i1");
+    assert_eq!(report.bundles[0]["match"], "invariant");
+    assert!(report.bundles[0].get("inference").is_none());
+    assert_eq!(finding_id(&report.bundles[1]), "f-hi");
+    assert_eq!(report.bundles[1]["inference"], "human_inference");
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("model interpretation")),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn recall_invariant_fully_bound_answer() {
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Invariant("inv-2"));
+
+    assert_eq!(report.bundles.len(), 1, "{:?}", report.missing_conditions);
+    assert_eq!(finding_id(&report.bundles[0]), "f-i2");
+    assert_eq!(attempt_id(&report.bundles[0]), "repair-i2");
+    assert_eq!(
+        report.bundles[0]["verifications"][0]["binding"]
+            .as_str()
+            .unwrap(),
+        "bound"
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+}
+
+#[test]
+fn recall_unviolated_anchor_abstains() {
+    // inv-3 is declared but no asserted violates edge reaches it —
+    // "nothing matched within the known search scope" is an abstention,
+    // not an answer and not an error.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Invariant("inv-3"));
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Abstained);
+    assert!(report.bundles.is_empty());
+}
+
+#[test]
+fn recall_absent_anchor_is_unanswerable() {
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Invariant("inv-absent"));
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Unanswerable);
+    assert!(report.bundles.is_empty());
+}
+
+#[test]
+fn recall_category_matches_truncate_with_dropped_count() {
+    // contract-mismatch matches six observed findings plus the
+    // human-inference f-hc; the model-interpretation f-mi2 is excluded.
+    // Seven bundles over the default cap of five truncate honestly.
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Category("contract-mismatch"));
+
+    assert_eq!(report.bundles.len(), 5, "{:?}", report.missing_conditions);
+    assert!(report.truncated);
+    assert_eq!(report.dropped_bundles, 2);
+    for b in &report.bundles {
+        assert_eq!(b["match"], "category");
+    }
+    // Deterministic order: finding source sequence — f-c1..f-c5 survive.
+    assert_eq!(finding_id(&report.bundles[0]), "f-c1");
+    assert_eq!(finding_id(&report.bundles[4]), "f-c5");
+    // Uncategorized findings cannot be excluded; f-mi2 cannot ground.
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("declare no category")),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("model interpretation")),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn recall_category_nothing_matched_abstains() {
+    let (_dir, home) = synced_home(&mut recall_source());
+    let report = recall_report(&home, query::RecallTarget::Category("nonexistent"));
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Abstained);
+    assert!(report.bundles.is_empty());
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("declare no category")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn cli_recall_usage_errors() {
+    let (_dir, home) = registered_and_synced();
+    let run = |args: &[&str]| {
+        let out = rui_home(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // Exactly one of --invariant / --category, plus --source.
+    run(&[
+        "recall",
+        "--source",
+        "taisan-fixture",
+        "--invariant",
+        "inv-1",
+        "--category",
+        "x",
+    ]);
+    run(&["recall", "--source", "taisan-fixture"]); // neither selector
+    run(&["recall", "--invariant", "inv-1"]); // missing --source
+    run(&[
+        "recall",
+        "--source",
+        "taisan-fixture",
+        "--invariant",
+        "inv-1",
+        "--finding",
+        "y",
+    ]); // history-only flag rejected
+    for bad in ["0", "21", "abc"] {
+        run(&[
+            "recall",
+            "--source",
+            "taisan-fixture",
+            "--invariant",
+            "inv-1",
+            "--limit",
+            bad,
+        ]);
+    }
+    run(&["recall", "extra", "--source", "x", "--invariant", "y"]);
+    // Recall-only flags must not be silently accepted elsewhere.
+    run(&[
+        "source",
+        "add",
+        "taisan",
+        "--id",
+        "a",
+        "--bin",
+        "/bin/true",
+        "--config",
+        "/tmp/x",
+        "--invariant",
+        "inv-1",
+    ]);
+    run(&[
+        "history",
+        "--source",
+        "x",
+        "--finding",
+        "y",
+        "--category",
+        "c",
+    ]);
+}
+
+/// Register the fixture source and sync the recall snapshot (the sync
+/// CLI is #22).
+fn registered_and_recall_synced() -> (tempfile::TempDir, Home) {
+    let (dir, home) = init_home();
+    let source_cfg = dir.path().join("source.toml");
+    fs::write(&source_cfg, "[source]\n").unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            "/bin/true",
+            "--config",
+            source_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    sync::sync(&home, &mut recall_source(), &Limits::default()).unwrap();
+    (dir, home)
+}
+
+#[test]
+fn cli_recall_reports_bundles() {
+    let (_dir, home) = registered_and_recall_synced();
+    let out = rui_home(
+        home.path(),
+        &[
+            "recall",
+            "--source",
+            "taisan-fixture",
+            "--invariant",
+            "inv-2",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = envelope(&out);
+    assert_eq!(env["schema_version"], "rui-output/1");
+    assert_eq!(env["query"]["command"], "recall");
+    assert_eq!(env["query"]["invariant"], "inv-2");
+    assert_eq!(env["answer"]["status"], "answered");
+    assert_eq!(env["bundles"].as_array().unwrap().len(), 1);
+    assert_eq!(env["bundles"][0]["match"], "invariant");
+    assert_eq!(env["last_sync"], "checkpoint-recall");
+}
+
+#[test]
+fn cli_recall_never_synced_is_unanswerable() {
+    let (_dir, home) = init_home();
+    let source_cfg = _dir.path().join("source.toml");
+    fs::write(&source_cfg, "[source]\n").unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            "/bin/true",
+            "--config",
+            source_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let out = rui_home(
+        home.path(),
+        &[
+            "recall",
+            "--source",
+            "taisan-fixture",
+            "--category",
+            "contract-mismatch",
+        ],
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["answer"]["status"], "unanswerable");
+    assert!(env["bundles"].as_array().unwrap().is_empty());
+}

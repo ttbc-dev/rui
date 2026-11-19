@@ -1,6 +1,6 @@
 # rui
 
-**Status: scaffold.** This repository contains the R0–R3 foundations — home resolution, `init`, single-source registration, the sync pipeline, the committed evidence index, and `history` retrieval — plus the versioned output contract. `sync`, `recall`, `explain` and `status` are not implemented yet as commands.
+**Status: scaffold.** This repository contains the R0–R3 foundations — home resolution, `init`, single-source registration, the sync pipeline, the committed evidence index, `history` retrieval, and `recall` matching — plus the versioned output contract. `sync`, `explain` and `status` are not implemented yet as commands.
 
 rui is a planned local CLI that pulls execution history from taisan and lets you search past findings, repair attempts, and verification results with provenance. See `docs/` for the design.
 
@@ -12,9 +12,10 @@ rui --version
 rui init [--home PATH]
 rui source add taisan --id ID --bin PATH --config PATH [--home PATH]
 rui history --source ID --finding KEY [--limit N] [--home PATH]
+rui recall --source ID (--invariant ID | --category CATEGORY) [--limit N] [--home PATH]
 ```
 
-`init` creates the home layout (`config.toml`, `graph/`, `objects/sha256/`, `receipts/`, `staging/`, `lock`) under `--home`, `$RUI_HOME`, or `rui/` in the XDG data directory, in that precedence order. `source add` registers the single taisan evidence source into `config.toml`. `history` answers the repair attempts recorded for a finding — bound and declared-unbound verifications, ordered by attempt sequence — strictly from the last committed index, taking the shared home lock and opening the store read-only. Successful commands emit the versioned JSON envelope on stdout. Unimplemented subcommands (`sync`, `recall`, `explain`, `status`) and unknown arguments are usage errors (exit 2).
+`init` creates the home layout (`config.toml`, `graph/`, `objects/sha256/`, `receipts/`, `staging/`, `lock`) under `--home`, `$RUI_HOME`, or `rui/` in the XDG data directory, in that precedence order. `source add` registers the single taisan evidence source into `config.toml`. `history` answers the repair attempts recorded for a finding — bound and declared-unbound verifications, ordered by attempt sequence — strictly from the last committed index, taking the shared home lock and opening the store read-only. `recall` matches findings by exactly one of `--invariant` or `--category` and returns the same attempt/verification evidence per match; `model_interpretation` records never ground a match, `human_inference` matches are rendered as inference, and findings without a declared category can never be excluded. Successful commands emit the versioned JSON envelope on stdout. Unimplemented subcommands (`sync`, `explain`, `status`) and unknown arguments are usage errors (exit 2).
 
 ## Development
 
