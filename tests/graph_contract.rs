@@ -333,6 +333,102 @@ fn same_identity_different_digest_and_seq_conflicts_are_rejected() {
 }
 
 #[test]
+fn duplicate_intra_input_identity_is_conflict_regardless_of_order() {
+    // RM-7: the same identity delivered twice with differing digests is
+    // an integrity conflict (exit 5) in either delivery order. In
+    // particular, when the batch provenance carries the *second* twin's
+    // digest the first-delivery-wins provenance check must not pre-empt
+    // the conflict with a schema error.
+    let (batch, records) = populated();
+    let original = records
+        .iter()
+        .find(|r| r.source_id == "finding-a" && r.revision == "r1")
+        .unwrap()
+        .clone();
+    let mut conflicting = original.clone();
+    conflicting.body_sha256 = "e".repeat(64);
+
+    for conflicting_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let mut input_records = records.clone();
+        if conflicting_first {
+            input_records.insert(0, conflicting.clone());
+        } else {
+            input_records.push(conflicting.clone());
+        }
+        let mut batch_t = batch.clone();
+        for node in &mut batch_t.nodes {
+            if node.provenance.identity.source_id.as_str() == "finding-a"
+                && node.provenance.identity.revision.as_str() == "r1"
+            {
+                node.provenance.body_sha256 = rui::model::Digest(conflicting.body_sha256.clone());
+            }
+        }
+        let err = commit(
+            &mut store,
+            &batch_t,
+            &input_records,
+            &source_state("checkpoint-populated", "sync-1"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.exit_class(),
+            ExitClass::Conflict,
+            "conflicting_first={conflicting_first}"
+        );
+        assert!(store.ledger_rows().unwrap().is_empty());
+        assert!(store.source_state().unwrap().is_none());
+    }
+
+    // The same disagreement on revision_seq alone is also RM-7, and
+    // likewise independent of which twin the provenance matches.
+    let mut seq_conflicting = original.clone();
+    seq_conflicting.revision_seq += 1;
+    for conflicting_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let mut input_records = records.clone();
+        if conflicting_first {
+            input_records.insert(0, seq_conflicting.clone());
+        } else {
+            input_records.push(seq_conflicting.clone());
+        }
+        let mut batch_t = batch.clone();
+        for node in &mut batch_t.nodes {
+            if node.provenance.identity.source_id.as_str() == "finding-a"
+                && node.provenance.identity.revision.as_str() == "r1"
+            {
+                node.provenance.identity.revision_seq = seq_conflicting.revision_seq;
+            }
+        }
+        let err = commit(
+            &mut store,
+            &batch_t,
+            &input_records,
+            &source_state("checkpoint-populated", "sync-1"),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_class(), ExitClass::Conflict);
+        assert!(store.ledger_rows().unwrap().is_empty());
+        assert!(store.source_state().unwrap().is_none());
+    }
+
+    // A twin with identical digest and sequence is an idempotent repeat,
+    // not a conflict.
+    let dir = tempfile::tempdir().unwrap();
+    let mut input_records = records.clone();
+    input_records.push(original);
+    commit(
+        &mut open(&dir),
+        &batch,
+        &input_records,
+        &source_state("checkpoint-populated", "sync-1"),
+    )
+    .unwrap();
+}
+
+#[test]
 fn invalid_batch_rolls_back_and_gap_declared_endpoints_stay_out() {
     let dir = tempfile::tempdir().unwrap();
     let (batch, records) = populated();

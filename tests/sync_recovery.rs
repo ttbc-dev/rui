@@ -9,10 +9,12 @@ use rui::limits::Limits;
 use rui::lock::{HomeLock, LockMode};
 use rui::model::{CoverageCode, EdgeState, EvidenceClass};
 use rui::output::{ExitClass, RuiError};
-use rui::source::{EvidenceSource, FixtureSource};
+use rui::protocol::{ArtifactRequest, ExportRequest};
+use rui::source::{EvidenceSource, FetchedPage, FixtureSource, SourceError};
 use rui::sync::{self, CrashPoint, SyncReport};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
@@ -580,6 +582,92 @@ fn configured_limits_abort_without_publishing() {
         );
         assert!(state(&home).is_none(), "{name} published nothing");
     }
+}
+
+/// A fixture source that records the per-call deadline each adapter
+/// method receives and can force a timeout, proving the configured
+/// budget reaches the boundary rather than being silently dropped.
+struct RecordingSource {
+    inner: FixtureSource,
+    export_timeouts: Vec<Duration>,
+    artifact_timeouts: Vec<Duration>,
+    timeout_on_export: bool,
+}
+
+impl RecordingSource {
+    fn new(inner: FixtureSource) -> Self {
+        Self {
+            inner,
+            export_timeouts: Vec::new(),
+            artifact_timeouts: Vec::new(),
+            timeout_on_export: false,
+        }
+    }
+}
+
+impl EvidenceSource for RecordingSource {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
+        self.export_timeouts.push(timeout);
+        if self.timeout_on_export {
+            return Err(SourceError::Timeout("forced export timeout".to_string()));
+        }
+        self.inner.export_page(request, timeout)
+    }
+
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.artifact_timeouts.push(timeout);
+        self.inner.fetch_artifact(request, timeout)
+    }
+}
+
+#[test]
+fn configured_source_call_timeout_reaches_both_adapter_calls() {
+    let (_dir, home) = init_home();
+    let limits = Limits {
+        source_call_timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let mut source = RecordingSource::new(populated_source());
+    sync::sync(&home, &mut source, &limits).unwrap();
+    assert!(!source.export_timeouts.is_empty());
+    assert!(
+        source
+            .export_timeouts
+            .iter()
+            .all(|t| *t == Duration::from_secs(5))
+    );
+    assert_eq!(source.artifact_timeouts, vec![Duration::from_secs(5)]);
+
+    // The default configuration passes the documented 30 s budget.
+    let (_dir, home) = init_home();
+    let mut source = RecordingSource::new(populated_source());
+    sync::sync(&home, &mut source, &Limits::default()).unwrap();
+    assert!(
+        source
+            .export_timeouts
+            .iter()
+            .all(|t| *t == Duration::from_secs(30))
+    );
+    assert_eq!(source.artifact_timeouts, vec![Duration::from_secs(30)]);
+}
+
+#[test]
+fn adapter_timeout_is_a_source_failure_not_a_sync_limit() {
+    let (_dir, home) = init_home();
+    let mut source = RecordingSource::new(populated_source());
+    source.timeout_on_export = true;
+    let err = sync::sync(&home, &mut source, &Limits::default()).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Source);
+    assert_eq!(err.exit_code(), 3);
+    assert!(state(&home).is_none());
 }
 
 #[test]

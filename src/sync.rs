@@ -1595,9 +1595,11 @@ fn sync_inner(
     crash_at: Option<CrashPoint>,
 ) -> Result<SyncReport, RuiError> {
     // The 180 s sync deadline bounds the wall-clock of the whole call
-    // (RM-13), lock and staging included. Per-call source timeouts are
-    // the adapter's job — it owns the transport and reports
-    // `SourceError::Timeout`; the engine can only check between calls.
+    // (RM-13), lock and staging included. The separate per-call source
+    // budget (`source_call_timeout`, RM-2) is handed to every adapter
+    // call below; the adapter owns the transport and reports
+    // `SourceError::Timeout`. The engine can only check the sync
+    // deadline between calls — never conflate the two classes.
     let started = Instant::now();
     // P0: validate the home, then take the exclusive writer lock (RM-1).
     home.validate()?;
@@ -1680,7 +1682,7 @@ fn run_sync_body(
         {
             panic!("sync crash injection at P2 fetch #{n}");
         }
-        match source.export_page(&request) {
+        match source.export_page(&request, limits.source_call_timeout) {
             // RM-3: one transparent restart — discard the staged
             // sequence and begin a new export from the stored
             // checkpoint on the same budgets. A second expiry fails.
@@ -1798,7 +1800,7 @@ fn run_sync_body(
             sha256: descriptor.sha256.clone(),
         };
         let bytes = source
-            .fetch_artifact(&request)
+            .fetch_artifact(&request, limits.source_call_timeout)
             .map_err(|e| e.to_rui_error())?;
         if bytes.len() as u64 > ARTIFACT_MAX_BYTES {
             return Err(RuiError::schema(format!(

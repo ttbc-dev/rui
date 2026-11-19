@@ -112,16 +112,27 @@ pub fn history_bounded(
     let mut inspected: u64 = 0;
     let mut missing: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let mut truncated = false;
+    // `scan_truncated` is the bounded-scan cut; `truncated` (final) also
+    // covers the bundle cap. Only the former may suppress a known-zero
+    // or absence claim.
+    let mut scan_truncated = false;
 
     let state = store.source_state()?;
     let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
-    let coverage = store.coverage()?;
-    inspected = inspected.saturating_add(coverage.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (coverage, coverage_inspected, coverage_truncated) = store.coverage_bounded(remaining)?;
+    inspected = inspected.saturating_add(coverage_inspected);
+    scan_truncated |= coverage_truncated;
 
     // ---- resolve the finding -------------------------------------------
-    let findings = store.current_nodes(NodeKind::Finding)?;
-    inspected = inspected.saturating_add(findings.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (findings, findings_inspected, findings_truncated) =
+        store.current_nodes_bounded(NodeKind::Finding, remaining)?;
+    inspected = inspected.saturating_add(findings_inspected);
+    scan_truncated |= findings_truncated;
+    if inspected >= max_rows {
+        scan_truncated = true;
+    }
     let matched: Vec<&Node> = findings
         .iter()
         .filter(|n| match &n.data {
@@ -131,6 +142,23 @@ pub fn history_bounded(
         .collect();
 
     if matched.is_empty() {
+        // A cut before the finding was resolved is an incomplete
+        // observation, not evidence of absence: never answer
+        // `unanswerable`/`abstained` from a partial scan.
+        if scan_truncated {
+            missing.push("scan limit reached before all findings were examined".to_string());
+            return Ok(HistoryReport {
+                status: AnswerStatus::Incomplete,
+                bundles: Vec::new(),
+                last_sync,
+                coverage,
+                missing_conditions: missing,
+                warnings,
+                truncated: true,
+                dropped_bundles: 0,
+                rows_inspected: inspected,
+            });
+        }
         let status = if last_sync.is_none() {
             missing.push("no sync has committed to this home".to_string());
             AnswerStatus::Unanswerable
@@ -183,10 +211,11 @@ pub fn history_bounded(
         .iter()
         .map(|n| n.provenance.identity.source_id.as_str())
         .collect();
-    let (addresses, ledger_rows) = store.asserted_edges(EdgeKind::Addresses)?;
-    inspected = inspected
-        .saturating_add(addresses.len() as u64)
-        .saturating_add(ledger_rows);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (addresses, addresses_inspected, addresses_truncated) =
+        store.asserted_edges_bounded(EdgeKind::Addresses, remaining)?;
+    inspected = inspected.saturating_add(addresses_inspected);
+    scan_truncated |= addresses_truncated;
 
     // ADDRESSES edges pointing at a matched finding; asserted_edges
     // already kept only the edges of each link record's latest ledger
@@ -195,50 +224,67 @@ pub fn history_bounded(
     let mut attempt_sids: Vec<String> = Vec::new();
     let mut binding_for: HashMap<String, Edge> = HashMap::new();
     for edge in &addresses {
-        let Some(to) = store.node_at(&edge.to)? else {
+        if inspected >= max_rows {
+            scan_truncated = true;
+            break;
+        }
+        let to = store.node_at(&edge.to)?;
+        inspected = inspected.saturating_add(1);
+        let Some(to) = to else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         if !finding_sids.contains(to.provenance.identity.source_id.as_str()) {
             continue;
         }
-        let Some(from) = store.node_at(&edge.from)? else {
+        if inspected >= max_rows {
+            scan_truncated = true;
+            break;
+        }
+        let from = store.node_at(&edge.from)?;
+        inspected = inspected.saturating_add(1);
+        let Some(from) = from else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         let sid = from.provenance.identity.source_id.as_str().to_string();
         if binding_for.insert(sid.clone(), edge.clone()).is_none() {
             attempt_sids.push(sid);
         }
-        if inspected >= max_rows {
-            truncated = true;
-            break;
-        }
+    }
+    if inspected >= max_rows {
+        scan_truncated = true;
     }
 
     // ---- verification evidence per attempt ------------------------------
-    let (validates, ledger_rows) = store.asserted_edges(EdgeKind::Validates)?;
-    let binding_links = store.link_rows(VERIFICATION_BINDING_RELATION)?;
-    inspected = inspected
-        .saturating_add(validates.len() as u64)
-        .saturating_add(ledger_rows)
-        .saturating_add(binding_links.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (validates, validates_inspected, validates_truncated) =
+        store.asserted_edges_bounded(EdgeKind::Validates, remaining)?;
+    inspected = inspected.saturating_add(validates_inspected);
+    scan_truncated |= validates_truncated;
+    let remaining = max_rows.saturating_sub(inspected);
+    let (binding_links, links_inspected, links_truncated) =
+        store.link_rows_bounded(VERIFICATION_BINDING_RELATION, remaining)?;
+    inspected = inspected.saturating_add(links_inspected);
+    scan_truncated |= links_truncated;
+    if inspected >= max_rows {
+        scan_truncated = true;
+    }
 
     // Index each VALIDATES edge by the attempt record it ends at — once.
     // A scan cut short leaves bound-link attribution incomplete, so the
     // unbound pass below must not guess from a partial index.
     let mut validates_for: HashMap<String, Vec<&Edge>> = HashMap::new();
-    let mut binding_scan_incomplete = false;
+    let mut binding_scan_incomplete = validates_truncated || links_truncated;
     for edge in &validates {
         if inspected >= max_rows {
-            truncated = true;
+            scan_truncated = true;
             binding_scan_incomplete = true;
             break;
         }
-        let Some(to) = store.node_at(&edge.to)? else {
+        let to = store.node_at(&edge.to)?;
+        inspected = inspected.saturating_add(1);
+        let Some(to) = to else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         validates_for
             .entry(to.provenance.identity.source_id.as_str().to_string())
             .or_default()
@@ -283,16 +329,17 @@ pub fn history_bounded(
     let mut evaluated = 0usize;
     for sid in attempt_sids {
         if inspected >= max_rows {
-            truncated = true;
+            scan_truncated = true;
             break;
         }
         evaluated += 1;
         // The attempt's current revision; a retracted attempt is a
         // tombstone and disappears from current reads.
-        let Some(attempt) = store.current_node(&sid)? else {
+        let attempt = store.current_node(&sid)?;
+        inspected = inspected.saturating_add(1);
+        let Some(attempt) = attempt else {
             continue;
         };
-        inspected = inspected.saturating_add(1);
         let binding_edge = binding_for[&sid].clone();
 
         // Bound verifications: asserted VALIDATES edges ending at the
@@ -300,16 +347,28 @@ pub fn history_bounded(
         let mut bound_link_ids: HashSet<&str> = HashSet::new();
         let mut verifications: Vec<VerificationBinding> = Vec::new();
         for edge in validates_for.get(&sid).into_iter().flatten() {
+            if inspected >= max_rows {
+                scan_truncated = true;
+                binding_scan_incomplete = true;
+                break;
+            }
             bound_link_ids.insert(edge.provenance.identity.source_id.as_str());
-            match store.node_at(&edge.from)? {
+            let from = store.node_at(&edge.from)?;
+            inspected = inspected.saturating_add(1);
+            match from {
                 Some(vertex) => {
-                    inspected = inspected.saturating_add(1);
                     // Report the check's current revision; a retracted
                     // check retracts the validation fact.
                     let verif_sid = vertex.provenance.identity.source_id.as_str().to_string();
-                    match store.current_node(&verif_sid)? {
+                    if inspected >= max_rows {
+                        scan_truncated = true;
+                        binding_scan_incomplete = true;
+                        break;
+                    }
+                    let verification = store.current_node(&verif_sid)?;
+                    inspected = inspected.saturating_add(1);
+                    match verification {
                         Some(verification) => {
-                            inspected = inspected.saturating_add(1);
                             verifications.push(VerificationBinding::Bound {
                                 verification,
                                 edge: (*edge).clone(),
@@ -324,11 +383,6 @@ pub fn history_bounded(
                     "VALIDATES edge {} points at a verification vertex outside the index",
                     edge.id
                 )),
-            }
-            if inspected >= max_rows {
-                truncated = true;
-                binding_scan_incomplete = true;
-                break;
             }
         }
 
@@ -355,6 +409,14 @@ pub fn history_bounded(
             for link in latest_link.values() {
                 if link.to_source_id != sid || bound_link_ids.contains(link.source_id.as_str()) {
                     continue;
+                }
+                if inspected >= max_rows {
+                    scan_truncated = true;
+                    binding_scan_incomplete = true;
+                    missing.push(
+                        "scan limit reached before all verification bindings resolved".to_string(),
+                    );
+                    break;
                 }
                 let verification = store.current_node(&link.from_source_id)?;
                 inspected = inspected.saturating_add(1);
@@ -424,8 +486,19 @@ pub fn history_bounded(
             "scan limit reached before {} attempt(s) were evaluated",
             total_attempts - evaluated
         ));
+    } else if scan_truncated && total_attempts == 0 {
+        // The scan stopped before attempts could be resolved at all: the
+        // empty set is unknown, not a known zero.
+        missing.push("scan limit reached before repair attempts were resolved".to_string());
+    }
+    if scan_truncated && !missing.iter().any(|m| m.contains("scan limit reached")) {
+        // Any other cut (an apportioned edge/binding scan) is still an
+        // incomplete observation; name it so the answer never looks
+        // complete.
+        missing.push("scan limit reached before the answer could be completed".to_string());
     }
 
+    let mut truncated = scan_truncated;
     let limit = query.limit.clamp(1, MAX_BUNDLES);
     let dropped = bundles.len().saturating_sub(limit) as u64;
     if dropped > 0 {
@@ -505,17 +578,17 @@ pub fn history_bounded(
     }
 
     let status = if bundles.is_empty() {
-        if total_attempts == 0 {
+        if total_attempts == 0 && !scan_truncated {
             missing.push("no repair attempts are recorded for this finding".to_string());
-        } else if !truncated {
+        } else if total_attempts > 0 && !scan_truncated {
             // Attempts exist in the ledger but none has a current
             // revision — retracted, not absent.
             missing.push(format!(
                 "{total_attempts} recorded attempt(s) have no current revision"
             ));
         }
-        // A scan-truncated empty result is already explained by the
-        // scan-limit missing above; never claim the attempts absent.
+        // A scan-truncated empty result carries its own scan-limit
+        // condition above; never claim the attempts absent.
         AnswerStatus::Incomplete
     } else if truncated || !missing.is_empty() {
         AnswerStatus::Incomplete
