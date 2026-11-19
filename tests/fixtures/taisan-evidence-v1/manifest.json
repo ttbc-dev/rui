@@ -51,6 +51,27 @@
     },
     {
       "coverage": [
+        "ordered_attempts",
+        "bound_verification",
+        "unbound_binding",
+        "retention_gap"
+      ],
+      "description": "Self-contained snapshot for R3 `history`: finding-x has a failed then a successful repair attempt each bound to a verification; finding-y has a declared verification binding withheld as unbound coverage. No history or revision gaps, so finding-x can answer `answered`.",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "retrieval/export.json",
+          "sha256": "bb25b048fb08d42d6fbca3efa196f7d6d7fba167d34505d99682d560a0d72639"
+        }
+      ],
+      "id": "retrieval-export",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
         "expired_token"
       ],
       "description": "Typed error envelope for an expired export token.",

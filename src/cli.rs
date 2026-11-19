@@ -5,8 +5,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use crate::config::{Config, SourceConfig};
+use crate::graph::GraphStore;
 use crate::home::Home;
+use crate::lock::{HomeLock, LockMode};
 use crate::output::{AnswerStatus, Outcome, OutputEnvelope, RuiError};
+use crate::query::{self, HistoryQuery};
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,12 +22,16 @@ Usage: rui [OPTIONS] [COMMAND]
 Commands:
   init                     Create the rui home layout
   source add <kind>        Register the evidence source (kind: taisan)
+  history                  Repair attempts and verifications for a finding
 
 Options:
       --home PATH          rui home directory (env: RUI_HOME; default: XDG data dir)
       --id ID              Source identifier (source add)
       --bin PATH           Source executable (source add)
       --config PATH        Source config file (source add)
+      --source ID          Registered source id (history)
+      --finding KEY        Finding's source finding key (history)
+      --limit N            Maximum answer bundles 1-20 (history; default 5)
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -41,6 +48,12 @@ enum Command {
         id: String,
         bin: String,
         config: PathBuf,
+    },
+    History {
+        home: Option<PathBuf>,
+        source: String,
+        finding: String,
+        limit: usize,
     },
 }
 
@@ -80,6 +93,14 @@ where
         } => run_command(home, stdout, stderr, |home, query| {
             source_add_command(home, query, &kind, &id, &bin, &config)
         }),
+        Command::History {
+            home,
+            source,
+            finding,
+            limit,
+        } => run_command(home, stdout, stderr, |home, query| {
+            history_command(home, query, &source, &finding, limit)
+        }),
     }
 }
 
@@ -96,6 +117,9 @@ where
     let mut id: Option<String> = None;
     let mut bin: Option<String> = None;
     let mut config: Option<PathBuf> = None;
+    let mut source: Option<String> = None;
+    let mut finding: Option<String> = None;
+    let mut limit: Option<String> = None;
 
     while let Some(arg) = iter.next() {
         let arg: OsString = arg.into();
@@ -118,6 +142,18 @@ where
                 reject_duplicate(&config, flag)?;
                 config = Some(PathBuf::from(flag_value(&mut iter, flag)?));
             }
+            Some(flag @ "--source") => {
+                reject_duplicate(&source, flag)?;
+                source = Some(text_value(&mut iter, flag)?);
+            }
+            Some(flag @ "--finding") => {
+                reject_duplicate(&finding, flag)?;
+                finding = Some(text_value(&mut iter, flag)?);
+            }
+            Some(flag @ "--limit") => {
+                reject_duplicate(&limit, flag)?;
+                limit = Some(text_value(&mut iter, flag)?);
+            }
             Some(other) if other.starts_with('-') => {
                 return Err(RuiError::usage(format!("unrecognized argument `{other}`")));
             }
@@ -132,12 +168,80 @@ where
 
     match positionals.as_slice() {
         [] => {
-            reject_command_flags(&id, &bin, &config, "without a command")?;
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                    ("--source", source.is_some()),
+                    ("--finding", finding.is_some()),
+                    ("--limit", limit.is_some()),
+                ],
+                "without a command",
+            )?;
             Ok(Command::Help)
         }
         [cmd] if cmd == "init" => {
-            reject_command_flags(&id, &bin, &config, "for `init`")?;
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                    ("--source", source.is_some()),
+                    ("--finding", finding.is_some()),
+                    ("--limit", limit.is_some()),
+                ],
+                "for `init`",
+            )?;
             Ok(Command::Init { home })
+        }
+        [cmd] if cmd == "history" => {
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                ],
+                "for `history`",
+            )?;
+            let missing = [
+                ("--source", source.is_none()),
+                ("--finding", finding.is_none()),
+            ]
+            .into_iter()
+            .filter(|(_, absent)| *absent)
+            .map(|(flag, _)| flag)
+            .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return Err(RuiError::usage(format!(
+                    "missing required flag(s) {} for `history`",
+                    missing.join(", ")
+                )));
+            }
+            let limit = match limit {
+                None => query::DEFAULT_BUNDLES,
+                Some(raw) => {
+                    let n: usize = raw.parse().map_err(|_| {
+                        RuiError::usage(format!("invalid --limit `{raw}`: expected a number"))
+                    })?;
+                    if !(1..=query::MAX_BUNDLES).contains(&n) {
+                        return Err(RuiError::usage(format!(
+                            "--limit must be 1..={}, got {n}",
+                            query::MAX_BUNDLES
+                        )));
+                    }
+                    n
+                }
+            };
+            Ok(Command::History {
+                home,
+                source: source.unwrap(),
+                finding: finding.unwrap(),
+                limit,
+            })
+        }
+        [cmd, extra, ..] if cmd == "history" => {
+            Err(RuiError::usage(format!("unrecognized argument `{extra}`")))
         }
         [cmd, extra, ..] if cmd == "init" => {
             Err(RuiError::usage(format!("unrecognized argument `{extra}`")))
@@ -227,21 +331,15 @@ fn reject_duplicate<T>(seen: &Option<T>, flag: &str) -> Result<(), RuiError> {
     }
 }
 
-fn reject_command_flags(
-    id: &Option<String>,
-    bin: &Option<String>,
-    config: &Option<PathBuf>,
-    context: &str,
-) -> Result<(), RuiError> {
-    let used = [
-        ("--id", id.is_some()),
-        ("--bin", bin.is_some()),
-        ("--config", config.is_some()),
-    ]
-    .into_iter()
-    .filter(|(_, present)| *present)
-    .map(|(flag, _)| flag)
-    .collect::<Vec<_>>();
+/// Reject flags that do not belong to the parsed command. `flags` lists
+/// `(flag name, was supplied)` pairs for every flag the command does not
+/// accept.
+fn reject_command_flags(flags: &[(&str, bool)], context: &str) -> Result<(), RuiError> {
+    let used: Vec<&str> = flags
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(flag, _)| *flag)
+        .collect();
     if used.is_empty() {
         Ok(())
     } else {
@@ -372,4 +470,72 @@ fn source_add_command(
         Some(id.to_string()),
         AnswerStatus::Answered,
     ))
+}
+
+/// `rui history --source ID --finding KEY [--limit N]`: repair attempts
+/// for a finding plus their bound and declared-unbound verifications,
+/// answered from the last committed index only. The command takes the
+/// shared home lock (read commands conflict with a running sync, per
+/// the architecture lock table) and opens the store read-only, so a
+/// query never writes the home.
+fn history_command(
+    home: &Home,
+    mut query: serde_json::Map<String, serde_json::Value>,
+    source: &str,
+    finding: &str,
+    limit: usize,
+) -> Result<OutputEnvelope, RuiError> {
+    home.validate()?;
+    let mut home_lock = HomeLock::open(&home.lock_path())?;
+    let _guard = home_lock.acquire(LockMode::Shared)?;
+    let config = Config::load(&home.config_path())?;
+    match config.source.as_ref() {
+        Some(registered) if registered.id == source => {}
+        Some(registered) => {
+            return Err(RuiError::usage(format!(
+                "unknown source `{source}` (registered: `{}`)",
+                registered.id
+            )));
+        }
+        None => {
+            return Err(RuiError::usage(
+                "no source registered: run `rui source add` first".to_string(),
+            ));
+        }
+    }
+
+    query.insert("command".to_string(), "history".into());
+    query.insert("finding".to_string(), finding.into());
+    query.insert("limit".to_string(), serde_json::Value::from(limit as u64));
+
+    // A home that was initialized but never synced has an empty `graph/`:
+    // relate's read-only open refuses missing stores, and an empty index
+    // is the honest `unanswerable` state rather than an error.
+    let graph_dir = home.path().join("graph");
+    let empty = graph_dir
+        .read_dir()
+        .map_err(|e| RuiError::store(format!("read graph dir: {e}")))?
+        .next()
+        .is_none();
+    let report = if empty {
+        query::no_index_report()
+    } else {
+        let store = GraphStore::open_read_only(&graph_dir)?;
+        query::history(&store, &HistoryQuery { finding, limit })?
+    };
+
+    let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), report.status);
+    envelope.last_sync = report.last_sync;
+    envelope.bundles = report.bundles;
+    envelope.missing_conditions = report.missing_conditions;
+    envelope.warnings = report.warnings;
+    envelope.truncated = report.truncated;
+    envelope.dropped_bundles = report.dropped_bundles;
+    envelope.rows_inspected = report.rows_inspected;
+    envelope.coverage.insert(
+        "rows".to_string(),
+        serde_json::to_value(&report.coverage)
+            .map_err(|e| RuiError::store(format!("serialize coverage: {e}")))?,
+    );
+    Ok(envelope)
 }

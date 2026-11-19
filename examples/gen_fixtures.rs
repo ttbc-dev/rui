@@ -17,6 +17,8 @@ const SNAPSHOT_ID: &str = "snapshot-populated";
 const SNAPSHOT_SEQ: u64 = 40;
 const DELTA_SNAPSHOT: &str = "snapshot-delta";
 const DELTA_SEQ: u64 = 45;
+const RETRIEVAL_SNAPSHOT: &str = "snapshot-retrieval";
+const RETRIEVAL_SEQ: u64 = 60;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
@@ -973,6 +975,391 @@ fn main() {
         "files": [{"path": "retry/delta-after-checkpoint.json", "sha256": delta_file}],
         "expect": {"outcome": "accept"},
         "coverage": ["retry"]
+    }));
+
+    // --- retrieval export: one self-contained snapshot for R3 `history` ---
+    // finding-x has two ordered attempts — a failed first attempt and a
+    // later successful one — each bound to a verification (the failed
+    // attempt's check failed; the successful one's passed). finding-y has
+    // a declared verification binding whose head-binding the source could
+    // not confirm, so it commits unbound coverage instead of a VALIDATES
+    // edge. No gaps: `history` on finding-x can reach `answered`, on
+    // finding-y it reports the unbound binding under `incomplete`.
+    let retrieval_entities = vec![
+        entity(
+            50,
+            "work",
+            EntityPayload::Work {
+                work_id: WORK.into(),
+                version: 1,
+                intent: Some("Reconcile the synthetic ledger.".into()),
+                requirements: vec![revision_ref("req-1", "r1")],
+                constraints: vec![revision_ref("inv-1", "r1")],
+                dispatch_source: None,
+            },
+            sha,
+        ),
+        entity(
+            50,
+            "req-1",
+            EntityPayload::Requirement {
+                requirement_id: "req-1".into(),
+                text: Some("Keep the ledger consistent.".into()),
+                category: None,
+                provenance: Provenance::Dispatch,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            50,
+            "inv-1",
+            EntityPayload::Invariant {
+                invariant_id: "inv-1".into(),
+                text: Some("One entry per ledger event.".into()),
+                category: Some("ledger".into()),
+                provenance: Provenance::Annotation,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            50,
+            "exec-r",
+            EntityPayload::Execution {
+                execution_id: "exec-r".into(),
+                work: revision_ref("work", "r1"),
+                state: State::Passed,
+                outcome: None,
+                base_head: Some("head-r0".into()),
+                result_head: Some("head-r2".into()),
+                started_at: None,
+                finished_at: None,
+            },
+            sha,
+        ),
+        entity(
+            50,
+            "invoke-r",
+            EntityPayload::Invocation {
+                invocation_id: "invoke-r".into(),
+                execution: revision_ref("exec-r", "r1"),
+                process_attempt_id: "process-r-1".into(),
+                state: State::Passed,
+            },
+            sha,
+        ),
+        entity(
+            51,
+            "round-r",
+            EntityPayload::ReviewRound {
+                round_id: "round-r".into(),
+                execution: revision_ref("exec-r", "r1"),
+                change_id: "change-r".into(),
+                reviewed_head: Some("head-r0".into()),
+                completeness: Completeness::Complete,
+                observation_id: None,
+            },
+            sha,
+        ),
+        entity(
+            52,
+            "finding-x",
+            EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-x".into(),
+                source_finding_key: "rule-ledger-flaky".into(),
+                round: revision_ref("round-r", "r1"),
+                reviewed_head: Some("head-r0".into()),
+                body: Some("Ledger assertion intermittently fails.".into()),
+                disposition: Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+            sha,
+        ),
+        entity(
+            52,
+            "finding-y",
+            EntityPayload::FindingOccurrence {
+                occurrence_id: "finding-y".into(),
+                source_finding_key: "rule-ledger-order".into(),
+                round: revision_ref("round-r", "r1"),
+                reviewed_head: Some("head-r0".into()),
+                body: Some("Ledger events observed out of order.".into()),
+                disposition: Disposition::Open,
+                category: None,
+                invariants: vec![],
+            },
+            sha,
+        ),
+        entity(
+            53,
+            "repair-x1",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-x1".into(),
+                execution: revision_ref("exec-r", "r1"),
+                round: Some(revision_ref("round-r", "r1")),
+                target_head: Some("head-r0".into()),
+                result_head: Some("head-x1".into()),
+                state: State::Failed,
+                sequence: Some(1),
+            },
+            sha,
+        ),
+        entity(
+            54,
+            "repair-x2",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-x2".into(),
+                execution: revision_ref("exec-r", "r1"),
+                round: Some(revision_ref("round-r", "r1")),
+                target_head: Some("head-x1".into()),
+                result_head: Some("head-x2".into()),
+                state: State::Passed,
+                sequence: Some(2),
+            },
+            sha,
+        ),
+        entity(
+            55,
+            "check-x1",
+            EntityPayload::Verification {
+                check_id: "check-x1".into(),
+                name: "ledger check".into(),
+                tested_head: Some("head-x1".into()),
+                state: State::Failed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(1),
+            },
+            sha,
+        ),
+        entity(
+            55,
+            "check-x2",
+            EntityPayload::Verification {
+                check_id: "check-x2".into(),
+                name: "ledger check".into(),
+                tested_head: Some("head-x2".into()),
+                state: State::Passed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(0),
+            },
+            sha,
+        ),
+        entity(
+            56,
+            "repair-y1",
+            EntityPayload::RepairAttempt {
+                attempt_id: "repair-y1".into(),
+                execution: revision_ref("exec-r", "r1"),
+                round: Some(revision_ref("round-r", "r1")),
+                target_head: Some("head-r0".into()),
+                result_head: Some("head-y1".into()),
+                state: State::Running,
+                sequence: Some(1),
+            },
+            sha,
+        ),
+        entity(
+            57,
+            "check-y1",
+            EntityPayload::Verification {
+                check_id: "check-y1".into(),
+                name: "ledger check".into(),
+                // A head the repair never produced: the declared binding
+                // cannot be confirmed, so no VALIDATES edge commits.
+                tested_head: Some("head-y1-other".into()),
+                state: State::Passed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(0),
+            },
+            sha,
+        ),
+    ];
+    let retrieval_links = vec![
+        link(
+            50,
+            ("link-work-exec-r", "r1", 1),
+            Relation::WorkHasExecution,
+            ("work", "r1"),
+            ("exec-r", "r1"),
+            sha,
+        ),
+        link(
+            50,
+            ("link-exec-invoke-r", "r1", 1),
+            Relation::ExecutionHasInvocation,
+            ("exec-r", "r1"),
+            ("invoke-r", "r1"),
+            sha,
+        ),
+        link(
+            51,
+            ("link-exec-round-r", "r1", 1),
+            Relation::ExecutionHasRound,
+            ("exec-r", "r1"),
+            ("round-r", "r1"),
+            sha,
+        ),
+        link(
+            52,
+            ("link-round-finding-x", "r1", 1),
+            Relation::RoundHasFinding,
+            ("round-r", "r1"),
+            ("finding-x", "r1"),
+            sha,
+        ),
+        link(
+            52,
+            ("link-round-finding-y", "r1", 1),
+            Relation::RoundHasFinding,
+            ("round-r", "r1"),
+            ("finding-y", "r1"),
+            sha,
+        ),
+        link(
+            53,
+            ("link-exec-repair-x1", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-r", "r1"),
+            ("repair-x1", "r1"),
+            sha,
+        ),
+        link(
+            53,
+            ("link-round-repair-x1", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-r", "r1"),
+            ("repair-x1", "r1"),
+            sha,
+        ),
+        link(
+            53,
+            ("binding-repair-x1", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-x1", "r1"),
+            ("finding-x", "r1"),
+            sha,
+        ),
+        link(
+            54,
+            ("link-exec-repair-x2", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-r", "r1"),
+            ("repair-x2", "r1"),
+            sha,
+        ),
+        link(
+            54,
+            ("link-round-repair-x2", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-r", "r1"),
+            ("repair-x2", "r1"),
+            sha,
+        ),
+        link(
+            54,
+            ("binding-repair-x2", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-x2", "r1"),
+            ("finding-x", "r1"),
+            sha,
+        ),
+        link(
+            55,
+            ("binding-check-x1", "r1", 1),
+            Relation::VerificationTestsRepair,
+            ("check-x1", "r1"),
+            ("repair-x1", "r1"),
+            sha,
+        ),
+        link(
+            55,
+            ("binding-check-x2", "r1", 1),
+            Relation::VerificationTestsRepair,
+            ("check-x2", "r1"),
+            ("repair-x2", "r1"),
+            sha,
+        ),
+        link(
+            56,
+            ("link-exec-repair-y1", "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-r", "r1"),
+            ("repair-y1", "r1"),
+            sha,
+        ),
+        link(
+            56,
+            ("link-round-repair-y1", "r1", 1),
+            Relation::RoundHasRepair,
+            ("round-r", "r1"),
+            ("repair-y1", "r1"),
+            sha,
+        ),
+        link(
+            56,
+            ("binding-repair-y1", "r1", 1),
+            Relation::RepairAddressesFinding,
+            ("repair-y1", "r1"),
+            ("finding-y", "r1"),
+            sha,
+        ),
+        link(
+            57,
+            ("binding-check-y1", "r1", 1),
+            Relation::VerificationTestsRepair,
+            ("check-y1", "r1"),
+            ("repair-y1", "r1"),
+            sha,
+        ),
+    ];
+    // The observations descriptor is declared retention-expired: its
+    // coverage row warns on the artifact class without downgrading the
+    // facts the committed records carry. Retrieval records share the
+    // populated `observations` sha256 so their source_refs stay
+    // digest-consistent; their locators point at keys the payload does
+    // not contain, which is never dereferenced for an expired artifact.
+    let retrieval_artifacts = vec![ArtifactDescriptor {
+        availability: Availability::RetentionExpired,
+        ..observations_descriptor.clone()
+    }];
+    fs::create_dir_all(dir.join("retrieval")).unwrap();
+    let retrieval_page = export_page(
+        (RETRIEVAL_SNAPSHOT, RETRIEVAL_SEQ, None),
+        retrieval_entities,
+        retrieval_links,
+        retrieval_artifacts,
+        vec![Gap {
+            code: GapCode::RetentionExpired,
+            scope: GapScope::Artifact {
+                artifact_id: "observations".into(),
+                sha256: payload_sha.clone(),
+            },
+            evidence_class: EvidenceClass::Artifact,
+            reason: "Observation bundle expired from source retention.".into(),
+        }],
+        (None, Some("checkpoint-retrieval".into())),
+    );
+    let retrieval_file = write_pretty(
+        &dir.join("retrieval/export.json"),
+        &doc(
+            export_request(None, None),
+            accepted_export_envelope(&retrieval_page, 1_700_002_000),
+        ),
+    );
+    file_shas.push(("retrieval/export.json".into(), retrieval_file.clone()));
+    cases.push(json!({
+        "id": "retrieval-export",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Self-contained snapshot for R3 `history`: finding-x has a failed then a successful repair attempt each bound to a verification; finding-y has a declared verification binding withheld as unbound coverage. No history or revision gaps, so finding-x can answer `answered`.",
+        "files": [{"path": "retrieval/export.json", "sha256": retrieval_file}],
+        "expect": {"outcome": "accept"},
+        "coverage": [
+            "ordered_attempts", "bound_verification", "unbound_binding",
+            "retention_gap"
+        ]
     }));
 
     // --- error envelopes ---

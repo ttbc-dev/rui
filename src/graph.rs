@@ -52,6 +52,18 @@ pub struct SourceState {
     pub artifact_count: u64,
 }
 
+/// Link-record endpoints carried into the ledger so reads can resolve a
+/// binding's declared endpoints without replaying receipts. `None` for
+/// entity and folded records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordLink {
+    pub relation: String,
+    pub from_source_id: String,
+    pub from_revision: String,
+    pub to_source_id: String,
+    pub to_revision: String,
+}
+
 /// One source record revision as the wire emitted it. The commit's ledger
 /// input: domain nodes/edges carry `body_sha256` in their provenance, but
 /// folded records (works, invocations, rounds) do not, so the full record
@@ -62,6 +74,8 @@ pub struct RecordRevision {
     pub revision: String,
     pub revision_seq: u64,
     pub body_sha256: String,
+    /// Set for `link` records: the declared relation and endpoints.
+    pub link: Option<RecordLink>,
 }
 
 /// Everything one commit publishes: the normalized batch, the wire-level
@@ -85,6 +99,22 @@ pub struct LedgerRow {
     pub role: String,
     /// Set for `node` rows: the domain [`NodeId`] the revision mapped to.
     pub local_id: Option<String>,
+}
+
+/// A stored `link` ledger row: the declared relation and endpoints of a
+/// link record. Reads use it to attribute bindings (e.g. a
+/// `verification_tests_repair` declaration that produced no VALIDATES
+/// edge) without replaying raw receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRow {
+    pub source_id: String,
+    pub revision: String,
+    pub revision_seq: u64,
+    pub relation: String,
+    pub from_source_id: String,
+    pub from_revision: String,
+    pub to_source_id: String,
+    pub to_revision: String,
 }
 
 /// The graph store rooted at `graph/` under RUI_HOME.
@@ -116,6 +146,20 @@ impl GraphStore {
                 RuiError::store(format!("open graph store: {e}"))
             }
         })?;
+        Ok(Self { db })
+    }
+
+    /// Open the store read-only (relate `OpenMode::ReadOnly`): loads the
+    /// last committed snapshot + WAL and refuses writes. A read-only
+    /// handle can sit beside the writable owner, so a query command can
+    /// read the last committed index while a sync holds the writer
+    /// lease. A missing store is not created.
+    pub fn open_read_only(graph_dir: &Path) -> Result<Self, RuiError> {
+        let uri = graph_dir
+            .to_str()
+            .ok_or_else(|| RuiError::store("graph path is not valid UTF-8".to_string()))?;
+        let db = Database::open_read_only(uri)
+            .map_err(|e| RuiError::store(format!("open graph store read-only: {e}")))?;
         Ok(Self { db })
     }
 
@@ -466,6 +510,149 @@ impl GraphStore {
             .unwrap_or(Ok(0))
     }
 
+    /// All current nodes of one kind: the max-`revision_seq` payload per
+    /// `source_id`, with retracted revisions excluded — same selection
+    /// rule as [`Self::current_node`], collected in one query for
+    /// read-side enumeration. Sorted by `source_id` for determinism.
+    pub fn current_nodes(&self, kind: NodeKind) -> Result<Vec<Node>, RuiError> {
+        let mut conn = self.connect()?;
+        let cypher = format!(
+            "MATCH (n:Node:{}) RETURN n.payload, n.source_id, n.revision_seq, n.retracted",
+            node_label(kind)
+        );
+        let result = conn.query(&cypher).map_err(store_err)?;
+        let mut latest: HashMap<String, (u64, &Value, bool)> = HashMap::new();
+        for row in &result.rows {
+            let sid = prop_str(&row[1], "node.source_id")?;
+            let seq = prop_u64(&row[2], "node.revision_seq")?;
+            let retracted = matches!(row.get(3), Some(Value::Bool(true)));
+            match latest.entry(sid) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if seq > e.get().0 {
+                        e.insert((seq, &row[0], retracted));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((seq, &row[0], retracted));
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        for (_, (_, payload, retracted)) in latest {
+            if !retracted {
+                nodes.push(read_payload::<Node>(payload)?);
+            }
+        }
+        nodes.sort_by(|a, b| {
+            a.provenance
+                .identity
+                .source_id
+                .as_str()
+                .cmp(b.provenance.identity.source_id.as_str())
+        });
+        Ok(nodes)
+    }
+
+    /// All asserted edges of one kind: the max-`revision_seq` payload per
+    /// edge source record (one link revision can emit several edges of
+    /// the same kind — they share the record id, so all are kept),
+    /// filtered to [`EdgeState::Asserted`]. Edges bind the endpoint
+    /// revision vertices they were written against; use
+    /// [`Self::node_at`] to resolve them.
+    pub fn asserted_edges(&self, kind: EdgeKind) -> Result<Vec<Edge>, RuiError> {
+        let mut conn = self.connect()?;
+        let cypher = format!(
+            "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq",
+            rel_type(kind)
+        );
+        let result = conn.query(&cypher).map_err(store_err)?;
+        // Latest revision per emitting link record: a newer link revision
+        // replaces the edge set of the older one entirely.
+        let mut latest: HashMap<String, u64> = HashMap::new();
+        for row in &result.rows {
+            let sid = prop_str(&row[1], "edge.source_id")?;
+            let seq = prop_u64(&row[2], "edge.revision_seq")?;
+            latest
+                .entry(sid)
+                .and_modify(|e| {
+                    if seq > *e {
+                        *e = seq;
+                    }
+                })
+                .or_insert(seq);
+        }
+        let mut edges = Vec::new();
+        for row in &result.rows {
+            let sid = prop_str(&row[1], "edge.source_id")?;
+            let seq = prop_u64(&row[2], "edge.revision_seq")?;
+            if latest.get(sid.as_str()) != Some(&seq) {
+                continue;
+            }
+            let edge: Edge = read_payload(&row[0])?;
+            if matches!(edge.state, EdgeState::Asserted) {
+                edges.push(edge);
+            }
+        }
+        edges.sort_by(|a, b| {
+            let pa = &a.provenance.identity;
+            let pb = &b.provenance.identity;
+            pa.source_id
+                .as_str()
+                .cmp(pb.source_id.as_str())
+                .then(a.id.as_str().cmp(b.id.as_str()))
+        });
+        Ok(edges)
+    }
+
+    /// The node revision stored at a specific vertex id — edges carry
+    /// vertex ids in `from`/`to`, so this resolves an edge endpoint to
+    /// the revision the edge was written against (which may not be the
+    /// record's current revision).
+    pub fn node_at(&self, id: &NodeId) -> Result<Option<Node>, RuiError> {
+        let mut conn = self.connect()?;
+        let mut params = BTreeMap::new();
+        params.insert("id".to_string(), v_str(id.as_str()));
+        let result = conn
+            .query_with_params("MATCH (n:Node {id: $id}) RETURN n.payload LIMIT 1", params)
+            .map_err(store_err)?;
+        match result.rows.first() {
+            Some(row) => Ok(Some(read_payload(&row[0])?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `link` ledger rows for one relation — the declared endpoints of
+    /// binding records. Reads attribute bindings a link revision
+    /// declared, including ones that produced no edge (an unbound
+    /// `verification_tests_repair`). `relation` is an internal constant,
+    /// interpolated as a literal since relate binds params only to
+    /// values.
+    pub fn link_rows(&self, relation: &str) -> Result<Vec<LinkRow>, RuiError> {
+        let mut conn = self.connect()?;
+        let cypher = format!(
+            "MATCH (r:Record {{role: \"link\", relation: \"{relation}\"}}) \
+             RETURN r.source_id, r.revision, r.revision_seq, r.from_sid, r.from_rev, \
+             r.to_sid, r.to_rev"
+        );
+        let result = conn.query(&cypher).map_err(store_err)?;
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                Ok(LinkRow {
+                    source_id: prop_str(&row[0], "record.source_id")?,
+                    revision: prop_str(&row[1], "record.revision")?,
+                    revision_seq: prop_u64(&row[2], "record.revision_seq")?,
+                    relation: relation.to_string(),
+                    from_source_id: prop_str(&row[3], "record.from_sid")?,
+                    from_revision: prop_str(&row[4], "record.from_rev")?,
+                    to_source_id: prop_str(&row[5], "record.to_sid")?,
+                    to_revision: prop_str(&row[6], "record.to_rev")?,
+                })
+            })
+            .collect()
+    }
+
     fn connect(&self) -> Result<Connection, RuiError> {
         self.db.connect().map_err(store_err)
     }
@@ -747,6 +934,7 @@ struct PlannedRecord {
     body_sha256: String,
     role: &'static str,
     local_id: Option<String>,
+    link: Option<RecordLink>,
 }
 
 fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
@@ -759,21 +947,15 @@ fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
             ((id.source_id.as_str(), id.revision.as_str()), n.id.as_str())
         })
         .collect();
-    let link_ids: HashSet<(&str, &str)> = input
-        .batch
-        .edges
-        .iter()
-        .map(|e| {
-            let id = &e.provenance.identity;
-            (id.source_id.as_str(), id.revision.as_str())
-        })
-        .collect();
     input
         .records
         .iter()
         .map(|r| {
             let key = (r.source_id.as_str(), r.revision.as_str());
-            let (role, local_id) = match (node_ids.get(&key), link_ids.contains(&key)) {
+            // `link` is the record's wire kind, not whether it emitted an
+            // edge: a declared binding whose VALIDATES edge was withheld
+            // still needs its link row for read-side attribution.
+            let (role, local_id) = match (node_ids.get(&key), r.link.is_some()) {
                 (Some(id), _) => ("node", Some(id.to_string())),
                 (None, true) => ("link", None),
                 (None, false) => ("folded", None),
@@ -786,6 +968,7 @@ fn planned_records(input: &CommitInput<'_>) -> Vec<PlannedRecord> {
                 body_sha256: r.body_sha256.clone(),
                 role,
                 local_id,
+                link: r.link.clone(),
             }
         })
         .collect()
@@ -795,6 +978,7 @@ fn record_rows(planned: &[PlannedRecord]) -> Vec<Value> {
     planned
         .iter()
         .map(|r| {
+            let link = r.link.as_ref();
             row(
                 r.key.clone(),
                 vec![
@@ -807,6 +991,27 @@ fn record_rows(planned: &[PlannedRecord]) -> Vec<Value> {
                     (
                         "local_id",
                         r.local_id.as_deref().map(v_str).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "relation",
+                        link.map(|l| v_str(&l.relation)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "from_sid",
+                        link.map(|l| v_str(&l.from_source_id))
+                            .unwrap_or(Value::Null),
+                    ),
+                    (
+                        "from_rev",
+                        link.map(|l| v_str(&l.from_revision)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "to_sid",
+                        link.map(|l| v_str(&l.to_source_id)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "to_rev",
+                        link.map(|l| v_str(&l.to_revision)).unwrap_or(Value::Null),
                     ),
                 ],
             )

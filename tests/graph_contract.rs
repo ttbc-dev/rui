@@ -37,16 +37,45 @@ fn populated() -> (EvidenceBatch, Vec<RecordRevision>) {
         page("populated/export-page-02.json"),
     ];
     let batch = normalize(&WireBatch::new(&pages)).unwrap();
-    let records = pages
-        .iter()
-        .flat_map(|p| p.entities.iter().chain(p.links.iter()))
-        .map(|r| RecordRevision {
-            source_id: r.source_id.clone(),
-            revision: r.revision.clone(),
-            revision_seq: r.revision_seq,
-            body_sha256: r.body_sha256.clone(),
-        })
-        .collect();
+    let mut records = Vec::new();
+    for page in &pages {
+        for r in &page.entities {
+            records.push(RecordRevision {
+                source_id: r.source_id.clone(),
+                revision: r.revision.clone(),
+                revision_seq: r.revision_seq,
+                body_sha256: r.body_sha256.clone(),
+                link: None,
+            });
+        }
+        for r in &page.links {
+            let body = rui::protocol::parse_record(r, rui::protocol::RecordKind::Link).unwrap();
+            let (relation, from, to) = match body.data {
+                rui::protocol::RecordData::Link { relation, from, to }
+                | rui::protocol::RecordData::LinkTombstone {
+                    relation, from, to, ..
+                } => (relation, from, to),
+                _ => unreachable!(),
+            };
+            records.push(RecordRevision {
+                source_id: r.source_id.clone(),
+                revision: r.revision.clone(),
+                revision_seq: r.revision_seq,
+                body_sha256: r.body_sha256.clone(),
+                link: Some(rui::graph::RecordLink {
+                    relation: serde_json::to_value(relation)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    from_source_id: from.source_id,
+                    from_revision: from.revision,
+                    to_source_id: to.source_id,
+                    to_revision: to.revision,
+                }),
+            });
+        }
+    }
     (batch, records)
 }
 
@@ -466,6 +495,7 @@ fn recommit_is_idempotent_and_all_values_are_bound_parameters() {
         revision: "r9".to_string(),
         revision_seq: 9,
         body_sha256: node.provenance.body_sha256.as_str().to_string(),
+        link: None,
     }];
     let ss2 = source_state("checkpoint-2", "sync-2");
     commit(&mut store, &evil_batch, &evil_records, &ss2).unwrap();

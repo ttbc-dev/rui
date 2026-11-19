@@ -1486,7 +1486,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
 // outside it. Failure classifications follow the s0 recovery matrix
 // (RM-1..RM-22) via `docs/source-contract.md`.
 
-use crate::graph::{CommitInput, GraphStore, RecordRevision, SourceState};
+use crate::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceState};
 use crate::home::Home;
 use crate::limits::{ARTIFACT_MAX_BYTES, Limits};
 use crate::lock::{HomeLock, LockMode};
@@ -1829,7 +1829,7 @@ fn run_sync_body(
     // genuinely new coverage, read pre-commit.
     let stored_coverage = store.coverage()?;
     let new_coverage = batch.coverage.iter().any(|c| !stored_coverage.contains(c));
-    let records = record_revisions(&pages);
+    let records = record_revisions(&pages).map_err(|e| classify_validation(&e))?;
 
     // ---- P5: commit -------------------------------------------------------
     deadline("commit")?;
@@ -1940,20 +1940,52 @@ fn page_limit(limits: &Limits) -> u16 {
 
 /// The commit's ledger input: every record revision as the wire emitted
 /// it — including folded records (works, invocations, rounds) the domain
-/// batch does not carry.
-fn record_revisions(pages: &[ExportPage]) -> Vec<RecordRevision> {
+/// batch does not carry. Link records carry their declared relation and
+/// endpoints into the ledger so reads can attribute bindings that
+/// produced no edge. Every record was already wire-validated in the page
+/// sequence, so a parse failure here is unreachable but still surfaced
+/// as its own classification.
+fn record_revisions(pages: &[ExportPage]) -> Result<Vec<RecordRevision>, ValidationError> {
     let mut records = Vec::new();
+    let push = |records: &mut Vec<RecordRevision>, r: &Record, link| {
+        records.push(RecordRevision {
+            source_id: r.source_id.clone(),
+            revision: r.revision.clone(),
+            revision_seq: r.revision_seq,
+            body_sha256: r.body_sha256.clone(),
+            link,
+        });
+    };
     for page in pages {
-        for r in page.entities.iter().chain(page.links.iter()) {
-            records.push(RecordRevision {
-                source_id: r.source_id.clone(),
-                revision: r.revision.clone(),
-                revision_seq: r.revision_seq,
-                body_sha256: r.body_sha256.clone(),
-            });
+        for r in &page.entities {
+            push(&mut records, r, None);
+        }
+        for r in &page.links {
+            let body = protocol::parse_record(r, protocol::RecordKind::Link)?;
+            let (relation, from, to) = match body.data {
+                RecordData::Link { relation, from, to }
+                | RecordData::LinkTombstone {
+                    relation, from, to, ..
+                } => (relation, from, to),
+                _ => return Err(ValidationError::InvalidField),
+            };
+            push(
+                &mut records,
+                r,
+                Some(RecordLink {
+                    relation: serde_json::to_value(relation)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| format!("{relation:?}")),
+                    from_source_id: from.source_id,
+                    from_revision: from.revision,
+                    to_source_id: to.source_id,
+                    to_revision: to.revision,
+                }),
+            );
         }
     }
-    records
+    Ok(records)
 }
 
 /// Normalize failure → exit class. Endpoint and consistency errors are

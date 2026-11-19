@@ -111,7 +111,6 @@ fn unimplemented_subcommand_is_not_silently_accepted() {
     for args in [
         &["sync"][..],
         &["recall"][..],
-        &["history"][..],
         &["explain"][..],
         &["status"][..],
     ] {

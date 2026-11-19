@@ -1,0 +1,532 @@
+//! R3 `history` — repair attempts for a finding with bound and
+//! declared-unbound verifications, answered from the committed index.
+//! Drives the real path: fixture `EvidenceSource` → sync → read-only
+//! `GraphStore` → `query::history`, plus the `rui history` CLI.
+
+use rui::graph::GraphStore;
+use rui::home::Home;
+use rui::limits::Limits;
+use rui::model::{CoverageCode, CoverageScope};
+use rui::query::{self, HistoryQuery};
+use rui::source::{EvidenceSource, FixtureSource};
+use rui::sync;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
+}
+
+fn doc(rel: &str) -> Vec<u8> {
+    fs::read(fixture_dir().join(rel)).unwrap()
+}
+
+/// The self-contained retrieval snapshot: two ordered attempts on
+/// `rule-ledger-flaky` (failed then passed, each bound to a verification)
+/// and one attempt on `rule-ledger-order` whose declared verification
+/// binding commits unbound coverage.
+fn retrieval_source() -> FixtureSource {
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("retrieval/export.json"));
+    source
+}
+
+fn populated_source() -> FixtureSource {
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(doc("populated/export-page-02.json"));
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    source
+}
+
+fn init_home() -> (tempfile::TempDir, Home) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::resolve(Some(dir.path().join("rui-home")), None, None, None).unwrap();
+    home.init().unwrap();
+    (dir, home)
+}
+
+fn synced_home(source: &mut dyn EvidenceSource) -> (tempfile::TempDir, Home) {
+    let (dir, home) = init_home();
+    sync::sync(&home, source, &Limits::default()).unwrap();
+    (dir, home)
+}
+
+/// Open the index the way `rui history` does: read-only, never writing.
+fn reader(home: &Home) -> GraphStore {
+    GraphStore::open_read_only(&home.path().join("graph")).unwrap()
+}
+
+fn report(home: &Home, finding: &str) -> query::HistoryReport {
+    query::history(
+        &reader(home),
+        &HistoryQuery {
+            finding,
+            limit: query::DEFAULT_BUNDLES,
+        },
+    )
+    .unwrap()
+}
+
+fn attempt_id(bundle: &Value) -> &str {
+    bundle["attempt"]["provenance"]["identity"]["source_id"]
+        .as_str()
+        .unwrap()
+}
+
+fn verification_id(entry: &Value) -> &str {
+    entry["verification"]["provenance"]["identity"]["source_id"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn two_ordered_attempts_with_bound_verifications_answer() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let report = report(&home, "rule-ledger-flaky");
+
+    assert_eq!(report.last_sync.as_deref(), Some("checkpoint-retrieval"));
+    assert_eq!(report.bundles.len(), 2, "{:?}", report.missing_conditions);
+    // Ordered attempts: failed first (seq 1), passed later (seq 2).
+    assert_eq!(attempt_id(&report.bundles[0]), "repair-x1");
+    assert_eq!(attempt_id(&report.bundles[1]), "repair-x2");
+    assert_eq!(
+        report.bundles[0]["attempt"]["data"]["Remediation"]["status"]
+            .as_str()
+            .unwrap(),
+        "Failed"
+    );
+    assert_eq!(
+        report.bundles[1]["attempt"]["data"]["Remediation"]["status"]
+            .as_str()
+            .unwrap(),
+        "Passed"
+    );
+    // Each attempt reports its own bound verification — bound ≠ passed:
+    // check-x1 failed, check-x2 passed, both confirmed against the
+    // attempt's result head.
+    for (bundle, check, state) in [
+        (&report.bundles[0], "check-x1", "Failed"),
+        (&report.bundles[1], "check-x2", "Passed"),
+    ] {
+        let verifs = bundle["verifications"].as_array().unwrap();
+        assert_eq!(verifs.len(), 1);
+        assert_eq!(verifs[0]["binding"].as_str().unwrap(), "bound");
+        assert_eq!(verification_id(&verifs[0]), check);
+        assert_eq!(
+            verifs[0]["verification"]["data"]["Verification"]["status"]
+                .as_str()
+                .unwrap(),
+            state
+        );
+        assert!(verifs[0]["edge"].is_object());
+    }
+    // No missing facts for this finding → complete answer.
+    assert!(
+        report.missing_conditions.is_empty(),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert_eq!(
+        report.status,
+        rui::output::AnswerStatus::Answered,
+        "{:?}",
+        report.missing_conditions
+    );
+    assert!(report.rows_inspected > 0);
+    assert!(!report.truncated);
+    // The retention-expired artifact surfaces as a warning, not a gap in
+    // the answer's facts.
+    assert!(
+        report.warnings.iter().any(|w| w.contains("observations")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn unbound_verification_is_reported_never_inferred() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let report = report(&home, "rule-ledger-order");
+
+    assert_eq!(report.bundles.len(), 1);
+    let bundle = &report.bundles[0];
+    assert_eq!(attempt_id(bundle), "repair-y1");
+    let verifs = bundle["verifications"].as_array().unwrap();
+    assert_eq!(verifs.len(), 1);
+    let entry = &verifs[0];
+    // Declared but unbound: the link record is the evidence, the coverage
+    // reason is reported, and no VALIDATES edge is invented.
+    assert_eq!(entry["binding"].as_str().unwrap(), "unbound");
+    assert_eq!(verification_id(entry), "check-y1");
+    assert_eq!(
+        entry["link"]["source_id"].as_str().unwrap(),
+        "binding-check-y1"
+    );
+    assert_eq!(
+        entry["link"]["relation"].as_str().unwrap(),
+        "verification_tests_repair"
+    );
+    assert_eq!(
+        entry["link"]["to"]["source_id"].as_str().unwrap(),
+        "repair-y1"
+    );
+    assert!(!entry["reason"].as_str().unwrap().is_empty());
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("check-y1") && m.contains("unbound")),
+        "{:?}",
+        report.missing_conditions
+    );
+    // The coverage row that withheld the edge is itself visible.
+    assert!(report.coverage.iter().any(|c| {
+        matches!(c.code, CoverageCode::UnconfirmedHeadBinding)
+            && matches!(
+                &c.scope,
+                CoverageScope::Revision { source_id, .. }
+                    if source_id.as_str() == "binding-check-y1"
+            )
+    }));
+}
+
+#[test]
+fn absent_finding_with_coverage_is_abstained_not_unanswerable() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let report = report(&home, "rule-never-seen");
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Abstained);
+    assert!(report.bundles.is_empty());
+    // Coverage rows exist (unbound binding + expired artifact), so the
+    // answer cannot claim the finding does not exist in the source.
+    assert!(!report.missing_conditions.is_empty());
+}
+
+#[test]
+fn never_synced_home_is_unanswerable() {
+    let (_dir, home) = init_home();
+    let report = query::no_index_report();
+    assert_eq!(report.status, rui::output::AnswerStatus::Unanswerable);
+    assert!(report.last_sync.is_none());
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("no sync"))
+    );
+    drop(report);
+    // And the graph dir is still empty — nothing was opened or written.
+    assert!(
+        home.path()
+            .join("graph")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn populated_finding_reports_history_gap_as_incomplete() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    let report = report(&home, "rule-ledger-dup");
+
+    // repair-b is bound and verified, but the retained-history boundary
+    // means earlier attempts may never have reached us — never claimed
+    // complete.
+    assert_eq!(report.bundles.len(), 1, "{:?}", report.missing_conditions);
+    assert_eq!(attempt_id(&report.bundles[0]), "repair-b");
+    assert_eq!(
+        report.bundles[0]["verifications"][0]["binding"]
+            .as_str()
+            .unwrap(),
+        "bound"
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("retained history")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn tombstoned_finding_is_absent_from_current_reads() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // finding-b r2 is an entity tombstone: the current revision retracts
+    // the record, so the finding is absent from the index the answer
+    // reads — abstained (coverage exists), never unanswerable.
+    let report = report(&home, "rule-ledger-gap");
+    assert_eq!(report.status, rui::output::AnswerStatus::Abstained);
+    assert!(report.bundles.is_empty());
+}
+
+#[test]
+fn delta_bound_attempt_without_verification_is_incomplete() {
+    // Syncing populated + its delta binds repair-c to finding-a through
+    // the delta link (the endpoint resolves in retained history). The
+    // attempt carries no verification evidence → incomplete.
+    let mut source = populated_source();
+    let (_dir, home) = synced_home(&mut source);
+    // The populated sync stops at its checkpoint; a second sync resumes
+    // and consumes the delta export.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
+    sync::sync(&home, &mut delta, &Limits::default()).unwrap();
+    let report = report(&home, "rule-ledger-dup");
+
+    assert_eq!(report.bundles.len(), 2, "{:?}", report.missing_conditions);
+    assert_eq!(attempt_id(&report.bundles[0]), "repair-b");
+    assert_eq!(attempt_id(&report.bundles[1]), "repair-c");
+    assert!(
+        report.bundles[1]["verifications"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("no recorded verification")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn limit_truncates_bundles_and_downgrades() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let report = query::history(
+        &reader(&home),
+        &HistoryQuery {
+            finding: "rule-ledger-flaky",
+            limit: 1,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.bundles.len(), 1);
+    assert_eq!(attempt_id(&report.bundles[0]), "repair-x1");
+    assert!(report.truncated);
+    assert_eq!(report.dropped_bundles, 1);
+    // Truncation claims no completeness.
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn read_only_open_coexists_with_a_relate_writer() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    // relate's ReadOnly mode loads the committed snapshot+WAL beside a
+    // writable owner in the same process — the property `history` relies
+    // on below the home-lock layer.
+    let _writer = GraphStore::open(&home.path().join("graph")).unwrap();
+    let report = report(&home, "rule-ledger-flaky");
+    assert_eq!(report.bundles.len(), 2);
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+}
+
+#[test]
+fn cli_history_during_exclusive_lock_is_busy() {
+    let (_dir, home) = registered_and_synced();
+    // The lock table gives read commands the shared mode: while a sync
+    // holds the exclusive lock, `history` is `busy` (exit 4), not a
+    // stale read.
+    let mut lock = rui::lock::HomeLock::open(&home.lock_path()).unwrap();
+    let _guard = lock.acquire(rui::lock::LockMode::Exclusive).unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "history",
+            "--source",
+            "taisan-fixture",
+            "--finding",
+            "rule-ledger-flaky",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn history_writes_nothing() {
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let snapshot = |home: &Home| -> Vec<String> {
+        let mut all = Vec::new();
+        for sub in ["graph", "staging", "receipts", "objects"] {
+            let mut names: Vec<String> = fs::read_dir(home.path().join(sub))
+                .unwrap()
+                .map(|e| format!("{sub}/{}", e.unwrap().file_name().to_string_lossy()))
+                .collect();
+            names.sort();
+            all.extend(names);
+        }
+        all
+    };
+    let before = snapshot(&home);
+    let _ = report(&home, "rule-ledger-flaky");
+    assert_eq!(before, snapshot(&home));
+}
+
+// ---- `rui history` CLI ------------------------------------------------
+
+fn rui_home(home: &Path, args: &[&str]) -> std::process::Output {
+    let home_flag = home.to_str().expect("home path is UTF-8");
+    let mut full_args = vec!["--home", home_flag];
+    full_args.extend_from_slice(args);
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rui"));
+    cmd.args(&full_args).env_clear();
+    cmd.output().expect("failed to run rui binary")
+}
+
+fn envelope(output: &std::process::Output) -> Value {
+    serde_json::from_slice(&output.stdout).expect("stdout is one JSON document")
+}
+
+/// Register the fixture source in the home's config so `history` can
+/// scope to it, then sync through the library (the sync CLI is #22).
+fn registered_and_synced() -> (tempfile::TempDir, Home) {
+    let (dir, home) = init_home();
+    let source_cfg = dir.path().join("source.toml");
+    fs::write(&source_cfg, "[source]\n").unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            "/bin/true",
+            "--config",
+            source_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    sync::sync(&home, &mut retrieval_source(), &Limits::default()).unwrap();
+    (dir, home)
+}
+
+#[test]
+fn cli_history_reports_bundles() {
+    let (_dir, home) = registered_and_synced();
+    let out = rui_home(
+        home.path(),
+        &[
+            "history",
+            "--source",
+            "taisan-fixture",
+            "--finding",
+            "rule-ledger-flaky",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = envelope(&out);
+    assert_eq!(env["schema_version"], "rui-output/1");
+    assert_eq!(env["query"]["command"], "history");
+    assert_eq!(env["query"]["finding"], "rule-ledger-flaky");
+    assert_eq!(env["source"], "taisan-fixture");
+    assert_eq!(env["last_sync"], "checkpoint-retrieval");
+    assert_eq!(env["answer"]["status"], "answered");
+    assert_eq!(env["bundles"].as_array().unwrap().len(), 2);
+    assert_eq!(env["truncated"], false);
+    assert!(env["rows_inspected"].as_u64().unwrap() > 0);
+    assert!(env["latency"].as_u64().is_some());
+}
+
+#[test]
+fn cli_history_never_synced_is_unanswerable() {
+    let (_dir, home) = init_home();
+    let source_cfg = _dir.path().join("source.toml");
+    fs::write(&source_cfg, "[source]\n").unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            "/bin/true",
+            "--config",
+            source_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let out = rui_home(
+        home.path(),
+        &[
+            "history",
+            "--source",
+            "taisan-fixture",
+            "--finding",
+            "rule-ledger-flaky",
+        ],
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["answer"]["status"], "unanswerable");
+    assert!(env["bundles"].as_array().unwrap().is_empty());
+    assert_eq!(env["last_sync"], Value::Null);
+}
+
+#[test]
+fn cli_history_usage_errors() {
+    let (_dir, home) = registered_and_synced();
+    let run = |args: &[&str]| {
+        let out = rui_home(home.path(), args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    };
+    run(&["history", "--finding", "rule-ledger-flaky"]); // missing --source
+    run(&["history", "--source", "taisan-fixture"]); // missing --finding
+    run(&[
+        "history",
+        "--source",
+        "other-source",
+        "--finding",
+        "rule-ledger-flaky",
+    ]); // unregistered source id
+    for bad in ["0", "21", "abc", "-1"] {
+        run(&[
+            "history",
+            "--source",
+            "taisan-fixture",
+            "--finding",
+            "rule-ledger-flaky",
+            "--limit",
+            bad,
+        ]);
+    }
+    run(&["history", "extra", "--source", "x", "--finding", "y"]);
+}
