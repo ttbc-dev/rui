@@ -212,11 +212,14 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
 /// Validates a complete page sequence: every page against the shared
 /// request, identical snapshot pinning across pages, the checkpoint on the
 /// final page only, no revision repeated across pages, repeated artifact
-/// descriptors identical, no revision gap declaring an emitted record
-/// missing, and — for a full export — every link endpoint resolving to a
-/// record in the sequence or to a declared revision gap. Endpoints that
-/// may resolve in the retained history preceding a delta checkpoint are
-/// unknowable from the wire; consumer sync owns that check.
+/// descriptors identical, and — for a full export — every link endpoint
+/// resolving to a record in the sequence or to a declared revision gap.
+/// Endpoints that may resolve in the retained history preceding a delta
+/// checkpoint are unknowable from the wire; consumer sync owns that
+/// check. A revision gap declares missing evidence *of a class* (body,
+/// intent, relation, ...), not a missing record: the frozen producer
+/// contract requires e.g. a `body` gap for a finding whose `body` is
+/// null, so a gap may legitimately name a delivered record.
 pub fn validate_page_sequence(
     request: &ExportRequest,
     pages: &[ExportPage],
@@ -302,9 +305,6 @@ pub fn validate_page_sequence(
                 ArtifactIdentityMismatch,
             )?;
         }
-    }
-    for gapped in &revision_gaps {
-        require(!revisions.contains_key(gapped), InvalidField)?;
     }
     if first.after_seq.is_none() {
         for endpoint in &endpoints {
@@ -623,6 +623,7 @@ impl<T> QueryEnvelope<T> {
         &self,
         kind: CommandKind,
         watermark: Option<u64>,
+        provenance_required: bool,
     ) -> Result<(), ValidationError> {
         let identity = |c: &QueryCommand| {
             c.kind == kind
@@ -645,9 +646,10 @@ impl<T> QueryEnvelope<T> {
                 self.result.is_some()
                     && self.reason.is_none()
                     && self.command.as_ref().is_some_and(identity)
-                    && self.as_of.is_some()
-                    && watermark.is_none_or(|w| self.as_of == Some(w))
-                    && self.sources.is_some(),
+                    && (!provenance_required
+                        || (self.as_of.is_some()
+                            && watermark.is_none_or(|w| self.as_of == Some(w))
+                            && self.sources.is_some())),
                 InvalidField,
             ),
             QueryStatus::Error => require(
@@ -669,12 +671,16 @@ impl QueryEnvelope<ExportPage> {
         self.validate_query(
             CommandKind::EvidenceExport,
             self.result.as_ref().map(|p| p.snapshot_seq),
+            true,
         )
     }
 }
 impl QueryEnvelope<ArtifactResult> {
     pub fn validate_artifact_receipt(&self) -> Result<(), ValidationError> {
-        self.validate_query(CommandKind::EvidenceArtifact, None)?;
+        // Artifact receipts and errors omit `as_of`/`sources` per the
+        // frozen contract — presence stays tolerated (additive fields
+        // are permitted) but is never required here.
+        self.validate_query(CommandKind::EvidenceArtifact, None, false)?;
         if let Some(result) = &self.result {
             validate_descriptor(&result.descriptor)?;
             require(
