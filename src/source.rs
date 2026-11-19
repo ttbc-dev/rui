@@ -51,6 +51,12 @@ pub enum SourceError {
     Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
+    /// A local filesystem fault in the adapter's own scratch/capture
+    /// handling — never a source fault (exit 4, not 3).
+    Local(String),
+    /// Captured output exceeded the configured bound — a bound
+    /// violation (class 2), reported before any parse attempt.
+    Bound(String),
     /// The per-call deadline was exceeded.
     Timeout(String),
 }
@@ -69,6 +75,8 @@ impl SourceError {
             Self::Protocol(reason) => classify_reason(reason),
             Self::Invalid(error) => classify_validation(error),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
+            Self::Local(msg) => RuiError::store(msg.clone()),
+            Self::Bound(msg) => RuiError::schema(msg.clone()),
             Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
         }
     }
@@ -354,6 +362,10 @@ impl EvidenceSource for FixtureSource {
 pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
+    /// Cap on each capture file, enforced while the child runs and
+    /// again before the stdout bytes are read into memory — the
+    /// `export_json_bytes` bound applied per call.
+    max_capture_bytes: u64,
     /// Base counter for per-call scratch dir names; collisions are
     /// resolved by `CallDir::create` retrying with a bumped suffix.
     temp_counter: u64,
@@ -363,7 +375,6 @@ pub struct ProcessSource {
 /// store verbatim as receipts.
 struct CallOutput {
     stdout: Vec<u8>,
-    stderr_tail: String,
     exit_ok: bool,
 }
 
@@ -404,14 +415,14 @@ impl CallDir {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
-                    return Err(SourceError::Unavailable(format!(
+                    return Err(SourceError::Local(format!(
                         "create source call dir {}: {e}",
                         path.display()
                     )));
                 }
             }
         }
-        Err(SourceError::Unavailable(
+        Err(SourceError::Local(
             "could not allocate a unique source call dir".to_string(),
         ))
     }
@@ -425,27 +436,39 @@ impl Drop for CallDir {
     }
 }
 
-/// Byte-safe tail of `s`: at most `max` bytes ending on a char
-/// boundary — `String` slicing panics mid-codepoint.
-fn tail_chars(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
+/// Bound check on the capture files: a child still running gets
+/// killed when either stream exceeds the cap; a metadata failure is
+/// ignored here because the post-exit read surfaces real IO errors.
+fn check_capture_bound(
+    stdout_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+    max: u64,
+) -> Result<(), SourceError> {
+    for (path, name) in [(stdout_path, "stdout"), (stderr_path, "stderr")] {
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > max {
+            return Err(SourceError::Bound(format!(
+                "source call {name} exceeded {max} bytes"
+            )));
+        }
     }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
+    Ok(())
 }
 
 impl ProcessSource {
     /// `bin` and `config` come from the registered [`SourceConfig`];
     /// each call's deadline is the `timeout` the trait passes
-    /// (`source_call_timeout`, RM-2).
-    pub fn new(bin: impl Into<std::ffi::OsString>, config: impl Into<std::ffi::OsString>) -> Self {
+    /// (`source_call_timeout`, RM-2) and `max_capture_bytes` bounds
+    /// each captured stream before its bytes are decoded.
+    pub fn new(
+        bin: impl Into<std::ffi::OsString>,
+        config: impl Into<std::ffi::OsString>,
+        max_capture_bytes: u64,
+    ) -> Self {
         Self {
             bin: bin.into(),
             config: config.into(),
+            max_capture_bytes,
             temp_counter: 0,
         }
     }
@@ -464,9 +487,9 @@ impl ProcessSource {
         // create_new: inside our own dir this can only fail on a real
         // IO problem, but staying exclusive keeps the invariant local.
         let stdout_file = std::fs::File::create_new(&stdout_path)
-            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
+            .map_err(|e| SourceError::Local(format!("prepare source call capture: {e}")))?;
         let stderr_file = std::fs::File::create_new(&stderr_path)
-            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
+            .map_err(|e| SourceError::Local(format!("prepare source call capture: {e}")))?;
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
             .arg(&self.config)
@@ -479,11 +502,20 @@ impl ProcessSource {
                 SourceError::Unavailable(format!("spawn {}: {e}", self.bin.to_string_lossy()))
             })?;
 
-        let deadline = std::time::Instant::now() + timeout;
+        // A deadline so large it overflows `Instant` means "no
+        // effective deadline" — never a panic on a config value.
+        let deadline = std::time::Instant::now().checked_add(timeout);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
+                Ok(None) if deadline.is_none_or(|d| std::time::Instant::now() < d) => {
+                    if let Err(e) =
+                        check_capture_bound(&stdout_path, &stderr_path, self.max_capture_bytes)
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Ok(None) => {
@@ -504,18 +536,18 @@ impl ProcessSource {
             }
         };
 
+        // The child may have flushed past the bound between the last
+        // poll and exit — re-check before paying the read.
+        check_capture_bound(&stdout_path, &stderr_path, self.max_capture_bytes)?;
         // A failed stdout read is a local IO fault, not "empty
         // output" — propagate it instead of decoding silence into a
-        // wrong class. stderr is diagnostic-only: keep it best-effort
-        // so its read failure can't discard a decodable envelope.
+        // wrong class. stderr is producer-controlled text: it stays in
+        // the scratch dir and never enters rui's diagnostics, which the
+        // contract forbids from carrying host paths or credentials.
         let stdout = std::fs::read(&stdout_path)
-            .map_err(|e| SourceError::Unavailable(format!("read captured stdout: {e}")))?;
-        let stderr = std::fs::read(&stderr_path).unwrap_or_default();
-        let stderr_lossy = String::from_utf8_lossy(&stderr);
-        let stderr_tail = tail_chars(stderr_lossy.trim(), 512).to_string();
+            .map_err(|e| SourceError::Local(format!("read captured stdout: {e}")))?;
         Ok(CallOutput {
             stdout,
-            stderr_tail,
             exit_ok: status.success(),
         })
     }
@@ -533,8 +565,7 @@ impl ProcessSource {
         match decode(&out.stdout) {
             Ok(d) => Ok(d),
             Err(e) if !out.exit_ok => Err(SourceError::Unavailable(format!(
-                "source exited with undecodable output ({e}): {}",
-                out.stderr_tail
+                "source exited with undecodable output ({e})"
             ))),
             Err(e) => Err(SourceError::Invalid(e)),
         }
@@ -649,19 +680,6 @@ mod tests {
 
     fn fixture_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
-    }
-
-    #[test]
-    fn tail_chars_never_splits_a_codepoint() {
-        // 600 bytes of multibyte text — a byte-level slice would panic.
-        let s = "あ".repeat(200); // 3 bytes each
-        let tail = tail_chars(&s, 512);
-        assert!(tail.len() <= 512);
-        assert!(s.is_char_boundary(s.len() - tail.len()));
-        assert!(tail.ends_with('あ'));
-
-        assert_eq!(tail_chars("short", 512), "short");
-        assert_eq!(tail_chars("", 512), "");
     }
 
     fn doc(rel: &str) -> Vec<u8> {

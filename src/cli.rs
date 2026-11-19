@@ -781,7 +781,11 @@ fn sync_command(
 
     query.insert("command".to_string(), "sync".into());
 
-    let mut process = source::ProcessSource::new(registered.bin.clone(), registered.config.clone());
+    let mut process = source::ProcessSource::new(
+        registered.bin.clone(),
+        registered.config.clone(),
+        config.limits.export_json_bytes,
+    );
     let report = sync::sync(home, &mut process, &config.limits)?;
 
     let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);
