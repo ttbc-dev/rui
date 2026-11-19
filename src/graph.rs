@@ -633,6 +633,12 @@ impl GraphStore {
     /// explains through the edges it produced). Selected by the same
     /// latest-ledger-revision rule as [`Self::asserted_edges`], so
     /// tombstoned and superseded edges are excluded.
+    ///
+    /// The returned row count covers every row this call read — the
+    /// link-ledger pass plus all edge rows the endpoint predicate
+    /// scanned. That differs from [`Self::asserted_edges`], whose count
+    /// covers only the ledger pass and leaves kept-edge accounting to
+    /// its callers.
     pub fn incident_edges(&self, source_id: &str) -> Result<(Vec<Edge>, u64), RuiError> {
         let mut conn = self.connect()?;
         let (latest, scanned) = latest_link_seqs(&mut conn)?;

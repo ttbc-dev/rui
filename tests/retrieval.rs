@@ -1144,6 +1144,22 @@ fn explain_reports_typed_record_edges_and_resolvable_artifact() {
         "{kinds:?}"
     );
     assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+    // The fixture's history-boundary gap does not threaten the present
+    // record — it surfaces as a warning, never a missing condition.
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("history before seq")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        !report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("history before seq"))
+    );
 }
 
 #[test]
@@ -1287,7 +1303,7 @@ fn explain_scan_cap_truncates_endpoint_resolution() {
 
     // Cap two rows short of the full scan: the edge loop resolves
     // every edge but the last before the budget check breaks it.
-    let report = run(full.rows_inspected - 2);
+    let report = run(full.rows_inspected.saturating_sub(2));
     assert!(report.truncated);
     assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
     assert_eq!(
@@ -1306,7 +1322,8 @@ fn explain_scan_cap_truncates_endpoint_resolution() {
 fn explain_unresolvable_artifact_is_distinguished() {
     let (_dir, home) = synced_home(&mut populated_source());
     // Replace the cited object file with a directory — the read fails
-    // for a reason other than absence.
+    // for a reason other than absence (ErrorKind is platform-specific,
+    // e.g. IsADirectory, but never NotFound → unresolvable).
     let cited = rui::protocol::sha256(
         &fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
     );
