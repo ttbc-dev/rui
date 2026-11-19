@@ -1,4 +1,5 @@
 use rui::protocol::*;
+use rui::source::SourceError;
 use serde_json::{Value, json};
 
 fn request() -> ExportRequest {
@@ -767,6 +768,46 @@ fn page_rejects_non_digest_repeated_descriptor_divergence_as_schema() {
 }
 
 #[test]
+fn page_rejects_repeated_descriptor_with_differing_identity_as_schema() {
+    let mut p = page();
+    p.artifacts.push(descriptor());
+    let mut changed = descriptor();
+    changed.identity.revision = "rev-2".into();
+    changed.identity.revision_seq = 2;
+    changed.sha256 = sha256(b"other");
+    p.artifacts.push(changed);
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::InvalidField)
+    );
+    assert_eq!(
+        SourceError::Invalid(ValidationError::InvalidField)
+            .to_rui_error()
+            .exit_code(),
+        2
+    );
+}
+
+#[test]
+fn page_rejects_repeated_descriptor_with_malformed_digest_as_schema() {
+    let mut p = page();
+    p.artifacts.push(descriptor());
+    let mut changed = descriptor();
+    changed.sha256 = "zz".repeat(32);
+    p.artifacts.push(changed);
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::InvalidField)
+    );
+    assert_eq!(
+        SourceError::Invalid(ValidationError::InvalidField)
+            .to_rui_error()
+            .exit_code(),
+        2
+    );
+}
+
+#[test]
 fn page_rejects_duplicate_revision_in_one_page() {
     let mut p = page();
     p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
@@ -1385,6 +1426,26 @@ fn sequence_rejects_repeated_descriptor_digest_conflict() {
     assert_eq!(
         validate_page_sequence(&request(), &pages),
         Err(ValidationError::ArtifactDigest)
+    );
+    assert_eq!(
+        SourceError::Invalid(ValidationError::ArtifactDigest)
+            .to_rui_error()
+            .exit_code(),
+        5
+    );
+}
+
+#[test]
+fn sequence_rejects_repeated_descriptor_with_differing_identity_as_schema() {
+    let mut pages = pinned_fixture_pages();
+    let repeated = pages[2].artifacts[1].clone();
+    pages[1].artifacts = vec![repeated];
+    pages[2].artifacts[1].identity.revision = "rev-2".into();
+    pages[2].artifacts[1].identity.revision_seq = 2;
+    pages[2].artifacts[1].sha256 = sha256(b"other");
+    assert_eq!(
+        validate_page_sequence(&request(), &pages),
+        Err(ValidationError::InvalidField)
     );
 }
 
