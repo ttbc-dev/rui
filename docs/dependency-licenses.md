@@ -1,6 +1,6 @@
 # Dependency licenses
 
-Licenses of direct dependencies, recorded per project plan §5 ("commit
+Licenses of direct dependencies, recorded per project plan §7 ("commit
 Cargo.lock and record dependency licenses"). Versions are pinned by
 `Cargo.lock`; this table is refreshed when dependencies change.
 

@@ -24,6 +24,17 @@ pub struct StoredIndex {
     pub non_nodes: BTreeSet<(String, String)>,
 }
 
+impl StoredIndex {
+    /// `true` when the store's ledger already holds `(source_id,
+    /// revision)`. `nodes` and `non_nodes` partition the stored ledger
+    /// rows, so their union is exactly the stored ledger keys —
+    /// redelivering one of them upserts a row that is already there.
+    pub fn contains_record(&self, source_id: &str, revision: &str) -> bool {
+        let key = (source_id.to_string(), revision.to_string());
+        self.nodes.contains_key(&key) || self.non_nodes.contains(&key)
+    }
+}
+
 /// A verified export batch plus the time it was fetched (`envelope.as_of`).
 pub struct WireBatch<'a> {
     pub pages: &'a [ExportPage],
@@ -511,6 +522,59 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 code,
                 scope,
                 reason: gap.reason.clone(),
+            });
+        }
+    }
+
+    // Descriptor-declared absences commit as Artifact coverage even when
+    // the page carries no matching Artifact gap (source-contract.md:105,
+    // RM-9): the descriptor names an artifact the source will not supply.
+    // Only a declaration becomes coverage — an `available` descriptor's
+    // fetch failure stays a Class A error in P3, and an artifact with
+    // neither descriptor nor gap stays unknown. A declared Artifact gap
+    // for the same `(artifact_id, sha256)` already carries the fact, so no
+    // second competing row is synthesized. Wire validation requires
+    // repeated descriptors to be identical, so the identity pair is the
+    // dedupe key.
+    let declared_artifacts: BTreeSet<(&str, &str)> = batch
+        .pages
+        .iter()
+        .flat_map(|page| page.gaps.iter())
+        .filter_map(|gap| match &gap.scope {
+            protocol::GapScope::Artifact {
+                artifact_id,
+                sha256,
+            } => Some((artifact_id.as_str(), sha256.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut seen_descriptors: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for page in batch.pages {
+        for descriptor in &page.artifacts {
+            let availability = match descriptor.availability {
+                protocol::Availability::Available => continue,
+                protocol::Availability::Unavailable => {
+                    (CoverageCode::SourceUnavailable, "unavailable")
+                }
+                protocol::Availability::RetentionExpired => {
+                    (CoverageCode::RetentionExpired, "retention_expired")
+                }
+            };
+            let identity = (descriptor.artifact_id.as_str(), descriptor.sha256.as_str());
+            if !seen_descriptors.insert(identity) || declared_artifacts.contains(&identity) {
+                continue;
+            }
+            coverage.push(Coverage {
+                class: EvidenceClass::Artifact,
+                code: availability.0,
+                scope: CoverageScope::Artifact {
+                    artifact_id: descriptor.artifact_id.clone(),
+                    sha256: Digest(descriptor.sha256.clone()),
+                },
+                reason: format!(
+                    "artifact {} declared {} by the source",
+                    descriptor.artifact_id, availability.1
+                ),
             });
         }
     }
@@ -1495,7 +1559,7 @@ use crate::graph::{CommitInput, GraphStore, RecordLink, RecordRevision, SourceSt
 use crate::home::Home;
 use crate::limits::{ARTIFACT_MAX_BYTES, Limits};
 use crate::lock::{HomeLock, LockMode};
-use crate::objects::store_artifact;
+use crate::objects::{object_verified, store_artifact};
 use crate::output::RuiError;
 use crate::protocol::{ArtifactRequest, ErrorCode, ExportRequest, ProtocolVersion};
 use crate::source::{EvidenceSource, SourceError, classify_validation};
@@ -1527,10 +1591,11 @@ pub struct SyncReport {
     pub nodes: u64,
     pub edges: u64,
     pub coverage: u64,
-    /// `true` when the export delivered nothing the store does not
-    /// already hold — no record revisions and no new coverage rows.
-    /// The idempotent re-sync case (RM-21): a delta re-declaring an
-    /// identical gap merges idempotently and still reports unchanged.
+    /// `true` when the sync publishes nothing the store does not
+    /// already hold — every delivered record revision, node, edge and
+    /// coverage row was already committed and no artifact bytes were
+    /// fetched. The idempotent re-sync case (RM-21): re-delivering
+    /// held content merges idempotently and still reports unchanged.
     pub unchanged: bool,
 }
 
@@ -1595,9 +1660,11 @@ fn sync_inner(
     crash_at: Option<CrashPoint>,
 ) -> Result<SyncReport, RuiError> {
     // The 180 s sync deadline bounds the wall-clock of the whole call
-    // (RM-13), lock and staging included. Per-call source timeouts are
-    // the adapter's job — it owns the transport and reports
-    // `SourceError::Timeout`; the engine can only check between calls.
+    // (RM-13), lock and staging included. The separate per-call source
+    // budget (`source_call_timeout`, RM-2) is handed to every adapter
+    // call below; the adapter owns the transport and reports
+    // `SourceError::Timeout`. The engine can only check the sync
+    // deadline between calls — never conflate the two classes.
     let started = Instant::now();
     // P0: validate the home, then take the exclusive writer lock (RM-1).
     home.validate()?;
@@ -1616,14 +1683,15 @@ fn sync_inner(
         return Err(e);
     }
 
-    // The merged s0 spec discards staging on failure as well as success —
-    // a later P1 sweep is the fallback if removal itself fails. (Issue
-    // #16's preserve-on-failure criterion diverges from the spec and is
-    // flagged for a human decision on its PR.)
+    // Failure paths keep their staging for diagnosis (issue #16 AC):
+    // the dir is unsearched scratch, and the next sync's P1 sweep
+    // reclaims it like a crash orphan — the same bound either way.
     let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at, started);
-    // Cleanup failure is non-fatal: an orphaned dir is reclaimed by the
-    // next sync's P1 sweep, so the report/error stands.
-    let _ = staging.cleanup();
+    if result.is_ok() {
+        // Cleanup failure is non-fatal: an orphaned dir is reclaimed by
+        // the next sync's P1 sweep, so the report stands.
+        let _ = staging.cleanup();
+    }
     result
 }
 
@@ -1680,7 +1748,7 @@ fn run_sync_body(
         {
             panic!("sync crash injection at P2 fetch #{n}");
         }
-        match source.export_page(&request) {
+        match source.export_page(&request, limits.source_call_timeout) {
             // RM-3: one transparent restart — discard the staged
             // sequence and begin a new export from the stored
             // checkpoint on the same budgets. A second expiry fails.
@@ -1786,6 +1854,12 @@ fn run_sync_body(
         if descriptor.availability != protocol::Availability::Available {
             continue;
         }
+        // Content addressing makes the write idempotent: an object
+        // already stored under this digest verifies in place and is
+        // not re-fetched (source-contract artifact contract).
+        if object_verified(&objects_root, &descriptor.sha256)? {
+            continue;
+        }
         deadline("fetch-artifacts")?;
         if let Some(CrashPoint::DuringArtifacts(n)) = crash_at
             && artifact_count as usize == n
@@ -1798,7 +1872,7 @@ fn run_sync_body(
             sha256: descriptor.sha256.clone(),
         };
         let bytes = source
-            .fetch_artifact(&request)
+            .fetch_artifact(&request, limits.source_call_timeout)
             .map_err(|e| e.to_rui_error())?;
         if bytes.len() as u64 > ARTIFACT_MAX_BYTES {
             return Err(RuiError::schema(format!(
@@ -1828,12 +1902,6 @@ fn run_sync_body(
     })
     .map_err(map_normalize_error)?;
     deadline("normalize")?;
-    // `unchanged` means the export delivered nothing the store does not
-    // already hold. A delta re-declaring an identical gap produces an
-    // identical coverage row that merges idempotently — count only
-    // genuinely new coverage, read pre-commit.
-    let stored_coverage = store.coverage()?;
-    let new_coverage = batch.coverage.iter().any(|c| !stored_coverage.contains(c));
     let records = record_revisions(&pages).map_err(|e| classify_validation(&e))?;
 
     // ---- P5: commit -------------------------------------------------------
@@ -1867,6 +1935,10 @@ fn run_sync_body(
         records: &records,
         source_state: &source_state,
     };
+    // `unchanged` means the commit publishes nothing the store does not
+    // already hold — every record revision, node, edge and coverage row
+    // was committed before, and P3 fetched no new artifact bytes.
+    let content_unchanged = store.holds_all(&input)?;
     commit_batch(&mut store, &input, crash_at)?;
     if let Some(CrashPoint::AfterCommit) = crash_at {
         panic!("sync crash injection after the P5 commit");
@@ -1886,7 +1958,7 @@ fn run_sync_body(
         nodes: batch.nodes.len() as u64,
         edges: batch.edges.len() as u64,
         coverage: batch.coverage.len() as u64,
-        unchanged: record_count == 0 && !new_coverage,
+        unchanged: content_unchanged && artifact_count == 0,
     })
 }
 

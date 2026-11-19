@@ -66,7 +66,7 @@ enum VerificationBinding {
     /// The source declared the binding but `tested_head == result_head`
     /// could not be confirmed, so no `VALIDATES` edge was written. The
     /// link record itself is the evidence; `verification` is the check
-    /// record when its current revision is still visible.
+    /// record at the revision the declaration names, when still held.
     Unbound {
         verification: Option<Node>,
         link: LinkRow,
@@ -77,12 +77,18 @@ enum VerificationBinding {
 /// One ordered repair attempt and its verification evidence.
 #[derive(Debug)]
 struct AttemptBundle {
-    /// The finding revision the binding edge resolves to — the exact
-    /// vertex the repair addressed.
+    /// The finding node this bundle reports — the revision the binding
+    /// edge resolved to for `history`; the matched current revision for
+    /// `recall` (the edge still carries the bound revision).
     finding: Node,
+    /// The attempt revision the binding edge was written against.
     attempt: Node,
     binding_edge: Edge,
     verifications: Vec<VerificationBinding>,
+    /// Whether the binding enumeration for this attempt ran to
+    /// completion. A bundle with empty `verifications` from a cut scan
+    /// is an unknown observation, not a known absence. Not serialized.
+    verifications_complete: bool,
 }
 
 /// The report for a home whose store has never committed: an empty index
@@ -123,12 +129,17 @@ pub fn history_bounded(
 
     let state = store.source_state()?;
     let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
-    let coverage = store.coverage()?;
-    inspected = inspected.saturating_add(coverage.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (coverage, coverage_inspected, coverage_truncated) = store.coverage_bounded(remaining)?;
+    inspected = inspected.saturating_add(coverage_inspected);
+    let mut scan_truncated = coverage_truncated;
 
     // ---- resolve the finding -------------------------------------------
-    let findings = store.current_nodes(NodeKind::Finding)?;
-    inspected = inspected.saturating_add(findings.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (findings, findings_inspected, findings_truncated) =
+        store.current_nodes_bounded(NodeKind::Finding, remaining)?;
+    inspected = inspected.saturating_add(findings_inspected);
+    scan_truncated |= findings_truncated;
     let matched: Vec<&Node> = findings
         .iter()
         .filter(|n| match &n.data {
@@ -138,6 +149,23 @@ pub fn history_bounded(
         .collect();
 
     if matched.is_empty() {
+        // A cut before the finding was resolved is an incomplete
+        // observation, not evidence of absence: never answer
+        // `unanswerable`/`abstained` from a partial scan.
+        if scan_truncated {
+            missing.push("scan limit reached before all findings were examined".to_string());
+            return Ok(HistoryReport {
+                status: AnswerStatus::Incomplete,
+                bundles: Vec::new(),
+                last_sync,
+                coverage,
+                missing_conditions: missing,
+                warnings,
+                truncated: true,
+                dropped_bundles: 0,
+                rows_inspected: inspected,
+            });
+        }
         let status = if last_sync.is_none() {
             missing.push("no sync has committed to this home".to_string());
             AnswerStatus::Unanswerable
@@ -183,6 +211,10 @@ pub fn history_bounded(
             query.finding,
             matched.len()
         ));
+    }
+    if scan_truncated {
+        truncated = true;
+        missing.push("scan limit reached while loading coverage and findings".to_string());
     }
 
     // ---- attempts bound to the finding ----------------------------------
@@ -294,10 +326,11 @@ fn attempt_evidence(
         .iter()
         .map(|n| n.provenance.identity.source_id.as_str())
         .collect();
-    let (addresses, ledger_rows) = store.asserted_edges(EdgeKind::Addresses)?;
-    inspected = inspected
-        .saturating_add(addresses.len() as u64)
-        .saturating_add(ledger_rows);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (addresses, addresses_inspected, addresses_truncated) =
+        store.asserted_edges_bounded(EdgeKind::Addresses, remaining)?;
+    inspected = inspected.saturating_add(addresses_inspected);
+    truncated |= addresses_truncated;
 
     // ADDRESSES edges pointing at a matched finding; asserted_edges
     // already kept only the edges of each link record's latest ledger
@@ -307,7 +340,7 @@ fn attempt_evidence(
     let mut attempt_order: Vec<String> = Vec::new();
     let mut seen_attempts: HashSet<String> = HashSet::new();
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
-    let mut bindings: HashMap<String, Vec<(Node, Edge)>> = HashMap::new();
+    let mut bindings: HashMap<String, Vec<(Node, Node, Edge)>> = HashMap::new();
     let mut findings_with_attempts: HashSet<String> = HashSet::new();
     let mut binding_edges_complete = true;
     for edge in &addresses {
@@ -332,10 +365,11 @@ fn attempt_evidence(
         let finding_sid = to.provenance.identity.source_id.as_str().to_string();
         findings_with_attempts.insert(finding_sid.clone());
         if seen_pairs.insert((attempt_sid.clone(), finding_sid)) {
-            bindings
-                .entry(attempt_sid.clone())
-                .or_default()
-                .push((to.clone(), edge.clone()));
+            bindings.entry(attempt_sid.clone()).or_default().push((
+                to.clone(),
+                from.clone(),
+                edge.clone(),
+            ));
         }
         if seen_attempts.insert(attempt_sid.clone()) {
             attempt_order.push(attempt_sid);
@@ -343,18 +377,24 @@ fn attempt_evidence(
     }
 
     // ---- verification evidence per attempt ------------------------------
-    let (validates, ledger_rows) = store.asserted_edges(EdgeKind::Validates)?;
-    let binding_links = store.link_rows(VERIFICATION_BINDING_RELATION)?;
-    inspected = inspected
-        .saturating_add(validates.len() as u64)
-        .saturating_add(ledger_rows)
-        .saturating_add(binding_links.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (validates, validates_inspected, validates_truncated) =
+        store.asserted_edges_bounded(EdgeKind::Validates, remaining)?;
+    inspected = inspected.saturating_add(validates_inspected);
+    truncated |= validates_truncated;
+    let remaining = max_rows.saturating_sub(inspected);
+    let (binding_links, links_inspected, links_truncated) =
+        store.link_rows_bounded(VERIFICATION_BINDING_RELATION, remaining)?;
+    inspected = inspected.saturating_add(links_inspected);
+    truncated |= links_truncated;
 
     // Index each VALIDATES edge by the attempt record it ends at — once.
     // A scan cut short leaves bound-link attribution incomplete, so the
     // unbound pass below must not guess from a partial index.
     let mut validates_for: HashMap<String, Vec<&Edge>> = HashMap::new();
-    let mut binding_scan_incomplete = false;
+    // A bounded read that hit its row cap leaves the index partial: the
+    // unbound pass must not guess from it.
+    let mut binding_scan_incomplete = validates_truncated || links_truncated;
     for edge in &validates {
         if inspected >= max_rows {
             truncated = true;
@@ -413,30 +453,39 @@ fn attempt_evidence(
             break;
         }
         evaluated += 1;
-        // The attempt's current revision; a retracted attempt is a
-        // tombstone and disappears from current reads.
-        let Some(attempt) = store.current_node(&sid)? else {
-            continue;
-        };
-        inspected = inspected.saturating_add(1);
+        // Snapshot of whether the binding observation was complete when
+        // this attempt's enumeration started: a cut during this attempt
+        // (or a globally truncated index) leaves the empty result
+        // unknown, while an earlier complete observation stays complete.
+        let complete_at_start = !binding_scan_incomplete;
 
         // Bound verifications: asserted VALIDATES edges ending at the
         // attempt. Edge provenance source_id is the emitting link record.
         let mut bound_link_ids: HashSet<&str> = HashSet::new();
         let mut verifications: Vec<VerificationBinding> = Vec::new();
         for edge in validates_for.get(&sid).into_iter().flatten() {
+            if inspected >= max_rows {
+                truncated = true;
+                binding_scan_incomplete = true;
+                break;
+            }
             bound_link_ids.insert(edge.provenance.identity.source_id.as_str());
             match store.node_at(&edge.from)? {
                 Some(vertex) => {
                     inspected = inspected.saturating_add(1);
-                    // Report the check's current revision; a retracted
-                    // check retracts the validation fact.
+                    // Report the check revision the edge bound; the
+                    // current read only detects a retracted record.
                     let verif_sid = vertex.provenance.identity.source_id.as_str().to_string();
+                    if inspected >= max_rows {
+                        truncated = true;
+                        binding_scan_incomplete = true;
+                        break;
+                    }
                     match store.current_node(&verif_sid)? {
-                        Some(verification) => {
+                        Some(_) => {
                             inspected = inspected.saturating_add(1);
                             verifications.push(VerificationBinding::Bound {
-                                verification,
+                                verification: vertex,
                                 edge: (*edge).clone(),
                             });
                         }
@@ -449,11 +498,6 @@ fn attempt_evidence(
                     "VALIDATES edge {} points at a verification vertex outside the index",
                     edge.id
                 )),
-            }
-            if inspected >= max_rows {
-                truncated = true;
-                binding_scan_incomplete = true;
-                break;
             }
         }
 
@@ -481,7 +525,18 @@ fn attempt_evidence(
                 if link.to_source_id != sid || bound_link_ids.contains(link.source_id.as_str()) {
                     continue;
                 }
-                let verification = store.current_node(&link.from_source_id)?;
+                if inspected >= max_rows {
+                    truncated = true;
+                    binding_scan_incomplete = true;
+                    missing.push(
+                        "scan limit reached before all verification bindings resolved".to_string(),
+                    );
+                    break;
+                }
+                // The declared binding names an exact check revision —
+                // report that revision, not whatever is current now.
+                let verification =
+                    store.node_revision(&link.from_source_id, link.from_revision.as_str())?;
                 inspected = inspected.saturating_add(1);
                 let reason = coverage_reason
                     .get(&(link.source_id.as_str(), link.revision.as_str()))
@@ -520,13 +575,16 @@ fn attempt_evidence(
         });
 
         // One bundle per (attempt, finding) pair: an attempt that
-        // addresses several matched findings surfaces under each.
-        for (finding, binding_edge) in bindings.remove(&sid).unwrap_or_default() {
+        // addresses several matched findings surfaces under each. The
+        // attempt/finding nodes are the revisions the binding edge was
+        // written against — the provenance the edge actually asserts.
+        for (finding, attempt, binding_edge) in bindings.remove(&sid).unwrap_or_default() {
             bundles.push(AttemptBundle {
                 finding,
-                attempt: attempt.clone(),
+                attempt,
                 binding_edge,
                 verifications: verifications.clone(),
+                verifications_complete: complete_at_start && !binding_scan_incomplete,
             });
         }
     }
@@ -651,9 +709,11 @@ fn evidence_notes(
         }
     }
 
-    // Attempts without any verification evidence are partial by contract.
+    // Attempts without any verification evidence are partial by contract
+    // — but only when the enumeration actually completed; a cut scan
+    // leaves the absence unknown, not known-zero.
     for b in bundles {
-        if b.verifications.is_empty() {
+        if b.verifications.is_empty() && b.verifications_complete {
             missing.push(format!(
                 "attempt {} has no recorded verification evidence",
                 b.attempt.provenance.identity.source_id
@@ -707,11 +767,16 @@ pub fn recall_bounded(
 
     let state = store.source_state()?;
     let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
-    let coverage = store.coverage()?;
-    inspected = inspected.saturating_add(coverage.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (coverage, coverage_inspected, coverage_truncated) = store.coverage_bounded(remaining)?;
+    inspected = inspected.saturating_add(coverage_inspected);
+    let mut scan_truncated = coverage_truncated;
 
-    let findings = store.current_nodes(NodeKind::Finding)?;
-    inspected = inspected.saturating_add(findings.len() as u64);
+    let remaining = max_rows.saturating_sub(inspected);
+    let (findings, findings_inspected, findings_truncated) =
+        store.current_nodes_bounded(NodeKind::Finding, remaining)?;
+    inspected = inspected.saturating_add(findings_inspected);
+    scan_truncated |= findings_truncated;
 
     // Grounding rules (INV-003): a match may rest only on committed
     // evidence asserted by observed/source_claim. model_interpretation
@@ -731,6 +796,25 @@ pub fn recall_bounded(
     // An anchor that exists only as model interpretation abstains too,
     // but it is not a "candidate match" — keep it out of that count.
     let mut anchor_interpreted = false;
+    // Current revision per finding sid: a grounding edge must bind that
+    // exact revision — an edge written against a superseded revision
+    // asserts nothing about the record as it stands.
+    let finding_revs: HashMap<&str, &str> = findings
+        .iter()
+        .map(|n| {
+            (
+                n.provenance.identity.source_id.as_str(),
+                n.provenance.identity.revision.as_str(),
+            )
+        })
+        .collect();
+    // Invariant-side candidates grounded only by model-interpretation
+    // edges — counted as exclusions only when no other edge grounds
+    // the same finding.
+    let mut mi_edge_sids: HashSet<String> = HashSet::new();
+    // The grounding edge per matched finding, surfaced on the bundle so
+    // the match claim stays traceable to its evidence.
+    let mut grounding_edges: HashMap<String, Edge> = HashMap::new();
     let match_kind = match query.target {
         RecallTarget::Invariant(_) => "invariant",
         RecallTarget::Category(_) => "category",
@@ -738,8 +822,11 @@ pub fn recall_bounded(
 
     match query.target {
         RecallTarget::Invariant(invariant_id) => {
-            let invariants = store.current_nodes(NodeKind::Invariant)?;
-            inspected = inspected.saturating_add(invariants.len() as u64);
+            let remaining = max_rows.saturating_sub(inspected);
+            let (invariants, invariants_inspected, invariants_truncated) =
+                store.current_nodes_bounded(NodeKind::Invariant, remaining)?;
+            inspected = inspected.saturating_add(invariants_inspected);
+            scan_truncated |= invariants_truncated;
             // Anchor identity is (source_id, revision): an edge written
             // against an older invariant revision is not a match for the
             // current anchor — endpoints bind the revision they saw.
@@ -779,10 +866,11 @@ pub fn recall_bounded(
                 }
                 anchor_absent = true;
             } else {
-                let (edges, ledger_rows) = store.asserted_edges(EdgeKind::Violates)?;
-                inspected = inspected
-                    .saturating_add(edges.len() as u64)
-                    .saturating_add(ledger_rows);
+                let remaining = max_rows.saturating_sub(inspected);
+                let (edges, edges_inspected, edges_truncated) =
+                    store.asserted_edges_bounded(EdgeKind::Violates, remaining)?;
+                inspected = inspected.saturating_add(edges_inspected);
+                scan_truncated |= edges_truncated;
                 for edge in &edges {
                     if inspected >= max_rows {
                         truncated = true;
@@ -806,9 +894,18 @@ pub fn recall_bounded(
                     };
                     inspected = inspected.saturating_add(1);
                     let sid = from.provenance.identity.source_id.as_str().to_string();
+                    // The edge must bind the finding's current revision:
+                    // endpoints name the revision they were written
+                    // against, and a corrected record is not the record
+                    // the edge asserted about.
+                    if finding_revs.get(sid.as_str()).copied()
+                        != Some(from.provenance.identity.revision.as_str())
+                    {
+                        continue;
+                    }
                     match grounding(&edge.provenance.assertion) {
                         AssertionKind::ModelInterpretation => {
-                            interpretation_only += 1;
+                            mi_edge_sids.insert(sid);
                             continue;
                         }
                         AssertionKind::HumanInference => {
@@ -817,7 +914,8 @@ pub fn recall_bounded(
                         _ => {}
                     }
                     if !matched_sids.contains(&sid) {
-                        matched_sids.push(sid);
+                        matched_sids.push(sid.clone());
+                        grounding_edges.entry(sid).or_insert_with(|| edge.clone());
                     }
                 }
             }
@@ -856,6 +954,13 @@ pub fn recall_bounded(
         }
     }
 
+    // Bounded reads that hit their row cap leave partial collections:
+    // matches may be missing, so the answer can never claim completeness.
+    if scan_truncated {
+        truncated = true;
+        missing.push("scan limit reached while scanning the committed index".to_string());
+    }
+
     // The monolithic scans cannot page: when they pushed the row count
     // past the exploration bound, say so rather than pretend the bound
     // held (the count itself is the honest evidence).
@@ -872,6 +977,13 @@ pub fn recall_bounded(
     // interpretation-grounded. Iterate `findings` (deterministically
     // sid-sorted), not the match order.
     let matched_set: HashSet<&str> = matched_sids.iter().map(String::as_str).collect();
+    // A finding reached only through model-interpretation edges is an
+    // exclusion; one also grounded by an observed/inferred edge is a
+    // match — the interpretation edge does not double-count it.
+    interpretation_only += mi_edge_sids
+        .iter()
+        .filter(|s| !matched_set.contains(s.as_str()))
+        .count();
     let mut matched: Vec<&Node> = Vec::new();
     let mut resolved = 0usize;
     for n in &findings {
@@ -934,6 +1046,11 @@ pub fn recall_bounded(
             // an incomplete observation, not evidence of absence
             // (plan §8; same rule as history's truncated empty path).
             AnswerStatus::Incomplete
+        } else if last_sync.is_none() {
+            // No sync has ever committed to this home: there is no
+            // evidence base to be absent from.
+            missing.push("no sync has committed to this home".to_string());
+            AnswerStatus::Unanswerable
         } else if anchor_absent {
             if record_gaps || interpretation_only > 0 || anchor_interpreted {
                 AnswerStatus::Abstained
@@ -980,6 +1097,21 @@ pub fn recall_bounded(
     warnings.extend(section_warnings);
     truncated |= section_truncated;
     inspected = section_inspected;
+
+    // `match`/`inference` annotate the matched current revision, so the
+    // bundle's finding must be that same node — not the older revision
+    // an ADDRESSES edge happened to bind (the edge itself still carries
+    // the bound revision in `binding_edge`).
+    let matched_by_sid: HashMap<&str, &Node> = matched
+        .iter()
+        .map(|n| (n.provenance.identity.source_id.as_str(), *n))
+        .collect();
+    for b in &mut bundles {
+        let sid = b.finding.provenance.identity.source_id.as_str();
+        if let Some(n) = matched_by_sid.get(sid) {
+            b.finding = (*n).clone();
+        }
+    }
 
     let attempt_seq = |n: &Node| match &n.data {
         NodeData::Remediation(d) => d.sequence,
@@ -1043,9 +1175,12 @@ pub fn recall_bounded(
         .iter()
         .map(|b| {
             let mut v = serialize_bundle(b)?;
-            let sid = b.finding.provenance.identity.source_id.as_str();
             v["match"] = serde_json::json!(match_kind);
             v["finding"] = serde_json::json!(&b.finding);
+            let sid = b.finding.provenance.identity.source_id.as_str();
+            if let Some(edge) = grounding_edges.get(sid) {
+                v["match_edge"] = serde_json::json!(edge);
+            }
             if inference.get(sid).copied().unwrap_or(false) {
                 v["inference"] = serde_json::json!("human_inference");
             }
@@ -1081,8 +1216,8 @@ fn describe_coverage(cov: &Coverage) -> String {
     format!("{scope}: {}", cov.reason)
 }
 
-/// Serialize one attempt bundle: the attempt's current node revision, the
-/// `ADDRESSES` edge that binds it, and its verification evidence — bound
+/// Serialize one attempt bundle: the attempt revision the `ADDRESSES`
+/// edge bound, the edge itself, and its verification evidence — bound
 /// checks with their `VALIDATES` edge, unbound declarations with their
 /// ledger link row and withheld reason.
 fn serialize_bundle(b: &AttemptBundle) -> Result<serde_json::Value, RuiError> {
