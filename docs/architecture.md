@@ -96,10 +96,8 @@ artifact output may not exceed the 8 MiB contractual cap — a breach is
 a bound violation (exit 2) regardless of the child's exit state. A
 stderr breach kills the child to bound the disk — the call is then
 classified by the decode-first rules defined in
-`docs/source-contract.md` (a complete decodable envelope stays
-authoritative; a killed producer that left undecodable partial output
-on a non-zero exit is a source failure, exit 3); stderr content itself
-never decides the answer. After exit, stdout is read under
+`docs/source-contract.md`; stderr content itself never decides the
+answer. After exit, stdout is read under
 the same cap before any parse, so a bound violation is reported rather
 than truncated into a decode.
 
@@ -221,12 +219,12 @@ one JSON document, errors are never converted into empty success).
 | RM-15 | P5 | Store failure inside the commit transaction | Exit 4 `store`; transaction aborts | Nothing published | Retry after the store fault is fixed |
 | RM-16 | P2–P5 | Process killed before the transaction commits (crash, SIGKILL, power loss) | Command dies with no report; nothing visible to search | Nothing published; orphan `staging/`, `receipts/`, and `objects/` may remain — all unsearched | Next sync's P1 removes orphan staging; export refetches from the stored checkpoint, or restarts the tokenless initial export when none exists |
 | RM-17 | P5–P6 | Commit succeeded but the report or P6 cleanup is lost (kill after commit, broken stdout) | Caller sees no report, but the checkpoint and receipts are stored — receipts were already durable before the commit | Sync committed; receipts referenced via `receipt_id` | Re-running `sync` resumes from the stored checkpoint and is a no-op delta — no duplicates |
-| RM-18 | P2–P6 | Declared gaps present in a valid export | Exit 0; report carries the coverage rows | Committed with coverage | None; gaps stay visible in `coverage`/`last_sync` of later answers |
+| RM-18 | P2–P6 | Declared gaps present in a valid export | Exit 0; the committed coverage rows persist and the report carries their count | Committed with coverage | None; gaps stay visible in `coverage`/`last_sync` of later answers |
 | RM-19 | P2 | Source snapshot advances between page requests | Exit 0; pages stay pinned to the sequence's `snapshot_seq` — post-watermark records are not in this export | Committed normally | The next `sync` picks up the newer records as a delta |
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
 | RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging discarded | Source/fixture must be fixed |
-| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the decode-first rules — a complete decodable envelope stays authoritative (normal commit); undecodable partial output on a non-zero exit is a source failure (exit 3). stderr content itself never decides the answer | A decodable envelope commits normally; otherwise nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
+| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the decode-first rules (a typical killed producer leaves undecodable partial output on a non-zero exit → exit 3). stderr content itself never decides the answer | A validated envelope proceeds normally; otherwise nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
 "passing" implementation cannot smuggle in duplicates, rebinding, or
@@ -287,7 +285,7 @@ Contractual bounds (not configurable):
 | Bytes per artifact | 8 MiB | RM-10 |
 | Snapshot TTL | ≥ 10 min (producer-side) | RM-3 (`snapshot_expired`) |
 
-A third, smaller kind exists inside the process adapter: hardcoded
+The process-adapter guard announced above is the third, smaller kind: hardcoded
 guards that bound rui's own resource use rather than any contract.
 Captured stderr is guarded at 64 KiB — a breach is disk protection, not
 a contract or limit error, so it kills the child and classifies by the

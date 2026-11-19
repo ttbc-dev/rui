@@ -41,13 +41,16 @@ runs and again before parsing, so oversized output is a bound violation
 8 MiB contractual cap; the declared digest and `bytes_written` are
 validated before the payload is read.
 
-**Decode-first classification.** The captured stdout decides the call's
-outcome before the exit status is consulted, in three branches:
+**Decode-first classification.** The captured stdout is decoded and
+wire-validated first; the exit status is consulted only when that
+fails. Three branches:
 
-1. A decodable envelope is authoritative — even on a non-zero exit, a
-   structured error envelope yields its own reason.
-2. Undecodable output on a non-zero exit is a source failure (exit 3).
-3. Undecodable output on a zero exit is a schema failure (exit 2).
+1. An output that decodes and validates is authoritative — even on a
+   non-zero exit, a structured error envelope yields its own reason.
+2. Output failing decode or wire validation on a non-zero exit is a
+   source failure (exit 3).
+3. Output failing decode or wire validation on a zero exit is a schema
+   failure (exit 2, RM-5).
 
 stderr is diagnostics only — it never decides the answer.
 
