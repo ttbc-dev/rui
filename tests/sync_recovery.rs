@@ -586,7 +586,7 @@ fn configured_limits_abort_without_publishing() {
 fn sync_deadline_is_a_limit_not_a_timeout() {
     let (_dir, home) = init_home();
     let limits = Limits {
-        sync_deadline: std::time::Duration::from_secs(0).max(std::time::Duration::from_nanos(1)),
+        sync_deadline: std::time::Duration::from_nanos(1),
         ..Limits::default()
     };
     let mut source = populated_source();
@@ -612,9 +612,9 @@ fn a_staging_write_fault_is_a_store_error() {
 }
 
 #[test]
-fn a_store_fault_aborts_the_commit() {
-    // RM-14/RM-15 boundary: the store engine failing opens fails the
-    // sync — exit 4 and the prior published state is intact.
+fn a_store_open_fault_is_a_store_error() {
+    // RM-14 at the store boundary: the store engine failing to open
+    // fails the sync — exit 4 and the prior published state is intact.
     let (_dir, home) = init_home();
     let mut source = populated_source();
     run(&home, &mut source).unwrap();
@@ -670,8 +670,12 @@ fn a_commit_abort_rolls_back_the_transaction() {
 
 // --- kill rows: crash injection -------------------------------------------
 
-/// Run a crashing sync, silencing the expected panic.
+/// Run a crashing sync, silencing the expected panic. The hook is
+/// process-global, so take it under a mutex — parallel tests must not
+/// strand a silent hook.
 fn crash(home: &Home, source: &mut dyn EvidenceSource, at: CrashPoint) {
+    static HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = HOOK_LOCK.lock().unwrap();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -782,6 +786,25 @@ fn a_crash_after_commit_loses_only_the_report() {
     }));
     let report = run(&home, &mut delta).unwrap();
     assert!(report.unchanged);
+}
+
+#[test]
+fn a_mid_sequence_snapshot_drift_is_a_schema_violation() {
+    let (_dir, home) = init_home();
+    // RM-5/RM-19: every page pins the same snapshot — per-page rules
+    // cannot see cross-page drift; the sequence check must. Envelope
+    // `as_of` tracks snapshot_seq (envelope validation requires it).
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        doc["envelope"]["result"]["snapshot_seq"] = serde_json::json!(46);
+        doc["envelope"]["as_of"] = serde_json::json!(46);
+    }));
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    // The rejected sequence dies in staging — no unreferenced receipts.
+    assert!(receipt_dirs(&home).is_empty());
+    assert!(state(&home).is_none());
 }
 
 #[test]

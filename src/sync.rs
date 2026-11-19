@@ -1522,10 +1522,10 @@ pub struct SyncReport {
     pub nodes: u64,
     pub edges: u64,
     pub coverage: u64,
-    /// `true` when the export delivered nothing new — no record
-    /// revisions and no coverage rows. The idempotent re-sync case
-    /// (RM-21); a delta carrying only declared gaps counts as changed,
-    /// since coverage is published state.
+    /// `true` when the export delivered nothing the store does not
+    /// already hold — no record revisions and no new coverage rows.
+    /// The idempotent re-sync case (RM-21): a delta re-declaring an
+    /// identical gap merges idempotently and still reports unchanged.
     pub unchanged: bool,
 }
 
@@ -1537,6 +1537,7 @@ pub struct SyncReport {
 /// absent checkpoint) match a dead process's. The type itself is
 /// compiled into all builds so `sync_inner`'s signature stays uniform;
 /// only [`sync_crash_at`] can supply `Some`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub enum CrashPoint {
     /// Panic inside the P2 loop before fetch number `n` (0 = before the
@@ -1588,6 +1589,11 @@ fn sync_inner(
     limits: &Limits,
     crash_at: Option<CrashPoint>,
 ) -> Result<SyncReport, RuiError> {
+    // The 180 s sync deadline bounds the wall-clock of the whole call
+    // (RM-13), lock and staging included. Per-call source timeouts are
+    // the adapter's job — it owns the transport and reports
+    // `SourceError::Timeout`; the engine can only check between calls.
+    let started = Instant::now();
     // P0: validate the home, then take the exclusive writer lock (RM-1).
     home.validate()?;
     let mut home_lock = HomeLock::open(&home.lock_path())?;
@@ -1609,7 +1615,7 @@ fn sync_inner(
     // a later P1 sweep is the fallback if removal itself fails. (Issue
     // #16's preserve-on-failure criterion diverges from the spec and is
     // flagged for a human decision on its PR.)
-    let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at);
+    let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at, started);
     // Cleanup failure is non-fatal: an orphaned dir is reclaimed by the
     // next sync's P1 sweep, so the report/error stands.
     let _ = staging.cleanup();
@@ -1624,10 +1630,10 @@ fn run_sync_body(
     sync_id: &SyncId,
     staging: &StagingDir,
     crash_at: Option<CrashPoint>,
+    started: Instant,
 ) -> Result<SyncReport, RuiError> {
-    let started = Instant::now();
-    // The 180 s sync deadline is a local work bound: exceeding it is a
-    // configured-limit failure (RM-13), shared by the RM-3 restart.
+    // Exceeding the deadline is a configured-limit failure (RM-13),
+    // shared by the RM-3 restart.
     let deadline = |phase: &str| -> Result<(), RuiError> {
         if started.elapsed() > limits.sync_deadline {
             Err(limit_exceeded("sync_deadline_secs", phase))
@@ -1687,6 +1693,15 @@ fn run_sync_body(
             }
             Err(e) => return Err(e.to_rui_error()),
             Ok(fetched) => {
+                let next_json_bytes = json_bytes + fetched.raw.len() as u64;
+                let next_record_count =
+                    record_count + (fetched.page.entities.len() + fetched.page.links.len()) as u64;
+                if next_json_bytes > limits.export_json_bytes {
+                    return Err(limit_exceeded("export_json_bytes", "fetch-pages"));
+                }
+                if next_record_count > limits.records_per_export {
+                    return Err(limit_exceeded("records_per_export", "fetch-pages"));
+                }
                 staging.write_page(index, &fetched.raw)?;
                 let page = fetched.page;
                 if index == 0 {
@@ -1707,14 +1722,8 @@ fn run_sync_body(
                         )));
                     }
                 }
-                json_bytes += fetched.raw.len() as u64;
-                record_count += (page.entities.len() + page.links.len()) as u64;
-                if json_bytes > limits.export_json_bytes {
-                    return Err(limit_exceeded("export_json_bytes", "fetch-pages"));
-                }
-                if record_count > limits.records_per_export {
-                    return Err(limit_exceeded("records_per_export", "fetch-pages"));
-                }
+                json_bytes = next_json_bytes;
+                record_count = next_record_count;
                 index += 1;
                 // Page validation (inside export_page) already enforced
                 // the next_cursor/checkpoint XOR — a non-terminal page
@@ -1734,15 +1743,14 @@ fn run_sync_body(
             }
         }
     }
-    // The final checkpoint is staged: the complete page set becomes
-    // durable receipts before any later phase, so a post-commit crash
-    // (RM-17) cannot lose them. A sequence the batch checks reject
-    // leaves the receipts unreferenced — never searched.
-    staging.promote_pages(&receipts_root)?;
     // Batch-level sequence checks (RM-5/RM-22): links may resolve on
-    // later pages, so validation is per-batch, not per-page.
+    // later pages, so validation is per-batch, not per-page. A rejected
+    // sequence dies in staging — no unreferenced receipts.
     protocol::validate_page_sequence(&initial_request, &pages)
         .map_err(|e| classify_validation(&e))?;
+    // The validated page set becomes durable receipts before any commit
+    // attempt, so a post-commit crash (RM-17) cannot lose them.
+    staging.promote_pages(&receipts_root)?;
 
     // ---- P3: fetch-artifacts ----------------------------------------------
     // Each deduplicated descriptor the export declared `available`
@@ -1815,6 +1823,12 @@ fn run_sync_body(
     })
     .map_err(map_normalize_error)?;
     deadline("normalize")?;
+    // `unchanged` means the export delivered nothing the store does not
+    // already hold. A delta re-declaring an identical gap produces an
+    // identical coverage row that merges idempotently — count only
+    // genuinely new coverage, read pre-commit.
+    let stored_coverage = store.coverage()?;
+    let new_coverage = batch.coverage.iter().any(|c| !stored_coverage.contains(c));
     let records = record_revisions(&pages);
 
     // ---- P5: commit -------------------------------------------------------
@@ -1867,7 +1881,7 @@ fn run_sync_body(
         nodes: batch.nodes.len() as u64,
         edges: batch.edges.len() as u64,
         coverage: batch.coverage.len() as u64,
-        unchanged: record_count == 0 && batch.coverage.is_empty(),
+        unchanged: record_count == 0 && !new_coverage,
     })
 }
 
