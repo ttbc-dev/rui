@@ -647,7 +647,9 @@ impl GraphStore {
             .map_err(store_err)?;
         let mut edges = select_current_edges(&latest, &result.rows)?;
         edges.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-        Ok((edges, scanned))
+        // Honest scan accounting: the link-ledger pass plus every edge
+        // row the predicate read.
+        Ok((edges, scanned + result.rows.len() as u64))
     }
 
     /// The node revision stored at a specific vertex id — edges carry

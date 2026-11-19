@@ -1159,7 +1159,15 @@ fn explain_edgeless_record_returns_empty_edges() {
         "edge field must be present and empty"
     );
     assert_eq!(bundle["artifacts"][0]["resolution"], "resolvable");
-    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+    // f-plain's round reference points outside the exported history —
+    // the stored record is shown, but connectivity claims stay honest.
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("outside the exported history"))
+    );
 }
 
 #[test]
@@ -1181,15 +1189,12 @@ fn explain_absent_artifact_is_distinguished() {
 #[test]
 fn explain_tampered_artifact_is_distinguished() {
     let (_dir, home) = synced_home(&mut populated_source());
-    // Corrupt the stored object: the file name stays the cited digest
+    // Corrupt exactly the cited object: the file name stays the digest
     // but the bytes no longer hash to it.
-    let objects = home.path().join("objects/sha256");
-    let target = fs::read_dir(&objects)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let cited = rui::protocol::sha256(
+        &fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let target = home.path().join("objects/sha256").join(&cited);
     fs::write(&target, b"corrupted artifact bytes").unwrap();
 
     let report = explain_report(&home, "repair-a");
@@ -1227,13 +1232,15 @@ fn explain_unknown_record_abstains_under_record_gaps() {
 #[test]
 fn explain_folded_record_reports_its_role() {
     let (_dir, home) = synced_home(&mut populated_source());
-    // `invoke-a` folds into its run — a real record, no standalone vertex.
+    // `invoke-a` folds into its run — a real record, no standalone
+    // vertex; the role is itself a complete answer.
     let report = explain_report(&home, "invoke-a");
 
     let bundle = &report.bundles[0];
     assert_eq!(bundle["record"]["role"], "folded");
     assert!(bundle["record"]["node"].is_null());
-    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+    assert!(report.warnings.iter().any(|w| w.contains("folded")));
 }
 
 #[test]
@@ -1259,6 +1266,28 @@ fn explain_binding_record_reports_produced_edges() {
             && e["from"]["source_id"] == "check-a"
             && e["to"]["source_id"] == "repair-a"
     }));
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+}
+
+#[test]
+fn explain_scan_cap_truncates_endpoint_resolution() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    let report = query::explain_bounded(
+        &reader(&home),
+        &home.path().join("objects/sha256"),
+        &query::ExplainQuery { record: "repair-a" },
+        1,
+    )
+    .unwrap();
+
+    assert!(report.truncated);
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit"))
+    );
 }
 
 fn registered_and_explain_synced() -> (tempfile::TempDir, Home) {
@@ -1306,7 +1335,9 @@ fn cli_explain_reports_record() {
     assert_eq!(env["schema_version"], "rui-output/1");
     assert_eq!(env["query"]["command"], "explain");
     assert_eq!(env["query"]["record"], "f-plain");
-    assert_eq!(env["answer"]["status"], "answered");
+    // The record answers, but its unplaced round reference keeps the
+    // status honest.
+    assert_eq!(env["answer"]["status"], "incomplete");
     let bundle = &env["bundles"][0];
     assert_eq!(bundle["record"]["source_id"], "f-plain");
     assert!(bundle["edges"].is_array());

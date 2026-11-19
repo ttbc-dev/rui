@@ -1157,6 +1157,8 @@ pub fn explain_bounded(
     inspected = inspected.saturating_add(coverage.len() as u64);
 
     // ---- resolve the record in the ledger -------------------------------
+    // incident_edges scans the link ledger again for edge selection —
+    // both passes are counted honestly rather than deduplicated.
     let rows = store.ledger_rows()?;
     inspected = inspected.saturating_add(rows.len() as u64);
     let latest = rows
@@ -1215,8 +1217,10 @@ pub fn explain_bounded(
     // ---- the record's typed view ----------------------------------------
     // Only `node` records have a standalone vertex. Folded entities and
     // link/binding records are real ledger records whose detail lives in
-    // the parents they folded into or the edges they produced — report
-    // the role instead of fabricating a node.
+    // the parents they folded into or the edges they produced — the role
+    // is itself a complete answer, reported as a warning (their cited
+    // refs live only inside the record body the ledger does not store,
+    // so they cannot be resolved independently).
     let node = if latest.role == "node" {
         let n = store.latest_node(query.record)?;
         inspected = inspected.saturating_add(1);
@@ -1228,8 +1232,8 @@ pub fn explain_bounded(
         }
         n
     } else {
-        missing.push(format!(
-            "record `{}` is stored as a `{}` record with no standalone vertex",
+        warnings.push(format!(
+            "record `{}` is stored as a `{}` record with no standalone vertex; its citations are not independently resolvable",
             query.record, latest.role
         ));
         None
@@ -1239,17 +1243,15 @@ pub fn explain_bounded(
     let mut artifacts: Vec<serde_json::Value> = Vec::new();
     if let Some(n) = &node {
         for r in &n.provenance.source_refs {
+            inspected = inspected.saturating_add(1);
             let path = objects_root.join(r.sha256.as_str());
             let resolution = match std::fs::read(&path) {
                 Ok(bytes) if sha256(&bytes) == r.sha256.as_str() => "resolvable",
                 Ok(_) => "tampered",
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
-                Err(e) => {
-                    return Err(RuiError::store(format!(
-                        "read artifact {}: {e}",
-                        r.artifact_id
-                    )));
-                }
+                // One unreadable artifact is answer content, not a store
+                // failure — the same granularity as absent/tampered.
+                Err(_) => "unresolvable",
             };
             if resolution != "resolvable" {
                 missing.push(format!(
@@ -1292,6 +1294,25 @@ pub fn explain_bounded(
             "from": endpoint(&e.from, from.as_ref()),
             "to": endpoint(&e.to, to.as_ref()),
         }));
+    }
+
+    // Declared gaps on the queried record: a revision-scoped gap can
+    // name a revision that never reached us — possibly newer than the
+    // stored `latest` — so "current" is only claimed against what was
+    // actually committed. History-boundary and other records' gaps do
+    // not threaten the present record's current view; they warn.
+    for cov in &coverage {
+        match &cov.scope {
+            CoverageScope::Revision { source_id, .. } if source_id.as_str() == query.record => {
+                missing.push(describe_coverage(cov));
+            }
+            CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                "artifact {artifact_id} not retrievable: {}",
+                cov.reason
+            )),
+            CoverageScope::History { .. } => warnings.push(describe_coverage(cov)),
+            CoverageScope::Revision { .. } => {}
+        }
     }
 
     let status = if truncated || !missing.is_empty() {
@@ -1341,6 +1362,11 @@ fn endpoint(id: &crate::model::NodeId, node: Option<&Node>) -> serde_json::Value
             "source_id": n.provenance.identity.source_id,
             "revision": n.provenance.identity.revision,
         }),
-        None => serde_json::json!({ "id": id, "missing": true }),
+        None => serde_json::json!({
+            "id": id,
+            "source_id": null,
+            "revision": null,
+            "missing": true,
+        }),
     }
 }

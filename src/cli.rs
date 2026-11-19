@@ -24,16 +24,18 @@ Commands:
   source add <kind>        Register the evidence source (kind: taisan)
   history                  Repair attempts and verifications for a finding
   recall                   Findings matching an invariant or category, with their repair evidence
+  explain                  One record's typed view, citations and incident edges
 
 Options:
       --home PATH          rui home directory (env: RUI_HOME; default: XDG data dir)
       --id ID              Source identifier (source add)
       --bin PATH           Source executable (source add)
       --config PATH        Source config file (source add)
-      --source ID          Registered source id (history, recall)
+      --source ID          Registered source id (history, recall, explain)
       --finding KEY        Finding's source finding key (history)
       --invariant ID       Invariant id to match findings by (recall; exclusive with --category)
       --category CATEGORY  Finding category to match (recall; exclusive with --invariant)
+      --record KEY         Record's source id (explain)
       --limit N            Maximum answer bundles 1-20 (history, recall; default 5)
   -h, --help               Print help
   -V, --version            Print version
