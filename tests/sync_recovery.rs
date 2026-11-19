@@ -182,6 +182,22 @@ fn initial_sync_commits_export_end_to_end() {
         "the retention gap is coverage"
     );
 
+    // RM-18: the report itself carries the declared coverage rows —
+    // the rows this export surfaced, not just a count.
+    assert!(
+        report.coverage.iter().any(
+            |c| c.class == EvidenceClass::Artifact && c.code == CoverageCode::SourceUnavailable
+        ),
+        "the report carries the unavailable-artifact coverage row"
+    );
+    assert!(
+        report
+            .coverage
+            .iter()
+            .any(|c| c.class == EvidenceClass::History && c.code == CoverageCode::RetentionExpired),
+        "the report carries the retention coverage row"
+    );
+
     // RM-20: the correction is current, history is retained, the
     // tombstone retired the record from current reads.
     let current = store.current_node("finding-a").unwrap().unwrap();
@@ -433,7 +449,7 @@ fn a_new_coverage_row_alone_is_not_unchanged() {
     ));
     let report = run(&home, &mut delta).unwrap();
     assert_eq!(report.records, 0);
-    assert_eq!(report.coverage, 1);
+    assert_eq!(report.coverage.len(), 1);
     assert!(!report.unchanged, "a new coverage row is not unchanged");
 }
 

@@ -51,6 +51,12 @@ pub enum SourceError {
     Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
+    /// A local filesystem fault in the adapter's own scratch/capture
+    /// handling — never a source fault (exit 4, not 3).
+    Local(String),
+    /// Captured output exceeded the configured bound — a bound
+    /// violation (class 2), reported before any parse attempt.
+    Bound(String),
     /// The per-call deadline was exceeded.
     Timeout(String),
 }
@@ -69,6 +75,8 @@ impl SourceError {
             Self::Protocol(reason) => classify_reason(reason),
             Self::Invalid(error) => classify_validation(error),
             Self::Unavailable(msg) => RuiError::source_unavailable(msg.clone()),
+            Self::Local(msg) => RuiError::store(msg.clone()),
+            Self::Bound(msg) => RuiError::schema(msg.clone()),
             Self::Timeout(msg) => RuiError::source_timeout(msg.clone()),
         }
     }
@@ -334,6 +342,332 @@ impl EvidenceSource for FixtureSource {
                 Ok(doc.payload.clone())
             }
         }
+    }
+}
+
+/// An `EvidenceSource` over the proposed taisan CLI (proposal §Operations):
+///
+/// ```sh
+/// taisan --config CONFIG evidence export [--after A | --cursor C] --limit N
+/// taisan --config CONFIG evidence artifact --id I --sha256 D --output P
+/// ```
+///
+/// One spawned process per call, bounded by the call's `timeout`. Child output
+/// is redirected to unique temporary files rather than pipes: a page may
+/// outgrow a pipe buffer and a `try_wait` poll would then see a child
+/// blocked mid-write as "still running" until the deadline fired. The
+/// decoded envelope is authoritative whenever it parses — a non-zero
+/// exit only decides classification when the producer left nothing
+/// decodable.
+pub struct ProcessSource {
+    bin: std::ffi::OsString,
+    config: std::ffi::OsString,
+    /// Cap on each capture file, enforced while the child runs and
+    /// again before the stdout bytes are read into memory — the
+    /// `export_json_bytes` bound applied per call.
+    max_capture_bytes: u64,
+    /// Base counter for per-call scratch dir names; collisions are
+    /// resolved by `CallDir::create` retrying with a bumped suffix.
+    temp_counter: u64,
+}
+
+/// The captured output of one source call — raw bytes the caller may
+/// store verbatim as receipts.
+struct CallOutput {
+    stdout: Vec<u8>,
+    exit_ok: bool,
+}
+
+/// A per-call scratch directory under the system temp dir, removed on
+/// drop. `create_dir` is atomic-exclusive: a pre-existing path (planted
+/// symlink or directory on a shared `/tmp`) fails and the caller retries
+/// with a fresh suffix. The dir is created owner-only (0700) so captured
+/// evidence bytes are not readable by other users of a shared machine,
+/// and nothing planted inside it can be followed. Capture files and the
+/// artifact `--output` path live inside — predictable names are harmless
+/// when the parent is owned.
+struct CallDir {
+    path: std::path::PathBuf,
+}
+
+impl CallDir {
+    fn create(counter: u64) -> Result<Self, SourceError> {
+        // Nanos in the name keep dirs unique across PID reuse even when
+        // a killed process left remnants behind.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        for attempt in 0..16_u64 {
+            let path = std::env::temp_dir().join(format!(
+                "rui-source-{}-{}-{}",
+                std::process::id(),
+                nanos,
+                counter.wrapping_add(attempt)
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(SourceError::Local(format!(
+                        "create source call dir {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Err(SourceError::Local(
+            "could not allocate a unique source call dir".to_string(),
+        ))
+    }
+}
+
+impl Drop for CallDir {
+    fn drop(&mut self) {
+        // Best-effort: a leftover dir is inert scratch space, never
+        // part of the committed store.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Bound check on the capture files: a child still running gets
+/// killed when either stream exceeds the cap; a metadata failure is
+/// ignored here because the post-exit read surfaces real IO errors.
+fn check_capture_bound(
+    stdout_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+    max: u64,
+) -> Result<(), SourceError> {
+    for (path, name) in [(stdout_path, "stdout"), (stderr_path, "stderr")] {
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if len > max {
+            return Err(SourceError::Bound(format!(
+                "source call {name} exceeded {max} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl ProcessSource {
+    /// `bin` and `config` come from the registered [`SourceConfig`];
+    /// each call's deadline is the `timeout` the trait passes
+    /// (`source_call_timeout`, RM-2) and `max_capture_bytes` bounds
+    /// each captured stream before its bytes are decoded.
+    pub fn new(
+        bin: impl Into<std::ffi::OsString>,
+        config: impl Into<std::ffi::OsString>,
+        max_capture_bytes: u64,
+    ) -> Self {
+        Self {
+            bin: bin.into(),
+            config: config.into(),
+            max_capture_bytes,
+            temp_counter: 0,
+        }
+    }
+
+    /// Spawn `args`, bound the run to `timeout`, and drain the
+    /// captured output files. A deadline breach kills the child and is
+    /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
+    fn call(
+        &mut self,
+        dir: &CallDir,
+        args: &[&std::ffi::OsStr],
+        timeout: Duration,
+    ) -> Result<CallOutput, SourceError> {
+        let stdout_path = dir.path.join("stdout");
+        let stderr_path = dir.path.join("stderr");
+        // create_new: inside our own dir this can only fail on a real
+        // IO problem, but staying exclusive keeps the invariant local.
+        let stdout_file = std::fs::File::create_new(&stdout_path)
+            .map_err(|e| SourceError::Local(format!("prepare source call capture: {e}")))?;
+        let stderr_file = std::fs::File::create_new(&stderr_path)
+            .map_err(|e| SourceError::Local(format!("prepare source call capture: {e}")))?;
+        let mut child = std::process::Command::new(&self.bin)
+            .arg("--config")
+            .arg(&self.config)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout_file)
+            .stderr(stderr_file)
+            .spawn()
+            .map_err(|e| {
+                SourceError::Unavailable(format!("spawn {}: {e}", self.bin.to_string_lossy()))
+            })?;
+
+        // A deadline so large it overflows `Instant` means "no
+        // effective deadline" — never a panic on a config value.
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if deadline.is_none_or(|d| std::time::Instant::now() < d) => {
+                    if let Err(e) =
+                        check_capture_bound(&stdout_path, &stderr_path, self.max_capture_bytes)
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SourceError::Timeout(format!(
+                        "source call exceeded {:?}",
+                        timeout
+                    )));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SourceError::Unavailable(format!(
+                        "wait on source call: {e}"
+                    )));
+                }
+            }
+        };
+
+        // The child may have flushed past the bound between the last
+        // poll and exit — re-check before paying the read.
+        check_capture_bound(&stdout_path, &stderr_path, self.max_capture_bytes)?;
+        // A failed stdout read is a local IO fault, not "empty
+        // output" — propagate it instead of decoding silence into a
+        // wrong class. stderr is producer-controlled text: it stays in
+        // the scratch dir and never enters rui's diagnostics, which the
+        // contract forbids from carrying host paths or credentials.
+        let stdout = std::fs::read(&stdout_path)
+            .map_err(|e| SourceError::Local(format!("read captured stdout: {e}")))?;
+        Ok(CallOutput {
+            stdout,
+            exit_ok: status.success(),
+        })
+    }
+
+    /// Decode a source envelope, or classify a call whose stdout carried
+    /// nothing decodable. `exit_ok` distinguishes a producer that
+    /// crashed mid-answer (source fault → 3) from one that completed
+    /// with contract-violating output (bound violation → 2). When an
+    /// envelope does decode it is authoritative either way — an error
+    /// envelope carries the producer's structured reason.
+    fn decode_or_unavailable<T>(
+        out: &CallOutput,
+        decode: impl FnOnce(&[u8]) -> Result<T, ValidationError>,
+    ) -> Result<T, SourceError> {
+        match decode(&out.stdout) {
+            Ok(d) => Ok(d),
+            Err(e) if !out.exit_ok => Err(SourceError::Unavailable(format!(
+                "source exited with undecodable output ({e})"
+            ))),
+            Err(e) => Err(SourceError::Invalid(e)),
+        }
+    }
+}
+
+impl EvidenceSource for ProcessSource {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "evidence".into(),
+            "export".into(),
+            "--limit".into(),
+            request.limit.to_string().into(),
+        ];
+        match (&request.after, &request.cursor) {
+            // Neither token is the initial export — valid.
+            (Some(after), None) => args.extend(["--after".into(), after.clone().into()]),
+            (None, Some(cursor)) => args.extend(["--cursor".into(), cursor.clone().into()]),
+            (None, None) => {}
+            // Wire validation rejects both-set requests before the
+            // adapter is asked; a both-set pair here is a caller bug.
+            (Some(_), Some(_)) => {
+                return Err(SourceError::Invalid(ValidationError::InvalidRequest));
+            }
+        }
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
+        self.temp_counter = self.temp_counter.wrapping_add(1);
+        let dir = CallDir::create(self.temp_counter)?;
+        let out = self.call(&dir, &args, timeout)?;
+        let envelope =
+            Self::decode_or_unavailable(&out, |raw| decode_and_validate_export(raw, request))?;
+        let as_of = envelope.as_of;
+        match envelope.status {
+            crate::protocol::QueryStatus::Accepted => Ok(FetchedPage {
+                raw: out.stdout,
+                page: envelope.result.expect("accepted envelope carries a page"),
+                as_of,
+            }),
+            crate::protocol::QueryStatus::Error => Err(SourceError::Protocol(
+                envelope.reason.expect("error envelope carries a reason"),
+            )),
+        }
+    }
+
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
+        // The call's scratch dir also holds the producer's output file —
+        // it drops (removing leftovers) when this function returns.
+        self.temp_counter = self.temp_counter.wrapping_add(1);
+        let dir = CallDir::create(self.temp_counter)?;
+        let output_path = dir.path.join("artifact");
+        let args: Vec<std::ffi::OsString> = vec![
+            "evidence".into(),
+            "artifact".into(),
+            "--id".into(),
+            request.artifact_id.clone().into(),
+            "--sha256".into(),
+            request.sha256.clone().into(),
+            "--output".into(),
+            output_path.clone().into_os_string(),
+        ];
+        let args_refs: Vec<&std::ffi::OsStr> =
+            args.iter().map(std::ffi::OsString::as_os_str).collect();
+        let out = self.call(&dir, &args_refs, timeout)?;
+        let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;
+        let result = match envelope.status {
+            crate::protocol::QueryStatus::Accepted => {
+                envelope.result.expect("accepted envelope carries a result")
+            }
+            crate::protocol::QueryStatus::Error => {
+                return Err(SourceError::Protocol(
+                    envelope.reason.expect("error envelope carries a reason"),
+                ));
+            }
+        };
+        if result.descriptor.artifact_id != request.artifact_id {
+            return Err(SourceError::Invalid(
+                ValidationError::ArtifactIdentityMismatch,
+            ));
+        }
+        if result.descriptor.sha256 != request.sha256 {
+            return Err(SourceError::Invalid(ValidationError::ArtifactDigest));
+        }
+        // `accepted` without a readable output file is a producer-side
+        // failure: the envelope claimed bytes_written the call did not
+        // deliver.
+        let bytes = std::fs::read(&output_path).map_err(|e| {
+            SourceError::Unavailable(format!(
+                "source accepted but produced no readable artifact output: {e}"
+            ))
+        })?;
+        if bytes.len() as u64 != result.bytes_written {
+            return Err(SourceError::Invalid(ValidationError::ArtifactLength));
+        }
+        Ok(bytes)
     }
 }
 
