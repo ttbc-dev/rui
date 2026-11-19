@@ -97,6 +97,10 @@ def parse_envelope(raw: bytes):
     answer = doc.get("answer")
     if not isinstance(answer, dict) or not isinstance(answer.get("status"), str):
         return None
+    if not isinstance(doc.get("bundles"), list) or not isinstance(
+        doc.get("coverage"), dict
+    ):
+        return None
     return doc
 
 
@@ -134,8 +138,12 @@ def sync_block(rui_bin: str, home: str, source: str, timeout: float) -> dict:
         block["outcome"] = "error"
         block["error"] = {"kind": "unparseable_output", "exit_code": 0}
         return block
-    bundles = envelope.get("bundles") or []
-    report = bundles[0] if bundles and isinstance(bundles[0], dict) else {}
+    bundles = envelope.get("bundles")
+    report = bundles[0] if bundles and isinstance(bundles[0], dict) else None
+    if report is None:
+        block["outcome"] = "error"
+        block["error"] = {"kind": "unparseable_output", "exit_code": 0}
+        return block
     block["checkpoint"] = report.get("checkpoint")
     block["unchanged"] = report.get("unchanged")
     block["pages"] = report.get("pages")
@@ -172,14 +180,17 @@ def index_block(
             "exit_code": result["exit_code"],
         }
         return block
-    bundles = envelope.get("bundles") or []
-    status = bundles[0] if bundles and isinstance(bundles[0], dict) else {}
+    bundles = envelope.get("bundles")
+    status = bundles[0] if bundles and isinstance(bundles[0], dict) else None
+    if status is None:
+        block["status_error"] = {"kind": "unparseable_output", "exit_code": 0}
+        return block
     block["checkpoint"] = status.get("checkpoint")
     block["snapshot_seq"] = status.get("snapshot_seq")
     block["installation_id"] = status.get("installation_id")
     block["store_epoch"] = status.get("store_epoch")
     block["committed_at"] = status.get("committed_at")
-    rows = (envelope.get("coverage") or {}).get("rows")
+    rows = envelope.get("coverage").get("rows")
     block["coverage_count"] = len(rows) if isinstance(rows, list) else None
     if block["checkpoint"] is None:
         # `status` failed or home never synced; the retrieval envelope's
