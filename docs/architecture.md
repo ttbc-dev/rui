@@ -88,16 +88,17 @@ Process adapter (P2/P3 transport): `sync` spawns the registered
 executable via argv only — no shell is invoked and no command strings
 are interpolated. Each call runs in a private per-call scratch
 directory (mode 0700 on Unix) under the system temp dir; stdout and
-stderr are
-redirected to files, so a verbose producer cannot deadlock on a full
-pipe. The child is polled against the per-call deadline; a breach is
+stderr are redirected to files, so a verbose producer cannot deadlock
+on a full pipe. The child is polled against the per-call deadline; a breach is
 killed and reaped. File-size watches bound disk consumption while the
 child runs: captured stdout may not exceed `export_json_bytes` and the
 artifact output may not exceed the 8 MiB contractual cap — a breach is
 a bound violation (exit 2) regardless of the child's exit state. A
-stderr breach kills the child to bound the disk — the call then fails
-by the normal exit-status rules, but stderr content is never used to
-classify it; stderr is diagnostics only. After exit, stdout is read under
+stderr breach kills the child to bound the disk — the call is then
+classified by the normal exit-status plus stdout rules (a killed
+producer leaves partial undecodable output on a non-zero exit, which is
+a source failure, exit 3); stderr content itself never decides the
+answer. After exit, stdout is read under
 the same cap before any parse, so a bound violation is reported rather
 than truncated into a decode.
 
@@ -173,11 +174,12 @@ The published graph and the published checkpoint therefore always describe
 the same completed export.
 
 This boundary requires old-or-new atomicity from the store: a crash or
-abort mid-transaction must leave either the whole previous commit or the
-whole new one. The R2 implementation must verify the pinned Relate
-revision provides this; if it does not, P5 must implement an equivalent
-protocol (for example, staged writes plus a single-pointer swap) — the
-observable contract above does not change.
+abort mid-transaction must leave either the whole previous commit or
+the whole new one. The implementation performs P5 as a single Relate
+transaction over the pinned revision, and the commit path is pinned by
+the no-partial-commit tests — a mid-sync failure leaves the stored
+checkpoint and read paths untouched (`failed_sync_commits_nothing` in
+`tests/source_process.rs`).
 
 Commit behavior by record class (acceptance: these are specified
 separately):

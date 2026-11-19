@@ -1,10 +1,11 @@
 # rui usage — a reproducible walkthrough on a new home
 
-This document walks the implemented CLI end to end. Every command exists
-in `rui --help`; every output shown is emitted verbatim by the current
-binary. Fixture-verified results and live interop with a real taisan CLI
-are separate results — see `docs/source-contract.md` and issue #26 for
-the live-acceptance gate.
+This document walks every implemented command on a clean home. Every
+command exists in `rui --help`; every shown output was emitted verbatim
+by the current binary. A successful `sync` requires a real taisan CLI
+implementing the proposal API — live interop is separately gated (see
+`docs/source-contract.md` and issue #26), so the walkthrough shows the
+verbatim commands and the classified failure a stub produces.
 
 ```sh
 rui --help
@@ -41,14 +42,17 @@ a partially provisioned home. Home resolution order is `--home`, then
 ## 2. Register the evidence source
 
 ```sh
-rui source add taisan --id taisan-local --bin /path/to/taisan --config /path/to/taisan.toml --home /tmp/rui-demo
+rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --home /tmp/rui-demo
 ```
 
-To reproduce this command, both paths must exist — create two empty
-placeholder files first:
+To reproduce this command, both paths must exist — create a
+placeholder executable and config first (only the executable needs the
+execute bit):
 
 ```sh
-touch /path/to/taisan /path/to/taisan.toml && chmod +x /path/to/taisan
+DEMO=/tmp/rui-demo-taisan && mkdir -p "$DEMO"
+printf '#!/bin/sh\necho "not-json"\n' > "$DEMO/taisan" && chmod +x "$DEMO/taisan"
+: > "$DEMO/taisan.toml"
 ```
 
 ```json
@@ -66,6 +70,9 @@ source.
 rui sync --source taisan-local --home /tmp/rui-demo
 ```
 
+(The examples below keep `$DEMO` and `/tmp/rui-demo` from the earlier
+steps.)
+
 `sync` spawns the registered executable via argv — never through a
 shell — as `taisan --config CONFIG evidence export
 [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100` and `taisan
@@ -77,9 +84,8 @@ graph transaction (see `docs/architecture.md`).
 The export API is still a proposal
 (`docs/taisan-evidence-export-proposal.md`). Until a compatible taisan
 CLI is installed, `sync` fails as a *classified* error, never a crash
-and never a fabricated success. Pointing it at the empty placeholder
-from step 2 — a stub that exits 0 while writing undecodable output —
-yields:
+and never a fabricated success. Pointing it at the step-2 stub — a
+script that exits 0 while writing undecodable output — yields:
 
 ```text
 error: source response failed wire validation: InvalidJson
@@ -91,6 +97,11 @@ Failure modes are distinguishable: contract and bound violations are
 exit 2, an unreachable or hanging source is exit 3, a local store fault
 or busy lock is exit 4, and an identity/epoch/digest conflict is exit 5
 (see the exit table below).
+
+A successful `sync` needs a real taisan CLI implementing the proposal;
+the fixture-verified path is exercised end to end in
+`tests/sync_status.rs` and `tests/source_process.rs` against a
+fixture-serving fake.
 
 ## 4. Search the committed index
 
@@ -133,7 +144,7 @@ rui status --source taisan-local --home /tmp/rui-demo
 ```
 
 ```json
-{"schema_version":"rui-output/1","query":{"command":"status","home":"/tmp/rui-demo"},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"answered"},"bundles":[{"checkpoint":null,"committed_at":null,"home":"/tmp/rui-demo","installation_id":null,"snapshot_seq":null,"source":{"bin":"/path/to/taisan","config":"/path/to/taisan.toml","id":"taisan-local","kind":"taisan"},"store_epoch":null,"synced":false}],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":8}
+{"schema_version":"rui-output/1","query":{"command":"status","home":"/tmp/rui-demo"},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"answered"},"bundles":[{"checkpoint":null,"committed_at":null,"home":"/tmp/rui-demo","installation_id":null,"snapshot_seq":null,"source":{"bin":"/tmp/rui-demo-taisan/taisan","config":"/tmp/rui-demo-taisan/taisan.toml","id":"taisan-local","kind":"taisan"},"store_epoch":null,"synced":false}],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":8}
 ```
 
 On a home that has synced, `status` reports the committed checkpoint,
@@ -165,9 +176,10 @@ to stdout. `answer.status` is one of:
 an answer always carries the committed checkpoint string it was
 computed from (`null` only when no sync has ever committed). `coverage`
 names the declared gaps in the committed evidence so partial history
-stays partial — its shape is per-scope: source-less commands such as
-`init` emit `"coverage": {}`, while source-scoped answers carry
-`"coverage": {"rows": [...]}`. `missing_conditions` lists why a claim could not be made;
+stays partial — its shape is per-scope: commands that never open the
+store (`init`, `source add`) emit `"coverage": {}`, while answers that
+read the committed index carry `"coverage": {"rows": [...]}`.
+`missing_conditions` lists why a claim could not be made;
 `warnings` carries non-fatal notes (unresolvable artifacts, other
 records' gaps). A truncated answer reports `truncated: true` and
 `dropped_bundles`; it never silently pretends completeness.
@@ -183,10 +195,12 @@ stderr and the process exits with a class code:
 | 4 | store | Local store fault or an incompatible lock held. |
 | 5 | conflict | Stored identity or integrity conflict — `checkpoint_expired`, `installation_mismatch`, `epoch_mismatch`, `digest_mismatch`, duplicate revision identities. A separate home is required for a new history generation; there is no auto-reset. |
 
-These are the only classes the CLI emits — `docs/architecture.md` and
-`docs/source-contract.md` name conditions *within* them (`schema`,
-`busy`) as reason labels for the exit class, not additional classes:
-`schema` conditions land in exit 2 and `busy` in exit 4.
+These are the only classes the CLI emits — the *When* column lists
+representative conditions, not an exhaustive table.
+`docs/architecture.md` and `docs/source-contract.md` name conditions
+*within* them (`schema`, `busy`) as reason labels for the exit class,
+not additional classes: `schema` conditions land in exit 2 and `busy`
+in exit 4.
 
 The full per-condition mapping lives in `docs/source-contract.md`; the
 recovery matrix lives in `docs/architecture.md`.
