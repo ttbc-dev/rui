@@ -607,3 +607,241 @@ fn cli_installation_change_is_a_conflict() {
     );
     assert_eq!(out.status.code(), Some(5), "{out:?}");
 }
+
+#[test]
+fn every_reason_code_has_a_failing_fake_case() {
+    // AC: every reason code the proposal names has a failing
+    // fake-executable case asserting its mapped error and exit class
+    // (docs/source-contract.md's class-A table).
+    for (code, want) in [
+        ("unsupported_protocol", 2u8),
+        ("invalid_request", 2),
+        ("invalid_cursor", 3),
+        ("snapshot_expired", 3),
+        ("checkpoint_expired", 5),
+        ("installation_mismatch", 5),
+        ("epoch_mismatch", 5),
+        ("record_too_large", 2),
+        ("artifact_unavailable", 3),
+        ("artifact_too_large", 2),
+        ("digest_mismatch", 5),
+        ("usage", 2),
+        ("config", 4),
+        ("store", 4),
+        ("forbidden", 2),
+        ("store_unavailable", 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let errdoc = dir.path().join("err.json");
+        fs::write(
+            &errdoc,
+            serde_json::json!({
+                "schema_version": "1",
+                "status": "error",
+                "result": null,
+                "reason": {"code": code, "message": format!("{code} case")},
+                "evidence_refs": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bin = wrapper(
+            dir.path(),
+            "err",
+            &[
+                ("RUI_FAKE_TAISAN_MODE", "error".to_string()),
+                ("RUI_FAKE_TAISAN_ERROR", errdoc.display().to_string()),
+            ],
+        );
+        let mut src = process(&bin, Duration::from_secs(5), 1 << 20);
+        let err = src.export_page(&export_req(None, None)).unwrap_err();
+        let SourceError::Protocol(reason) = err else {
+            panic!("{code}: expected a protocol error, got {err:?}");
+        };
+        // The wire code round-trips — a typoed name fails deserialize.
+        let named = serde_json::to_value(reason.code).unwrap();
+        assert_eq!(named.as_str().unwrap(), code, "{code}");
+        assert_eq!(exit_code(&SourceError::Protocol(reason)), want, "{code}");
+    }
+}
+
+#[test]
+fn epoch_change_mid_sequence_is_a_conflict() {
+    // Mirror of cli_installation_change_is_a_conflict for store_epoch:
+    // a resumed export under a different epoch is a new generation —
+    // conflict, never silent adoption.
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _cfg) = registered_home(&dir);
+    let tape1 = populated_tape(&dir.path().join("t1"));
+    let envs1 = sync_envs(&tape1, None);
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &envs1,
+    );
+    assert!(out.status.success(), "initial sync: {out:?}");
+
+    let mut doc: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("retry/delta-after-checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    doc["envelope"]["result"]["store_epoch"] = Value::from("epoch-other");
+    let tape2 = dir.path().join("t2/tape");
+    fs::create_dir_all(&tape2).unwrap();
+    fs::write(
+        tape2.join("export-01.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape2, None),
+    );
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+}
+
+#[test]
+fn failed_sync_commits_nothing() {
+    // AC: a fake run that dies mid-sync leaves no staged state committed
+    // — the checkpoint does not advance and the page-1 records are not
+    // visible to read paths.
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _cfg) = registered_home(&dir);
+    let tape1 = populated_tape(&dir.path().join("t1"));
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape1, None),
+    );
+    assert!(out.status.success(), "initial sync: {out:?}");
+
+    // Page 1 of the resume is a valid non-terminal delta that would
+    // commit `delta-addresses`; page 2 dies on checkpoint_expired.
+    let mut delta: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("retry/delta-after-checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    delta["envelope"]["result"]["checkpoint"] = Value::Null;
+    delta["envelope"]["result"]["next_cursor"] = Value::from("cursor-more");
+    let errdoc: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("errors/checkpoint-expired.json")).unwrap(),
+    )
+    .unwrap();
+    let tape2 = dir.path().join("t2/tape");
+    fs::create_dir_all(&tape2).unwrap();
+    fs::write(
+        tape2.join("export-01.json"),
+        serde_json::to_vec(&delta).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tape2.join("export-02.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "request": {
+                "after": null,
+                "cursor": "cursor-more",
+                "limit": 100,
+                "protocol_version": "rui-evidence/1"
+            },
+            "envelope": errdoc,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape2, None),
+    );
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+
+    // The committed checkpoint did not advance.
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "status",
+            "--source",
+            "taisan-fixture",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "status: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["bundles"][0]["checkpoint"].as_str().unwrap(),
+        "checkpoint-populated"
+    );
+
+    // The staged page never committed — `delta-addresses` is absent.
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "explain",
+            "--source",
+            "taisan-fixture",
+            "--record",
+            "delta-addresses",
+        ],
+        &[],
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["bundles"].as_array().unwrap().is_empty(),
+        "staged record leaked into committed state: {v}"
+    );
+}
+
+#[test]
+fn valid_outer_with_invalid_inner_is_a_schema_violation() {
+    // AC: a well-formed outer envelope whose inner `rui-evidence/1`
+    // payload fails validation is a schema violation (2) — distinct
+    // from malformed outer JSON and from unknown protocol versions.
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("populated/export-page-01.json")).unwrap(),
+    )
+    .unwrap();
+    // snapshot_seq must equal the outer as_of; break the tie.
+    doc["envelope"]["result"]["snapshot_seq"] = Value::from(999);
+    let tape = tape(
+        &dir.path().join("t"),
+        &[("populated/export-page-01.json", "export-01.json")],
+    );
+    fs::write(
+        tape.join("export-01.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "inner",
+        &[("RUI_FAKE_TAISAN_TAPE", tape.display().to_string())],
+    );
+    let mut src = process(&bin, Duration::from_secs(5), 1 << 20);
+    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    assert!(matches!(err, SourceError::Invalid(_)), "{err:?}");
+    assert_eq!(exit_code(&err), 2);
+}
