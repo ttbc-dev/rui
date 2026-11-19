@@ -639,8 +639,9 @@ fn every_reason_code_has_a_failing_fake_case() {
     // AC: every reason code the proposal names has a failing
     // fake-executable case asserting its mapped error and exit class
     // (docs/source-contract.md's class-A table). Iterating
-    // `ErrorCode::ALL` keeps the sweep bound to the enum — a variant
-    // nobody added here is still exercised. The error envelope reuses
+    // `ErrorCode::ALL` keeps the sweep bound to the enum — any variant
+    // added to the enum is exercised even if this list is not updated.
+    // The error envelope reuses
     // the fixture shape as its single source of truth; only the
     // code/message differ per case.
     let template: Value = serde_json::from_str(
