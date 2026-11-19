@@ -176,10 +176,12 @@ the same completed export.
 This boundary requires old-or-new atomicity from the store: a crash or
 abort mid-transaction must leave either the whole previous commit or
 the whole new one. The implementation performs P5 as a single Relate
-transaction over the pinned revision, and the commit path is pinned by
-the no-partial-commit tests — a mid-sync failure leaves the stored
-checkpoint and read paths untouched (`failed_sync_commits_nothing` in
-`tests/source_process.rs`).
+transaction over the pinned revision; a failure injected inside the
+transaction leaves the prior graph and checkpoint byte-identical
+(`tests/graph_contract.rs::injected_failure_inside_the_transaction_leaves_prior_state_unchanged`,
+`tests/sync_recovery.rs::a_commit_abort_rolls_back_the_transaction`),
+and a failure staged before the commit publishes nothing
+(`tests/source_process.rs::failed_sync_commits_nothing`).
 
 Commit behavior by record class (acceptance: these are specified
 separately):
@@ -223,6 +225,7 @@ one JSON document, errors are never converted into empty success).
 | RM-20 | P2–P6 | Correction or tombstone arrives as a new revision | Exit 0; old revision retained, current version selected by `revision_seq`, tombstone recorded as retraction | Committed normally | None |
 | RM-21 | P2–P6 | Re-sync of an already-synced range | Exit 0; upsert by local ID produces no new records | Unchanged besides `last_sync` | None — this is the no-duplicate guarantee |
 | RM-22 | P2 | The page sequence terminates without a final `checkpoint` — a page carries neither `next_cursor` nor `checkpoint`, or carries both | Exit 2 `schema` — the terminal-page contract is violated; a call that simply breaks mid-sequence is RM-2 instead | Nothing published; staging discarded | Source/fixture must be fixed |
+| RM-23 | P2/P3 | Captured stderr exceeds the 64 KiB hardcoded guard while the child runs | The child is killed to bound the disk; the call is then classified by the normal exit-status + stdout rules — a killed producer leaves undecodable partial output on a non-zero exit, which is a source failure (exit 3). stderr content itself never decides the answer | Nothing published | Retry; a producer that logs unboundedly must be quieted upstream |
 
 Rows RM-18 through RM-21 are success paths the test suite pins so that a
 "passing" implementation cannot smuggle in duplicates, rebinding, or
@@ -276,6 +279,12 @@ Contractual bounds (not configurable):
 | Bytes per page (producer-side cap) | 4 MiB | RM-10 (`record_too_large`) |
 | Bytes per artifact | 8 MiB | RM-10 |
 | Snapshot TTL | ≥ 10 min (producer-side) | RM-3 (`snapshot_expired`) |
+
+A third, smaller kind exists inside the process adapter: hardcoded
+guards that bound rui's own resource use rather than any contract.
+Captured stderr is guarded at 64 KiB — a breach is disk protection, not
+a contract or limit error, so it kills the child and classifies by the
+normal rules (RM-23) rather than reporting `limit_exceeded`.
 
 The `[limits]` table of `config.toml` carries the configurable values as
 `records_per_page`, `records_per_export`, `export_json_bytes`,

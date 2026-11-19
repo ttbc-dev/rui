@@ -41,13 +41,9 @@ a partially provisioned home. Home resolution order is `--home`, then
 
 ## 2. Register the evidence source
 
-```sh
-rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --home /tmp/rui-demo
-```
-
-To reproduce this command, both paths must exist — create a
+Both `--bin` and `--config` must exist at registration time — create a
 placeholder executable and config first (only the executable needs the
-execute bit):
+execute bit). The examples below keep `$DEMO` throughout:
 
 ```sh
 DEMO=/tmp/rui-demo-taisan && mkdir -p "$DEMO"
@@ -55,23 +51,23 @@ printf '#!/bin/sh\necho "not-json"\n' > "$DEMO/taisan" && chmod +x "$DEMO/taisan
 : > "$DEMO/taisan.toml"
 ```
 
+```sh
+rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --home /tmp/rui-demo
+```
+
 ```json
 {"schema_version":"rui-output/1","query":{"command":"source add","home":"/tmp/rui-demo","id":"taisan-local","kind":"taisan"},"source":"taisan-local","last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":261}
 ```
 
-Both `--bin` and `--config` must exist at registration time; a missing
-file is a usage error (exit 2). Exactly one source is registered per
-home. `source add` writes `config.toml` only — it never invokes the
-source.
+A missing `--bin` or `--config` file is a usage error (exit 2). Exactly
+one source is registered per home. `source add` writes `config.toml`
+only — it never invokes the source.
 
 ## 3. Sync
 
 ```sh
 rui sync --source taisan-local --home /tmp/rui-demo
 ```
-
-(The examples below keep `$DEMO` and `/tmp/rui-demo` from the earlier
-steps.)
 
 `sync` spawns the registered executable via argv — never through a
 shell — as `taisan --config CONFIG evidence export
@@ -99,9 +95,9 @@ or busy lock is exit 4, and an identity/epoch/digest conflict is exit 5
 (see the exit table below).
 
 A successful `sync` needs a real taisan CLI implementing the proposal;
-the fixture-verified path is exercised end to end in
-`tests/sync_status.rs` and `tests/source_process.rs` against a
-fixture-serving fake.
+the fixture-verified path is exercised through the source-process
+boundary in `tests/sync_status.rs` and `tests/source_process.rs`
+against a fixture-serving fake.
 
 ## 4. Search the committed index
 
@@ -178,7 +174,8 @@ computed from (`null` only when no sync has ever committed). `coverage`
 names the declared gaps in the committed evidence so partial history
 stays partial — its shape is per-scope: commands that never open the
 store (`init`, `source add`) emit `"coverage": {}`, while answers that
-read the committed index carry `"coverage": {"rows": [...]}`.
+read (or commit) the index carry `"coverage": {"rows": [...]}` — a
+`sync` report likewise carries the committed coverage rows.
 `missing_conditions` lists why a claim could not be made;
 `warnings` carries non-fatal notes (unresolvable artifacts, other
 records' gaps). A truncated answer reports `truncated: true` and
