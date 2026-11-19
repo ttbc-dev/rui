@@ -1522,18 +1522,21 @@ pub struct SyncReport {
     pub nodes: u64,
     pub edges: u64,
     pub coverage: u64,
-    /// `true` when the export delivered no record revisions — the
-    /// idempotent re-sync case (RM-21).
+    /// `true` when the export delivered nothing new — no record
+    /// revisions and no coverage rows. The idempotent re-sync case
+    /// (RM-21); a delta carrying only declared gaps counts as changed,
+    /// since coverage is published state.
     pub unchanged: bool,
 }
 
-/// Where a crash-injection sync dies. Debug/test-only: the recovery
-/// matrix's kill rows are exercised by panicking here — observably a
-/// kill, because no cleanup runs, the lock guard and store handle drop
-/// on unwind, and the artifacts left behind (orphan staging, durable
-/// receipts/objects, a committed or absent checkpoint) match a dead
-/// process's.
-#[cfg(debug_assertions)]
+/// Where a fault-injection sync dies or faults. Debug/test-only at the
+/// injection site — the recovery matrix's kill rows are exercised by
+/// panicking here, which is observably a kill: no cleanup runs, the
+/// lock guard and store handle drop on unwind, and the artifacts left
+/// behind (orphan staging, durable receipts/objects, a committed or
+/// absent checkpoint) match a dead process's. The type itself is
+/// compiled into all builds so `sync_inner`'s signature stays uniform;
+/// only [`sync_crash_at`] can supply `Some`.
 #[derive(Debug, Clone, Copy)]
 pub enum CrashPoint {
     /// Panic inside the P2 loop before fetch number `n` (0 = before the
@@ -1548,6 +1551,10 @@ pub enum CrashPoint {
     /// Panic just after the transaction commits, before the P6 report
     /// (RM-17): everything is committed, the caller just never hears.
     AfterCommit,
+    /// No panic — run the commit through the store's abort injection so
+    /// the transaction rolls back after `n` successful writes (RM-15):
+    /// the sync fails as a store error and nothing publishes.
+    CommitAbort(usize),
 }
 
 /// Run one sync over `source` against `home` under `limits`
@@ -1591,13 +1598,20 @@ fn sync_inner(
     let sync_id = SyncId::generate();
     let staging_root = home.path().join("staging");
     let staging = StagingDir::create(&staging_root, &sync_id)?;
-    StagingDir::sweep_orphans(&staging_root, Some(&sync_id))?;
+    if let Err(e) = StagingDir::sweep_orphans(&staging_root, Some(&sync_id)) {
+        // Don't leave this sync's own staging behind when the sweep
+        // aborts the run.
+        let _ = staging.cleanup();
+        return Err(e);
+    }
 
     // The merged s0 spec discards staging on failure as well as success —
     // a later P1 sweep is the fallback if removal itself fails. (Issue
     // #16's preserve-on-failure criterion diverges from the spec and is
     // flagged for a human decision on its PR.)
     let result = run_sync_body(home, source, limits, &sync_id, &staging, crash_at);
+    // Cleanup failure is non-fatal: an orphaned dir is reclaimed by the
+    // next sync's P1 sweep, so the report/error stands.
     let _ = staging.cleanup();
     result
 }
@@ -1746,16 +1760,18 @@ fn run_sync_body(
     let mut artifact_count = 0u64;
     let mut artifact_bytes = 0u64;
     for descriptor in descriptors.values() {
-        if descriptor.availability != protocol::Availability::Available {
-            continue;
-        }
+        // RM-10: the 8 MiB cap is contractual — a declared oversize is
+        // a bound violation (exit 2), not a transient failure, and the
+        // contract binds every descriptor, available or not (wire
+        // validation only enforces it for `available` ones).
         if descriptor.byte_length > ARTIFACT_MAX_BYTES {
-            // RM-10: the 8 MiB cap is contractual — a declared oversize
-            // is a bound violation (exit 2), not a transient failure.
             return Err(RuiError::schema(format!(
                 "artifact {} declares {} bytes, exceeding the contractual {}-byte cap",
                 descriptor.artifact_id, descriptor.byte_length, ARTIFACT_MAX_BYTES
             )));
+        }
+        if descriptor.availability != protocol::Availability::Available {
+            continue;
         }
         deadline("fetch-artifacts")?;
         if let Some(CrashPoint::DuringArtifacts(n)) = crash_at
@@ -1798,6 +1814,7 @@ fn run_sync_body(
         stored: Some(&stored_index),
     })
     .map_err(map_normalize_error)?;
+    deadline("normalize")?;
     let records = record_revisions(&pages);
 
     // ---- P5: commit -------------------------------------------------------
@@ -1826,11 +1843,12 @@ fn run_sync_body(
     };
     // The single published-state mutation: nodes, edges, coverage, the
     // record ledger and the checkpoint commit or abort together.
-    store.commit(&CommitInput {
+    let input = CommitInput {
         batch: &batch,
         records: &records,
         source_state: &source_state,
-    })?;
+    };
+    commit_batch(&mut store, &input, crash_at)?;
     if let Some(CrashPoint::AfterCommit) = crash_at {
         panic!("sync crash injection after the P5 commit");
     }
@@ -1849,26 +1867,49 @@ fn run_sync_body(
         nodes: batch.nodes.len() as u64,
         edges: batch.edges.len() as u64,
         coverage: batch.coverage.len() as u64,
-        unchanged: record_count == 0,
+        unchanged: record_count == 0 && batch.coverage.is_empty(),
     })
 }
 
-/// Empty the staged page set for the RM-3 restart — the aborted sequence
-/// is never a resume boundary.
+/// Commit through the abort injection when a `CommitAbort` fault is
+/// armed, so RM-15 exercises a real mid-transaction rollback. The
+/// injection exists only in debug builds; release always commits
+/// straight through — `crash_at` is `None` there anyway.
+#[cfg(debug_assertions)]
+fn commit_batch(
+    store: &mut GraphStore,
+    input: &CommitInput<'_>,
+    crash_at: Option<CrashPoint>,
+) -> Result<(), RuiError> {
+    if let Some(CrashPoint::CommitAbort(n)) = crash_at {
+        return store.commit_fail_at(input, n);
+    }
+    store.commit(input)
+}
+
+#[cfg(not(debug_assertions))]
+fn commit_batch(
+    store: &mut GraphStore,
+    input: &CommitInput<'_>,
+    _crash_at: Option<CrashPoint>,
+) -> Result<(), RuiError> {
+    store.commit(input)
+}
+
+/// Empty the staging dirs for the RM-3 restart — the aborted sequence
+/// is never a resume boundary. `tmp/` is recreated too so the restart
+/// returns staging to its P1 state even if artifact scratch ever lands
+/// before a later restart.
 fn clear_staged_pages(staging: &StagingDir) -> Result<(), RuiError> {
-    let pages_dir = staging.path().join("pages");
-    fs::remove_dir_all(&pages_dir).map_err(|e| {
-        RuiError::store(format!(
-            "failed to remove staged pages {}: {e}",
-            pages_dir.display()
-        ))
-    })?;
-    fs::create_dir(&pages_dir).map_err(|e| {
-        RuiError::store(format!(
-            "failed to recreate staged pages {}: {e}",
-            pages_dir.display()
-        ))
-    })
+    for dir in [staging.path().join("pages"), staging.tmp_dir()] {
+        fs::remove_dir_all(&dir).map_err(|e| {
+            RuiError::store(format!("failed to remove staged {}: {e}", dir.display()))
+        })?;
+        fs::create_dir(&dir).map_err(|e| {
+            RuiError::store(format!("failed to recreate staged {}: {e}", dir.display()))
+        })?;
+    }
+    Ok(())
 }
 
 /// RM-13: a configured-limit overrun is an explicit schema error named
@@ -1917,6 +1958,9 @@ fn map_normalize_error(e: NormalizeError) -> RuiError {
     }
 }
 
+/// Epoch seconds for `last_sync` — informational provenance only, so a
+/// clock set before the epoch degrades to `0` rather than failing a
+/// sync that has nothing to do with wall time.
 fn now_epoch_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

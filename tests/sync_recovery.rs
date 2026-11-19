@@ -517,6 +517,31 @@ fn declared_oversize_artifact_is_a_contract_violation() {
 }
 
 #[test]
+fn an_unavailable_descriptor_declaring_oversize_is_still_a_violation() {
+    let (_dir, home) = init_home();
+    // RM-10 binds every descriptor: wire validation exempts
+    // non-available declarations from the cap, but the contract does
+    // not — an unavailable descriptor declaring >8 MiB is still a
+    // bound violation, never coverage.
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("populated/export-page-01.json"));
+    source.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        doc["envelope"]["result"]["artifacts"][0]["byte_length"] =
+            serde_json::json!(9 * 1024 * 1024);
+    }));
+    // `observations` sorts before `raw-log`, so it fetches first.
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Usage);
+    assert!(err.message().contains("exceeding"));
+    assert!(state(&home).is_none());
+}
+
+#[test]
 fn configured_limits_abort_without_publishing() {
     // RM-13: each configured bound aborts with `limit_exceeded` and
     // nothing commits.
@@ -572,29 +597,24 @@ fn sync_deadline_is_a_limit_not_a_timeout() {
     assert!(err.message().contains("sync_deadline_secs"));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_staging_write_fault_is_a_store_error() {
-    // RM-14: filesystem faults classify as store errors (exit 4).
-    use std::os::unix::fs::PermissionsExt;
+    // RM-14: filesystem faults classify as store errors (exit 4). A
+    // regular file standing where `staging/` should be fails every uid,
+    // root included — no permission bits involved.
     let (_dir, home) = init_home();
-    let staging = home.path().join("staging");
-    let original = fs::metadata(&staging).unwrap().permissions();
-    fs::set_permissions(&staging, fs::Permissions::from_mode(0o555)).unwrap();
-    let result = {
-        let mut source = populated_source();
-        run(&home, &mut source)
-    };
-    fs::set_permissions(&staging, original).unwrap();
-    let err = result.unwrap_err();
+    fs::remove_dir_all(home.path().join("staging")).unwrap();
+    fs::write(home.path().join("staging"), b"not a directory").unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
     assert_eq!(err.exit_code(), 4);
 }
 
 #[test]
 fn a_store_fault_aborts_the_commit() {
-    // RM-15: the store engine failing aborts the transaction — exit 4
-    // and the prior published state is intact.
+    // RM-14/RM-15 boundary: the store engine failing opens fails the
+    // sync — exit 4 and the prior published state is intact.
     let (_dir, home) = init_home();
     let mut source = populated_source();
     run(&home, &mut source).unwrap();
@@ -610,6 +630,42 @@ fn a_store_fault_aborts_the_commit() {
     // The failed commit attempt cannot move the checkpoint; the home is
     // corrupted, so verify via a fresh graph instead: the error itself
     // is the store-class assertion.
+}
+
+#[test]
+fn a_commit_abort_rolls_back_the_transaction() {
+    // RM-15: a mid-transaction abort rolls the whole commit back — the
+    // sync fails as a store error and the prior checkpoint stands.
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+    assert_eq!(state(&home).unwrap().checkpoint, "checkpoint-populated");
+
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
+    let err = sync::sync_crash_at(
+        &home,
+        &mut delta,
+        &Limits::default(),
+        CrashPoint::CommitAbort(1),
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+
+    // Nothing from the delta published: the checkpoint, record count
+    // and current reads are exactly the pre-commit state.
+    let state = state(&home).unwrap();
+    assert_eq!(state.checkpoint, "checkpoint-populated");
+    assert_eq!(state.record_count, 45);
+    let store = open(&home);
+    assert_eq!(store.ledger_rows().unwrap().len(), 45);
+    drop(store);
+
+    // The delta itself was not the problem: a clean rerun commits it.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
+    let report = run(&home, &mut delta).unwrap();
+    assert_eq!(report.checkpoint, "checkpoint-delta");
 }
 
 // --- kill rows: crash injection -------------------------------------------
@@ -670,6 +726,31 @@ fn a_crash_before_commit_leaves_durable_but_unpublished_artifacts() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_crash_mid_artifacts_leaves_promoted_receipts_but_no_state() {
+    // RM-16 inside P3: receipts are already durable, artifact fetches
+    // stop mid-phase, and nothing is committed.
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    crash(&home, &mut source, CrashPoint::DuringArtifacts(0));
+
+    assert_eq!(receipt_dirs(&home).len(), 1, "receipts promoted at P2 end");
+    assert!(
+        fs::read_dir(home.path().join("objects/sha256"))
+            .unwrap()
+            .count()
+            == 0,
+        "the crash fired before any artifact store"
+    );
+    assert!(state(&home).is_none(), "nothing committed");
+
+    // The rerun refetches and commits cleanly.
+    let mut source = populated_source();
+    let report = run(&home, &mut source).unwrap();
+    assert_eq!(report.artifacts, 1);
+    assert_eq!(state(&home).unwrap().checkpoint, "checkpoint-populated");
 }
 
 #[test]
