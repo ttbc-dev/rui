@@ -108,7 +108,7 @@ fn non_utf8_argument_is_a_usage_error() {
 
 #[test]
 fn unimplemented_subcommand_is_not_silently_accepted() {
-    for args in [&["sync"][..], &["explain"][..], &["status"][..]] {
+    for args in [&["sync"][..], &["status"][..]] {
         let output = rui(args);
         assert_eq!(output.status.code(), Some(2), "args: {args:?}");
         assert!(stdout(&output).is_empty(), "args: {args:?}");

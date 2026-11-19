@@ -20,11 +20,11 @@
       "files": [
         {
           "path": "populated/export-page-01.json",
-          "sha256": "691d5b0ba1c361cf8b1cd9d51f88981aedb48193deaa866344245236ddc0876b"
+          "sha256": "c96af7986bd7516e29f223d1e9a44bd0d601f012c15b4f863ba3db5726fb9153"
         },
         {
           "path": "populated/export-page-02.json",
-          "sha256": "7b5dd31040fd63dd84a45f8e4f0060a81fed0101998ad0438e6ef7c4a07672c9"
+          "sha256": "5cca10332e861cffb169573f0fde7b93a0eeadd25a5293c992194cabd14cd023"
         }
       ],
       "id": "populated-export",
@@ -42,7 +42,7 @@
       "files": [
         {
           "path": "retry/delta-after-checkpoint.json",
-          "sha256": "6db49e0277582f05fffc23eac34edfc89aeea6e245638d1f8e9956bdc9b808a2"
+          "sha256": "178ebe1b4b4219e68a3a48de650a9f92eeef4617fcbb266cfffa2d2b8f019bef"
         }
       ],
       "id": "delta-retry",
@@ -63,7 +63,7 @@
       "files": [
         {
           "path": "retrieval/export.json",
-          "sha256": "bb25b048fb08d42d6fbca3efa196f7d6d7fba167d34505d99682d560a0d72639"
+          "sha256": "859043bf6762e1079b3332bc23059471f17ed9e20df52c1719fca657c51affff"
         }
       ],
       "id": "retrieval-export",
@@ -82,7 +82,7 @@
       "files": [
         {
           "path": "retrieval/retract-bindings.json",
-          "sha256": "9e4a1f9cd8684696571128022548fc5e16cc87d87212461a509397502a15748a"
+          "sha256": "9ebcf39f3a3e0b760fce0c2698fe16849f954292bb9003919ba383fa2da87163"
         }
       ],
       "id": "retrieval-retract-bindings",
@@ -102,14 +102,32 @@
       "files": [
         {
           "path": "retrieval/recall-page-01.json",
-          "sha256": "e10c58d7944b6f6118863cd7e22d201cc0a0a496f96cf96d5a2dd55f3accb640"
+          "sha256": "fa89aafc844aed268653bea5b6ab66a40cd8a9ef15b1a44af95f1ad17c088e7a"
         },
         {
           "path": "retrieval/recall-page-02.json",
-          "sha256": "ff472d7826d364deef3a825157f4c3b9a6079db628d6f80bb1e3b11d1327d015"
+          "sha256": "71130b854c9312f5079eae04172b0fc01a9afed361edb33fc504f58bc5282a9c"
         }
       ],
       "id": "retrieval-recall",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
+        "artifact"
+      ],
+      "description": "Self-contained snapshot for R3 explain: two standalone findings with no incident edges — one citing the served observations artifact (resolvable), one citing a digest the source never delivered (absent).",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "retrieval/explain.json",
+          "sha256": "f9d265a8c0d36dfe8a72466d6f2f23255b10808c5a0ca5ce7e839b421ad00abb"
+        }
+      ],
+      "id": "retrieval-explain",
       "kind": "export",
       "shape": "request_envelope"
     },
@@ -220,14 +238,14 @@
       "files": [
         {
           "path": "artifacts/fetch-observations.json",
-          "sha256": "625127f58f7099ad4e544ab8b1ad0a54ec7c90272be12f3c10ad28df0ecc9b9e"
+          "sha256": "2b04a60d1e71c2f92cda6d5ee7e8fb058a5d7cbe00e43c950ff152e82b31d202"
         }
       ],
       "id": "artifact-fetch",
       "kind": "artifact",
       "payload": {
         "path": "artifacts/observations.json",
-        "sha256": "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2"
+        "sha256": "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4"
       },
       "shape": "request_envelope"
     },
@@ -244,7 +262,7 @@
       "files": [
         {
           "path": "errors/tampered-body.json",
-          "sha256": "7695524a03ec2239d906f992ee924cbba375e2609083d1fa741edae49d605ba9"
+          "sha256": "84f2518d9b15484c2c906561007ac6282d12745d9eb41bde99830803eb03fc78"
         }
       ],
       "id": "tampered-body",
@@ -263,7 +281,7 @@
       "files": [
         {
           "path": "errors/unknown-version.json",
-          "sha256": "232e6e00295187916a2a5223038677ad62b5f146c9f2827b4854b90405f5de05"
+          "sha256": "101fe7ae5b9f71cfc0bc5b7b4a395ed1ff6089d65a4718be636b5b64d419edeb"
         }
       ],
       "id": "unknown-version",

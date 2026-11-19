@@ -47,6 +47,20 @@ fn populated_source() -> FixtureSource {
     source
 }
 
+/// The explain snapshot: two edge-less findings — `f-plain` citing the
+/// served observations artifact, `f-orphan` citing a never-delivered
+/// digest.
+fn explain_source() -> FixtureSource {
+    let mut source = FixtureSource::new();
+    source.push_export_doc(doc("retrieval/explain.json"));
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    source
+}
+
 fn init_home() -> (tempfile::TempDir, Home) {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::resolve(Some(dir.path().join("rui-home")), None, None, None).unwrap();
@@ -1352,6 +1366,482 @@ fn cli_recall_never_synced_is_unanswerable() {
     let env = envelope(&out);
     assert_eq!(env["answer"]["status"], "unanswerable");
     assert!(env["bundles"].as_array().unwrap().is_empty());
+}
+
+// ---- R3 explain: record detail with provenance -------------------------
+
+fn explain_report(home: &Home, record: &str) -> query::HistoryReport {
+    query::explain(
+        &reader(home),
+        &home.path().join("objects/sha256"),
+        &query::ExplainQuery { record },
+    )
+    .unwrap()
+}
+
+#[test]
+fn explain_reports_typed_record_edges_and_resolvable_artifact() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    let report = explain_report(&home, "repair-a");
+
+    let bundle = &report.bundles[0];
+    let record = &bundle["record"];
+    assert_eq!(record["source_id"], "repair-a");
+    assert_eq!(record["revision"], "r1");
+    assert_eq!(record["revision_seq"], 1);
+    assert_eq!(record["role"], "node");
+    // The typed view: a failed remediation attempt with its provenance.
+    let node = &record["node"];
+    assert!(node["data"]["Remediation"].is_object(), "{node}");
+    assert_eq!(node["provenance"]["assertion"], "Observed");
+    assert_eq!(node["data"]["Remediation"]["status"], "Failed");
+
+    // Its cited fragment resolves against the stored artifact bytes.
+    let artifacts = bundle["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0]["artifact_id"], "observations");
+    assert_eq!(artifacts[0]["resolution"], "resolvable");
+    assert_eq!(artifacts[0]["locator"]["JsonPointer"], "/repair-a/r1");
+
+    // Exactly the asserted edges touching repair-a.
+    let edges = bundle["edges"].as_array().unwrap();
+    let kinds: Vec<&str> = edges
+        .iter()
+        .map(|e| e["from"]["source_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        edges.iter().any(|e| {
+            e["edge"]["kind"] == "Validates"
+                && e["from"]["source_id"] == "check-a"
+                && e["to"]["source_id"] == "repair-a"
+        }),
+        "{kinds:?}"
+    );
+    assert!(
+        edges.iter().any(|e| {
+            e["edge"]["kind"] == "HasRemediation" && e["to"]["source_id"] == "repair-a"
+        }),
+        "{kinds:?}"
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+    // The fixture's history-boundary gap does not threaten the present
+    // record — it surfaces as a warning, never a missing condition.
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("history before seq")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        !report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("history before seq"))
+    );
+}
+
+#[test]
+fn explain_edgeless_record_returns_empty_edges() {
+    let (_dir, home) = synced_home(&mut explain_source());
+    let report = explain_report(&home, "f-plain");
+
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["record"]["source_id"], "f-plain");
+    assert_eq!(
+        bundle["edges"].as_array().unwrap().len(),
+        0,
+        "edge field must be present and empty"
+    );
+    assert_eq!(bundle["artifacts"][0]["resolution"], "resolvable");
+    // f-plain's round reference points outside the exported history —
+    // the stored record is shown, but connectivity claims stay honest.
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("outside the exported history"))
+    );
+}
+
+#[test]
+fn explain_absent_artifact_is_distinguished() {
+    let (_dir, home) = synced_home(&mut explain_source());
+    let report = explain_report(&home, "f-orphan");
+
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["artifacts"][0]["resolution"], "absent");
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("absent"))
+    );
+}
+
+#[test]
+fn explain_locator_miss_is_unresolvable_not_resolvable() {
+    // Digest-verified bytes are not enough: a JsonPointer naming no
+    // fragment in the artifact must not report `resolvable`.
+    let mut value: Value = serde_json::from_slice(&doc("retrieval/explain.json")).unwrap();
+    let entities = value["envelope"]["result"]["entities"]
+        .as_array_mut()
+        .unwrap();
+    let rec = entities
+        .iter_mut()
+        .find(|e| e["source_id"] == "f-plain")
+        .unwrap();
+    let mut body: Value = serde_json::from_str(rec["body_json"].as_str().unwrap()).unwrap();
+    body["source_refs"][0]["locator"]["pointer"] = serde_json::json!("/no-such-fragment");
+    let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+    rec["body_json"] = serde_json::json!(body_json.clone());
+    rec["body_sha256"] = serde_json::json!(rui::protocol::sha256(body_json.as_bytes()));
+    let mut source = FixtureSource::new();
+    source.push_export_doc(serde_json::to_vec(&value).unwrap());
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let (_dir, home) = synced_home(&mut source);
+
+    let report = explain_report(&home, "f-plain");
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["artifacts"][0]["resolution"], "unresolvable");
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("unresolvable")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn explain_older_revision_gap_warns_but_uncommitted_revision_gaps() {
+    // A revision-scoped gap only threatens the answer when it can hide
+    // evidence the answer uses: `latest` itself or a revision that
+    // never committed. A gap on a committed older revision is a
+    // warning — the same in-scope rule history/recall apply.
+    let mut source = populated_source();
+    let (_dir, home) = synced_home(&mut source);
+
+    // Delta carrying two revision gaps on finding-a: r1 is committed
+    // (latest is r2); r9 never arrived.
+    let mut delta: Value =
+        serde_json::from_slice(&doc("retry/delta-after-checkpoint.json")).unwrap();
+    let result = &mut delta["envelope"]["result"];
+    result["entities"] = serde_json::json!([]);
+    result["links"] = serde_json::json!([]);
+    result["artifacts"] = serde_json::json!([]);
+    let gap = |rev: &str| {
+        serde_json::json!({
+            "code": "not_recorded",
+            "evidence_class": "body",
+            "reason": format!("revision {rev} withheld"),
+            "scope": {"kind": "revision", "record": {"source_id": "finding-a", "revision": rev}},
+        })
+    };
+    result["gaps"] = serde_json::json!([gap("r1"), gap("r9")]);
+    let mut delta_source = FixtureSource::new();
+    delta_source.push_export_doc(serde_json::to_vec(&delta).unwrap());
+    sync::sync(&home, &mut delta_source, &Limits::default()).unwrap();
+
+    let report = explain_report(&home, "finding-a");
+    assert!(
+        !report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("finding-a@r1")),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("finding-a@r1")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("finding-a@r9")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn explain_tampered_artifact_is_distinguished() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // Corrupt exactly the cited object: the file name stays the digest
+    // but the bytes no longer hash to it.
+    let cited = rui::protocol::sha256(
+        &fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let target = home.path().join("objects/sha256").join(&cited);
+    fs::write(&target, b"corrupted artifact bytes").unwrap();
+
+    let report = explain_report(&home, "repair-a");
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["artifacts"][0]["resolution"], "tampered");
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("tampered"))
+    );
+}
+
+#[test]
+fn explain_unknown_record_is_unanswerable() {
+    let (_dir, home) = synced_home(&mut explain_source());
+    let report = explain_report(&home, "no-such-record");
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Unanswerable);
+    assert!(report.bundles.is_empty());
+}
+
+#[test]
+fn explain_unknown_record_abstains_under_record_gaps() {
+    // The populated snapshot declares a retained-history boundary: a
+    // record could exist before it — abstain, never claim absence.
+    let (_dir, home) = synced_home(&mut populated_source());
+    let report = explain_report(&home, "no-such-record");
+
+    assert_eq!(report.status, rui::output::AnswerStatus::Abstained);
+    assert!(report.bundles.is_empty());
+}
+
+#[test]
+fn explain_folded_record_reports_its_role() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // `invoke-a` folds into its run — a real record, no standalone
+    // vertex; the role is itself a complete answer.
+    let report = explain_report(&home, "invoke-a");
+
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["record"]["role"], "folded");
+    assert!(bundle["record"]["node"].is_null());
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+    assert!(report.warnings.iter().any(|w| w.contains("folded")));
+}
+
+#[test]
+fn explain_binding_record_reports_produced_edges() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // `binding-check-a` is a link record: its explanation is the edge it
+    // produced, not a node vertex.
+    let report = explain_report(&home, "binding-check-a");
+
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["record"]["role"], "link");
+    // The binding record fans out to two edges: the verification
+    // attachment and the repair binding — both carry its provenance.
+    let edges = bundle["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{edges:?}");
+    assert!(
+        edges.iter().any(|e| {
+            e["edge"]["kind"] == "HasVerification" && e["to"]["source_id"] == "check-a"
+        })
+    );
+    assert!(edges.iter().any(|e| {
+        e["edge"]["kind"] == "Validates"
+            && e["from"]["source_id"] == "check-a"
+            && e["to"]["source_id"] == "repair-a"
+    }));
+    assert_eq!(report.status, rui::output::AnswerStatus::Answered);
+}
+
+#[test]
+fn explain_scan_cap_truncates_endpoint_resolution() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    let run = |cap: u64| {
+        query::explain_bounded(
+            &reader(&home),
+            &home.path().join("objects/sha256"),
+            &query::ExplainQuery { record: "repair-a" },
+            cap,
+        )
+        .unwrap()
+    };
+    let full = run(u64::MAX);
+    let full_edges = full.bundles[0]["edges"].as_array().unwrap().len();
+    assert!(full_edges > 1, "fixture must keep multiple incident edges");
+
+    // Cap two rows short of the full scan: the edge loop resolves
+    // every edge but the last before the budget check breaks it.
+    let report = run(full.rows_inspected.saturating_sub(2));
+    assert!(report.truncated);
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert_eq!(
+        report.bundles[0]["edges"].as_array().unwrap().len(),
+        full_edges - 1
+    );
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit"))
+    );
+}
+
+#[test]
+fn explain_unresolvable_artifact_is_distinguished() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // Replace the cited object file with a directory — the read fails
+    // for a reason other than absence (ErrorKind is platform-specific,
+    // e.g. IsADirectory, but never NotFound → unresolvable).
+    let cited = rui::protocol::sha256(
+        &fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+    let target = home.path().join("objects/sha256").join(&cited);
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+
+    let report = explain_report(&home, "repair-a");
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["artifacts"][0]["resolution"], "unresolvable");
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("unresolvable"))
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+fn registered_and_explain_synced() -> (tempfile::TempDir, Home) {
+    let (dir, home) = init_home();
+    let source_cfg = dir.path().join("source.toml");
+    fs::write(&source_cfg, "[source]\n").unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            "/bin/true",
+            "--config",
+            source_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    sync::sync(&home, &mut explain_source(), &Limits::default()).unwrap();
+    (dir, home)
+}
+
+#[test]
+fn cli_explain_reports_record() {
+    let (_dir, home) = registered_and_explain_synced();
+    let out = rui_home(
+        home.path(),
+        &[
+            "explain",
+            "--source",
+            "taisan-fixture",
+            "--record",
+            "f-plain",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = envelope(&out);
+    assert_eq!(env["schema_version"], "rui-output/1");
+    assert_eq!(env["query"]["command"], "explain");
+    assert_eq!(env["query"]["record"], "f-plain");
+    // The record answers, but its unplaced round reference keeps the
+    // status honest.
+    assert_eq!(env["answer"]["status"], "incomplete");
+    let bundle = &env["bundles"][0];
+    assert_eq!(bundle["record"]["source_id"], "f-plain");
+    assert!(bundle["edges"].is_array());
+    assert!(bundle["artifacts"].is_array());
+    assert_eq!(env["last_sync"], "checkpoint-explain");
+}
+
+#[test]
+fn cli_explain_never_synced_is_unanswerable() {
+    let (dir, home) = init_home();
+    let source_cfg = dir.path().join("source.toml");
+    fs::write(&source_cfg, "[source]\n").unwrap();
+    let out = rui_home(
+        home.path(),
+        &[
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            "/bin/true",
+            "--config",
+            source_cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let out = rui_home(
+        home.path(),
+        &["explain", "--source", "taisan-fixture", "--record", "x"],
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["answer"]["status"], "unanswerable");
+    assert!(env["bundles"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_explain_usage_errors() {
+    let (_dir, home) = init_home();
+    for (args, needle) in [
+        (
+            vec!["explain", "--source", "taisan-fixture"],
+            "missing required flag(s) --record",
+        ),
+        (
+            vec!["explain", "--record", "x"],
+            "missing required flag(s) --source",
+        ),
+        (
+            vec![
+                "explain",
+                "--source",
+                "s",
+                "--record",
+                "x",
+                "--finding",
+                "f",
+            ],
+            "--finding",
+        ),
+        (
+            vec!["explain", "--source", "s", "--record", "x", "--limit", "3"],
+            "--limit",
+        ),
+        (
+            vec!["explain", "--source", "s", "--record", "x", "extra"],
+            "unrecognized argument",
+        ),
+    ] {
+        let out = rui_home(home.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]

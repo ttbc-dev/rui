@@ -122,6 +122,28 @@ fn make_record(
     artifact_sha: &str,
     data: RecordData,
 ) -> Record {
+    let (source_id, revision, _) = rev;
+    make_record_with_refs(
+        change_seq,
+        rev,
+        record_kind,
+        assertion,
+        source_refs(artifact_sha, source_id, revision),
+        data,
+    )
+}
+
+/// `make_record` with explicit `source_refs` — needed when a record
+/// cites an artifact other than the shared `observations` bundle (the
+/// wire contract binds a source_ref's sha to its artifact's descriptor).
+fn make_record_with_refs(
+    change_seq: u64,
+    rev: Rev,
+    record_kind: RecordKind,
+    assertion: Assertion,
+    refs: Vec<SourceRef>,
+    data: RecordData,
+) -> Record {
     let (source_id, revision, revision_seq) = rev;
     let body = RecordBody {
         record_kind,
@@ -130,7 +152,7 @@ fn make_record(
         revision_seq,
         work_id: WORK.into(),
         assertion,
-        source_refs: source_refs(artifact_sha, source_id, revision),
+        source_refs: refs,
         data,
     };
     let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
@@ -315,6 +337,7 @@ fn main() {
         ("link-work-req", vec!["r1"]),
         ("link-work-inv", vec!["r1"]),
         ("binding-finding-inv", vec!["r1"]),
+        ("f-plain", vec!["r1"]),
     ] {
         let mut revs = Map::new();
         for revision in revisions {
@@ -2005,6 +2028,61 @@ fn main() {
         ],
         "expect": {"outcome": "accept"},
         "coverage": ["assertion", "retry", "pagination"]
+    }));
+
+    // --- explain export: record-level detail for R3 `explain` ---------
+    // Two standalone findings with no link records at all — `edges: []`
+    // must be emitted, not omitted. `f-plain` cites the served
+    // observations artifact (resolvable); `f-orphan` cites a digest the
+    // source never delivered (absent).
+    let ghost_sha = sha256(b"artifact bytes the source never delivered");
+    let explain_page = export_page(
+        ("snapshot-explain", 140, None),
+        vec![
+            entity(
+                3,
+                "f-plain",
+                finding_payload("rule-plain", None, vec![]),
+                sha,
+            ),
+            make_record_with_refs(
+                4,
+                ("f-orphan", "r1", 1),
+                RecordKind::Entity,
+                Assertion::Observed,
+                vec![SourceRef {
+                    artifact_id: "ghost".into(),
+                    sha256: ghost_sha,
+                    locator: Locator::JsonPointer {
+                        pointer: "/f-orphan/r1".into(),
+                    },
+                }],
+                RecordData::Entity {
+                    entity: finding_payload("rule-orphan", None, vec![]),
+                },
+            ),
+        ],
+        vec![],
+        vec![observations_descriptor.clone()],
+        vec![],
+        (None, Some("checkpoint-explain".into())),
+    );
+    let explain_file = write_pretty(
+        &dir.join("retrieval/explain.json"),
+        &doc(
+            export_request(None, None),
+            accepted_export_envelope(&explain_page, 1_700_005_000),
+        ),
+    );
+    file_shas.push(("retrieval/explain.json".into(), explain_file.clone()));
+    cases.push(json!({
+        "id": "retrieval-explain",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Self-contained snapshot for R3 explain: two standalone findings with no incident edges — one citing the served observations artifact (resolvable), one citing a digest the source never delivered (absent).",
+        "files": [{"path": "retrieval/explain.json", "sha256": explain_file}],
+        "expect": {"outcome": "accept"},
+        "coverage": ["artifact"]
     }));
 
     // --- error envelopes ---

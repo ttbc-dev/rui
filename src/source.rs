@@ -505,7 +505,7 @@ mod tests {
         let request = ArtifactRequest {
             protocol_version: ProtocolVersion::V1,
             artifact_id: "observations".to_string(),
-            sha256: "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2".to_string(),
+            sha256: "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4".to_string(),
         };
         let bytes = source
             .fetch_artifact(&request, Duration::from_secs(30))

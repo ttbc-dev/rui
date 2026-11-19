@@ -12,10 +12,13 @@
 
 use crate::graph::{GraphStore, LinkRow};
 use crate::model::{
-    Assertion, AssertionKind, Coverage, CoverageScope, Edge, EdgeKind, Node, NodeData, NodeKind,
+    Assertion, AssertionKind, Coverage, CoverageScope, Edge, EdgeKind, Locator, Node, NodeData,
+    NodeKind,
 };
 use crate::output::{AnswerStatus, RuiError};
+use crate::protocol::sha256;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 /// Default bundle cap (plan §8).
 pub const DEFAULT_BUNDLES: usize = 5;
@@ -1228,6 +1231,30 @@ pub fn recall_bounded(
     })
 }
 
+/// Resolve a citation locator against verified artifact bytes — the
+/// same rules the corpus invariant test pins: a JsonPointer must exist
+/// in the payload, a ByteRange must fit inside it.
+fn resolve_locator(locator: &Locator, bytes: &[u8]) -> Result<(), String> {
+    match locator {
+        Locator::JsonPointer(pointer) => {
+            let payload: serde_json::Value = serde_json::from_slice(bytes)
+                .map_err(|_| "payload is not valid JSON".to_string())?;
+            if payload.pointer(pointer).is_some() {
+                Ok(())
+            } else {
+                Err(format!("json pointer `{pointer}` does not resolve"))
+            }
+        }
+        Locator::ByteRange { start, end } => {
+            if start <= end && *end as usize <= bytes.len() {
+                Ok(())
+            } else {
+                Err(format!("byte range {start}..{end} exceeds the payload"))
+            }
+        }
+    }
+}
+
 /// Human-readable statement of one coverage row's impact.
 fn describe_coverage(cov: &Coverage) -> String {
     let scope = match &cov.scope {
@@ -1284,4 +1311,298 @@ fn serialize_bundle(b: &AttemptBundle) -> Result<serde_json::Value, RuiError> {
         "binding_edge": b.binding_edge,
         "verifications": verifications,
     }))
+}
+
+/// One `explain` request.
+pub struct ExplainQuery<'a> {
+    /// The record's `source_id`.
+    pub record: &'a str,
+}
+
+/// Answer `explain` against the committed index. Read-only;
+/// `objects_root` is the artifact object store (`objects/sha256`) the
+/// record's cited digests resolve against.
+pub fn explain(
+    store: &GraphStore,
+    objects_root: &Path,
+    query: &ExplainQuery<'_>,
+) -> Result<HistoryReport, RuiError> {
+    explain_bounded(store, objects_root, query, MAX_ROWS_SCANNED)
+}
+
+/// `explain` with an explicit scan cap — see [`history_bounded`].
+#[doc(hidden)]
+pub fn explain_bounded(
+    store: &GraphStore,
+    objects_root: &Path,
+    query: &ExplainQuery<'_>,
+    max_rows: u64,
+) -> Result<HistoryReport, RuiError> {
+    let mut inspected: u64 = 0;
+    let mut missing: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    let state = store.source_state()?;
+    let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
+    let coverage = store.coverage()?;
+    inspected = inspected.saturating_add(coverage.len() as u64);
+
+    // ---- resolve the record in the ledger -------------------------------
+    // incident_edges scans the link ledger again for edge selection —
+    // both passes are counted honestly rather than deduplicated.
+    let rows = store.ledger_rows()?;
+    inspected = inspected.saturating_add(rows.len() as u64);
+    let latest = rows
+        .iter()
+        .filter(|r| r.source_id == query.record)
+        .max_by_key(|r| r.revision_seq);
+
+    let Some(latest) = latest else {
+        // Same absent convention as history: record-scope gaps mean the
+        // record may never have reached us — abstain rather than claim
+        // absence (plan §8). Artifact gaps are warnings.
+        let status = if last_sync.is_none() {
+            missing.push("no sync has committed to this home".to_string());
+            AnswerStatus::Unanswerable
+        } else {
+            // A gap scoped to the queried record itself, or the retained
+            // history boundary, undermines any absence claim — abstain.
+            // A gap on another record does not; it surfaces as a warning.
+            let mut record_gaps = false;
+            for cov in &coverage {
+                match &cov.scope {
+                    CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                        "artifact {artifact_id} not retrievable: {}",
+                        cov.reason
+                    )),
+                    CoverageScope::Revision { source_id, .. }
+                        if source_id.as_str() != query.record =>
+                    {
+                        warnings.push(describe_coverage(cov));
+                    }
+                    _ => {
+                        record_gaps = true;
+                        missing.push(describe_coverage(cov));
+                    }
+                }
+            }
+            if record_gaps {
+                AnswerStatus::Abstained
+            } else {
+                AnswerStatus::Unanswerable
+            }
+        };
+        return Ok(HistoryReport {
+            status,
+            bundles: Vec::new(),
+            last_sync,
+            coverage,
+            missing_conditions: missing,
+            warnings,
+            truncated: false,
+            dropped_bundles: 0,
+            rows_inspected: inspected,
+        });
+    };
+
+    // ---- the record's typed view ----------------------------------------
+    // Only `node` records have a standalone vertex. Folded entities and
+    // link/binding records are real ledger records whose detail lives in
+    // the parents they folded into or the edges they produced — the role
+    // is itself a complete answer, reported as a warning (their cited
+    // refs live only inside the record body the ledger does not store,
+    // so they cannot be resolved independently).
+    let node = if latest.role == "node" {
+        let n = store.latest_node(query.record)?;
+        inspected = inspected.saturating_add(1);
+        if n.is_none() {
+            missing.push(format!(
+                "record `{}` is stored as a node but has no vertex — store inconsistency",
+                query.record
+            ));
+        }
+        n
+    } else {
+        warnings.push(format!(
+            "record `{}` is stored as a `{}` record with no standalone vertex; its citations are not independently resolvable",
+            query.record, latest.role
+        ));
+        None
+    };
+
+    // ---- cited artifacts resolve against the object store ---------------
+    let mut artifacts: Vec<serde_json::Value> = Vec::new();
+    if let Some(n) = &node {
+        for r in &n.provenance.source_refs {
+            if inspected >= max_rows {
+                truncated = true;
+                missing.push("scan limit reached while resolving cited artifacts".to_string());
+                break;
+            }
+            inspected = inspected.saturating_add(1);
+            let path = objects_root.join(r.sha256.as_str());
+            let mut detail = String::new();
+            let resolution = match std::fs::read(&path) {
+                Ok(bytes) if sha256(&bytes) == r.sha256.as_str() => {
+                    // Digest match proves the bytes — the locator must
+                    // still resolve inside them, or the citation points
+                    // at a fragment the artifact does not carry.
+                    match resolve_locator(&r.locator, &bytes) {
+                        Ok(()) => "resolvable",
+                        Err(why) => {
+                            detail = format!(" ({why})");
+                            "unresolvable"
+                        }
+                    }
+                }
+                Ok(_) => "tampered",
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
+                // One unreadable artifact is answer content, not a store
+                // failure — the same granularity as absent/tampered. Keep
+                // the io error kind so the cause stays diagnosable.
+                Err(e) => {
+                    detail = format!(" ({:?})", e.kind());
+                    "unresolvable"
+                }
+            };
+            if resolution != "resolvable" {
+                missing.push(format!(
+                    "artifact {} cited by record `{}` is {resolution}{detail}",
+                    r.artifact_id, query.record
+                ));
+            }
+            artifacts.push(serde_json::json!({
+                "artifact_id": r.artifact_id,
+                "sha256": r.sha256,
+                "locator": r.locator,
+                "resolution": resolution,
+            }));
+        }
+    }
+
+    // ---- incident edges --------------------------------------------------
+    // ledger_scanned already counts both the link-ledger pass and every
+    // edge row the endpoint predicate read — the kept edges are a subset
+    // of those rows, so they are not added again here.
+    let (edges, ledger_scanned) = store.incident_edges(query.record)?;
+    inspected = inspected.saturating_add(ledger_scanned);
+    let mut edge_reports: Vec<serde_json::Value> = Vec::new();
+    for e in &edges {
+        if inspected >= max_rows {
+            truncated = true;
+            missing.push("scan limit reached while resolving incident edges".to_string());
+            break;
+        }
+        let from = store.node_at(&e.from)?;
+        let to = store.node_at(&e.to)?;
+        inspected = inspected.saturating_add(2);
+        if from.is_none() || to.is_none() {
+            missing.push(format!(
+                "edge {} has an endpoint missing from the store",
+                e.id.as_str()
+            ));
+        }
+        edge_reports.push(serde_json::json!({
+            "edge": e,
+            "from": endpoint(&e.from, from.as_ref()),
+            "to": endpoint(&e.to, to.as_ref()),
+        }));
+    }
+
+    // Declared gaps on the queried record: a revision-scoped gap can
+    // name a revision that never reached us — possibly newer than the
+    // stored `latest` — so "current" is only claimed against what was
+    // actually committed. History-boundary and other records' gaps do
+    // not threaten the present record's current view; they warn.
+    for cov in &coverage {
+        match &cov.scope {
+            CoverageScope::Revision {
+                source_id,
+                revision,
+            } if source_id.as_str() == query.record => {
+                // Only a gap that can hide evidence this answer uses is
+                // a missing condition: the presented `latest` revision,
+                // or a revision that never committed (possibly newer).
+                // A gap naming a committed older revision does not
+                // threaten the current view — warn like history does.
+                let committed_older = rows.iter().any(|r| {
+                    r.source_id == query.record
+                        && r.revision.as_str() == revision.as_str()
+                        && r.revision != latest.revision
+                });
+                if committed_older {
+                    warnings.push(describe_coverage(cov));
+                } else {
+                    missing.push(describe_coverage(cov));
+                }
+            }
+            CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                "artifact {artifact_id} not retrievable: {}",
+                cov.reason
+            )),
+            // History boundary and other records' gaps do not threaten
+            // this record's own view — surfaced as warnings, mirroring
+            // the absent path.
+            CoverageScope::History { .. } | CoverageScope::Revision { .. } => {
+                warnings.push(describe_coverage(cov));
+            }
+        }
+    }
+
+    let status = if truncated || !missing.is_empty() {
+        AnswerStatus::Incomplete
+    } else {
+        AnswerStatus::Answered
+    };
+
+    let bundle = serde_json::json!({
+        "record": {
+            "source_id": query.record,
+            "revision": latest.revision,
+            "revision_seq": latest.revision_seq,
+            "body_sha256": latest.body_sha256,
+            "role": latest.role,
+            "node": node,
+        },
+        "artifacts": artifacts,
+        "edges": edge_reports,
+    });
+
+    missing.sort();
+    missing.dedup();
+    warnings.sort();
+    warnings.dedup();
+
+    Ok(HistoryReport {
+        status,
+        bundles: vec![bundle],
+        last_sync,
+        coverage,
+        missing_conditions: missing,
+        warnings,
+        truncated,
+        dropped_bundles: 0,
+        rows_inspected: inspected,
+    })
+}
+
+/// One resolved edge endpoint: the vertex id plus the source revision it
+/// was written against, or null when the vertex is gone (an integrity
+/// problem reported alongside, never silently rewritten).
+fn endpoint(id: &crate::model::NodeId, node: Option<&Node>) -> serde_json::Value {
+    match node {
+        Some(n) => serde_json::json!({
+            "id": id,
+            "source_id": n.provenance.identity.source_id,
+            "revision": n.provenance.identity.revision,
+            "missing": false,
+        }),
+        None => serde_json::json!({
+            "id": id,
+            "source_id": null,
+            "revision": null,
+            "missing": true,
+        }),
+    }
 }

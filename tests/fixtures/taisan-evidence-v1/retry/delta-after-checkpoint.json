@@ -19,8 +19,8 @@
       "installation_id": "install-fixture",
       "links": [
         {
-          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"delta-addresses\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/delta-addresses/r1\"}}],\"operation\":\"link\",\"relation\":\"repair_addresses_finding\",\"from\":{\"source_id\":\"repair-c\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-a\",\"revision\":\"r2\"}}\n",
-          "body_sha256": "a285b04ebf5f2429c5ab82b7776531f58ea00c215dbcee8165b902c52be02238",
+          "body_json": "{\"record_kind\":\"link\",\"source_id\":\"delta-addresses\",\"revision\":\"r1\",\"revision_seq\":1,\"work_id\":\"work-ledger-check\",\"assertion\":{\"kind\":\"observed\"},\"source_refs\":[{\"artifact_id\":\"observations\",\"sha256\":\"f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4\",\"locator\":{\"kind\":\"json_pointer\",\"pointer\":\"/delta-addresses/r1\"}}],\"operation\":\"link\",\"relation\":\"repair_addresses_finding\",\"from\":{\"source_id\":\"repair-c\",\"revision\":\"r1\"},\"to\":{\"source_id\":\"finding-a\",\"revision\":\"r2\"}}\n",
+          "body_sha256": "3d473d9093b743a2775e9998c0d15502201b846c80a9d1bac7032616a1344eb5",
           "change_seq": 45,
           "revision": "r1",
           "revision_seq": 1,
