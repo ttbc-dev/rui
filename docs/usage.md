@@ -10,6 +10,8 @@ the live-acceptance gate.
 rui --help
 ```
 
+(excerpt)
+
 ```text
 Commands:
   init                     Create the rui home layout
@@ -42,6 +44,13 @@ a partially provisioned home. Home resolution order is `--home`, then
 rui source add taisan --id taisan-local --bin /path/to/taisan --config /path/to/taisan.toml --home /tmp/rui-demo
 ```
 
+To reproduce this command, both paths must exist — create two empty
+placeholder files first:
+
+```sh
+touch /path/to/taisan /path/to/taisan.toml && chmod +x /path/to/taisan
+```
+
 ```json
 {"schema_version":"rui-output/1","query":{"command":"source add","home":"/tmp/rui-demo","id":"taisan-local","kind":"taisan"},"source":"taisan-local","last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":261}
 ```
@@ -68,16 +77,20 @@ graph transaction (see `docs/architecture.md`).
 The export API is still a proposal
 (`docs/taisan-evidence-export-proposal.md`). Until a compatible taisan
 CLI is installed, `sync` fails as a *classified* error, never a crash
-and never a fabricated success:
+and never a fabricated success. Pointing it at the empty placeholder
+from step 2 — a stub that exits 0 while writing undecodable output —
+yields:
 
 ```text
 error: source response failed wire validation: InvalidJson
-# exit 2 — the stub emitted undecodable output
 ```
 
-Failure modes are distinguishable: an unreachable or hanging source is
-exit 3, an identity/epoch/digest conflict is exit 5, and a busy lock or
-local store fault is exit 4 (see the exit table below).
+That is exit 2 (the producer's output was invalid on a zero exit); the
+same undecodable output on a non-zero exit is a source failure, exit 3.
+Failure modes are distinguishable: contract and bound violations are
+exit 2, an unreachable or hanging source is exit 3, a local store fault
+or busy lock is exit 4, and an identity/epoch/digest conflict is exit 5
+(see the exit table below).
 
 ## 4. Search the committed index
 
@@ -146,13 +159,15 @@ to stdout. `answer.status` is one of:
 | `answered` | The query was answered with complete grounds. |
 | `incomplete` | Candidates exist but lack repairs or verifications. |
 | `abstained` | Nothing matched within the known search scope. |
-| `unanswerable` | The queried record is absent from the committed index. |
+| `unanswerable` | The queried record is absent from the committed index — including the case where no sync has committed yet. |
 
 `last_sync` appears in **every** answer — this is the stale-index rule:
-an answer always names the committed checkpoint it was computed from
-(`null` only when no sync has ever committed). `coverage` names the
-declared gaps in the committed evidence so partial history stays
-partial. `missing_conditions` lists why a claim could not be made;
+an answer always carries the committed checkpoint string it was
+computed from (`null` only when no sync has ever committed). `coverage`
+names the declared gaps in the committed evidence so partial history
+stays partial — its shape is per-scope: source-less commands such as
+`init` emit `"coverage": {}`, while source-scoped answers carry
+`"coverage": {"rows": [...]}`. `missing_conditions` lists why a claim could not be made;
 `warnings` carries non-fatal notes (unresolvable artifacts, other
 records' gaps). A truncated answer reports `truncated: true` and
 `dropped_bundles`; it never silently pretends completeness.
@@ -165,8 +180,13 @@ stderr and the process exits with a class code:
 | 0 | success | A normal answer of any status — including `unanswerable` and `abstained`. |
 | 2 | usage | Unknown arguments, missing required flags, both `--invariant` and `--category`, an out-of-range `--limit`; also contract/bound violations from the source (malformed or oversized output, `record_too_large`, `artifact_too_large`, configured limit exceeded). |
 | 3 | source | The source could not be reached or timed out (`snapshot_expired` after the one transparent restart, `invalid_cursor`, a declared-available artifact it cannot serve). |
-| 4 | store | Local store fault or an incompatible lock held (`busy`). |
+| 4 | store | Local store fault or an incompatible lock held. |
 | 5 | conflict | Stored identity or integrity conflict — `checkpoint_expired`, `installation_mismatch`, `epoch_mismatch`, `digest_mismatch`, duplicate revision identities. A separate home is required for a new history generation; there is no auto-reset. |
+
+These are the only classes the CLI emits — `docs/architecture.md` and
+`docs/source-contract.md` name conditions *within* them (`schema`,
+`busy`) as reason labels for the exit class, not additional classes:
+`schema` conditions land in exit 2 and `busy` in exit 4.
 
 The full per-condition mapping lives in `docs/source-contract.md`; the
 recovery matrix lives in `docs/architecture.md`.

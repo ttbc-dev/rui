@@ -4,8 +4,9 @@ Status: implemented for the fake-executable contract; live interop is
 separately gated (issue #26). This document describes what the current
 code assumes the source guarantees and how it classifies every outcome
 of a source call into commit, archive-with-coverage, or fail — every
-reason code below is exercised by the fake-executable suite in
-`tests/source_process.rs`. The authoritative producer-side proposal is
+proposal reason code is exercised by the fake-executable suite
+(`tests/source_process.rs::every_reason_code_has_a_failing_fake_case`,
+which iterates all `ErrorCode` variants). The authoritative producer-side proposal is
 `docs/taisan-evidence-export-proposal.md`; if the wire schema changes
 during taisan implementation, this document and the protocol fixtures
 change in the same commit (plan §5).
