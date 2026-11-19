@@ -23,15 +23,18 @@ Commands:
   init                     Create the rui home layout
   source add <kind>        Register the evidence source (kind: taisan)
   history                  Repair attempts and verifications for a finding
+  recall                   Findings matching an invariant or category, with their repair evidence
 
 Options:
       --home PATH          rui home directory (env: RUI_HOME; default: XDG data dir)
       --id ID              Source identifier (source add)
       --bin PATH           Source executable (source add)
       --config PATH        Source config file (source add)
-      --source ID          Registered source id (history)
+      --source ID          Registered source id (history, recall)
       --finding KEY        Finding's source finding key (history)
-      --limit N            Maximum answer bundles 1-20 (history; default 5)
+      --invariant ID       Invariant id to match findings by (recall; exclusive with --category)
+      --category CATEGORY  Finding category to match (recall; exclusive with --invariant)
+      --limit N            Maximum answer bundles 1-20 (history, recall; default 5)
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -55,6 +58,18 @@ enum Command {
         finding: String,
         limit: usize,
     },
+    Recall {
+        home: Option<PathBuf>,
+        source: String,
+        target: RecallMatch,
+        limit: usize,
+    },
+}
+
+/// The `recall` match selector — exactly one flag, resolved at parse time.
+enum RecallMatch {
+    Invariant(String),
+    Category(String),
 }
 
 pub fn run<I, S>(args: I, stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode
@@ -101,6 +116,18 @@ where
         } => run_command(home, stdout, stderr, |home, query| {
             history_command(home, query, &source, &finding, limit)
         }),
+        Command::Recall {
+            home,
+            source,
+            target,
+            limit,
+        } => run_command(home, stdout, stderr, |home, query| {
+            let target = match &target {
+                RecallMatch::Invariant(id) => query::RecallTarget::Invariant(id.as_str()),
+                RecallMatch::Category(cat) => query::RecallTarget::Category(cat.as_str()),
+            };
+            recall_command(home, query, &source, target, limit)
+        }),
     }
 }
 
@@ -119,6 +146,8 @@ where
     let mut config: Option<PathBuf> = None;
     let mut source: Option<String> = None;
     let mut finding: Option<String> = None;
+    let mut invariant: Option<String> = None;
+    let mut category: Option<String> = None;
     let mut limit: Option<String> = None;
 
     while let Some(arg) = iter.next() {
@@ -150,6 +179,14 @@ where
                 reject_duplicate(&finding, flag)?;
                 finding = Some(text_value(&mut iter, flag)?);
             }
+            Some(flag @ "--invariant") => {
+                reject_duplicate(&invariant, flag)?;
+                invariant = Some(text_value(&mut iter, flag)?);
+            }
+            Some(flag @ "--category") => {
+                reject_duplicate(&category, flag)?;
+                category = Some(text_value(&mut iter, flag)?);
+            }
             Some(flag @ "--limit") => {
                 reject_duplicate(&limit, flag)?;
                 limit = Some(text_value(&mut iter, flag)?);
@@ -175,6 +212,8 @@ where
                     ("--config", config.is_some()),
                     ("--source", source.is_some()),
                     ("--finding", finding.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
                     ("--limit", limit.is_some()),
                 ],
                 "without a command",
@@ -189,6 +228,8 @@ where
                     ("--config", config.is_some()),
                     ("--source", source.is_some()),
                     ("--finding", finding.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
                     ("--limit", limit.is_some()),
                 ],
                 "for `init`",
@@ -201,6 +242,8 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
                 ],
                 "for `history`",
             )?;
@@ -218,21 +261,7 @@ where
                     missing.join(", ")
                 )));
             }
-            let limit = match limit {
-                None => query::DEFAULT_BUNDLES,
-                Some(raw) => {
-                    let n: usize = raw.parse().map_err(|_| {
-                        RuiError::usage(format!("invalid --limit `{raw}`: expected a number"))
-                    })?;
-                    if !(1..=query::MAX_BUNDLES).contains(&n) {
-                        return Err(RuiError::usage(format!(
-                            "--limit must be 1..={}, got {n}",
-                            query::MAX_BUNDLES
-                        )));
-                    }
-                    n
-                }
-            };
+            let limit = parse_limit(limit.as_deref())?;
             Ok(Command::History {
                 home,
                 source: source.unwrap(),
@@ -240,7 +269,44 @@ where
                 limit,
             })
         }
-        [cmd, extra, ..] if cmd == "history" => {
+        [cmd] if cmd == "recall" => {
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                    ("--finding", finding.is_some()),
+                ],
+                "for `recall`",
+            )?;
+            let Some(source) = source else {
+                return Err(RuiError::usage(
+                    "missing required flag --source for `recall`".to_string(),
+                ));
+            };
+            let target = match (invariant, category) {
+                (Some(id), None) => RecallMatch::Invariant(id),
+                (None, Some(cat)) => RecallMatch::Category(cat),
+                (Some(_), Some(_)) => {
+                    return Err(RuiError::usage(
+                        "--invariant and --category are mutually exclusive".to_string(),
+                    ));
+                }
+                (None, None) => {
+                    return Err(RuiError::usage(
+                        "exactly one of --invariant or --category is required".to_string(),
+                    ));
+                }
+            };
+            let limit = parse_limit(limit.as_deref())?;
+            Ok(Command::Recall {
+                home,
+                source,
+                target,
+                limit,
+            })
+        }
+        [cmd, extra, ..] if cmd == "history" || cmd == "recall" => {
             Err(RuiError::usage(format!("unrecognized argument `{extra}`")))
         }
         [cmd, extra, ..] if cmd == "init" => {
@@ -256,6 +322,8 @@ where
                 &[
                     ("--source", source.is_some()),
                     ("--finding", finding.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
                     ("--limit", limit.is_some()),
                 ],
                 "for `source add`",
@@ -342,6 +410,25 @@ fn reject_duplicate<T>(seen: &Option<T>, flag: &str) -> Result<(), RuiError> {
 /// Reject flags that do not belong to the parsed command. `flags` lists
 /// `(flag name, was supplied)` pairs for every flag the command does not
 /// accept.
+/// Parse `--limit`: default 5, valid range 1..=MAX_BUNDLES (plan §8).
+fn parse_limit(raw: Option<&str>) -> Result<usize, RuiError> {
+    match raw {
+        None => Ok(query::DEFAULT_BUNDLES),
+        Some(raw) => {
+            let n: usize = raw.parse().map_err(|_| {
+                RuiError::usage(format!("invalid --limit `{raw}`: expected a number"))
+            })?;
+            if !(1..=query::MAX_BUNDLES).contains(&n) {
+                return Err(RuiError::usage(format!(
+                    "--limit must be 1..={}, got {n}",
+                    query::MAX_BUNDLES
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
 fn reject_command_flags(flags: &[(&str, bool)], context: &str) -> Result<(), RuiError> {
     let used: Vec<&str> = flags
         .iter()
@@ -519,19 +606,83 @@ fn history_command(
     // A home that was initialized but never synced has an empty `graph/`:
     // relate's read-only open refuses missing stores, and an empty index
     // is the honest `unanswerable` state rather than an error.
+    let report = read_graph(home, |store| {
+        query::history(store, &HistoryQuery { finding, limit })
+    })?;
+    report_envelope(query, source, report)
+}
+
+/// `rui recall --source ID (--invariant ID | --category CAT) [--limit N]`:
+/// findings matching the anchor plus their repair-attempt evidence —
+/// read-only under the shared home lock, same as `history`.
+fn recall_command(
+    home: &Home,
+    mut query: serde_json::Map<String, serde_json::Value>,
+    source: &str,
+    target: query::RecallTarget<'_>,
+    limit: usize,
+) -> Result<OutputEnvelope, RuiError> {
+    home.validate()?;
+    let mut home_lock = HomeLock::open(&home.lock_path())?;
+    let _guard = home_lock.acquire(LockMode::Shared)?;
+    let config = Config::load(&home.config_path())?;
+    match config.source.as_ref() {
+        Some(registered) if registered.id == source => {}
+        Some(registered) => {
+            return Err(RuiError::usage(format!(
+                "unknown source `{source}` (registered: `{}`)",
+                registered.id
+            )));
+        }
+        None => {
+            return Err(RuiError::usage(
+                "no source registered: run `rui source add` first".to_string(),
+            ));
+        }
+    }
+
+    query.insert("command".to_string(), "recall".into());
+    match &target {
+        query::RecallTarget::Invariant(id) => {
+            query.insert("invariant".to_string(), (*id).into());
+        }
+        query::RecallTarget::Category(cat) => {
+            query.insert("category".to_string(), (*cat).into());
+        }
+    }
+    query.insert("limit".to_string(), serde_json::Value::from(limit as u64));
+
+    let report = read_graph(home, |store| {
+        query::recall(store, &query::RecallQuery { target, limit })
+    })?;
+    report_envelope(query, source, report)
+}
+
+/// Open the committed index read-only and run one query over it, or
+/// answer `unanswerable` when no sync has ever committed.
+fn read_graph(
+    home: &Home,
+    run: impl FnOnce(&GraphStore) -> Result<query::HistoryReport, RuiError>,
+) -> Result<query::HistoryReport, RuiError> {
     let graph_dir = home.path().join("graph");
     let empty = graph_dir
         .read_dir()
         .map_err(|e| RuiError::store(format!("read graph dir: {e}")))?
         .next()
         .is_none();
-    let report = if empty {
-        query::no_index_report()
-    } else {
-        let store = GraphStore::open_read_only(&graph_dir)?;
-        query::history(&store, &HistoryQuery { finding, limit })?
-    };
+    if empty {
+        return Ok(query::no_index_report());
+    }
+    let store = GraphStore::open_read_only(&graph_dir)?;
+    run(&store)
+}
 
+/// The §8 envelope around a resolved answer report.
+fn report_envelope(
+    query: serde_json::Map<String, serde_json::Value>,
+    source: &str,
+    report: query::HistoryReport,
+) -> Result<OutputEnvelope, RuiError> {
     let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), report.status);
     envelope.last_sync = report.last_sync;
     envelope.bundles = report.bundles;

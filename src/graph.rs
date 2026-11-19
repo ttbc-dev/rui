@@ -702,6 +702,7 @@ impl GraphStore {
             .min(result.rows.len());
         let truncated = result.rows.len() > keep;
         let rows = &result.rows[..keep];
+        let mut inspected = keep as u64;
         let mut latest: HashMap<String, (u64, &Value, bool)> = HashMap::new();
         for row in rows {
             let sid = prop_str(&row[1], "node.source_id")?;
@@ -718,6 +719,37 @@ impl GraphStore {
                 }
             }
         }
+        // The current revision of a record is its max `revision_seq`
+        // across ALL kinds — the kind-labeled scan above only sees this
+        // kind's revisions, so a newer revision stored under another
+        // kind's label would leave a stale winner. Verify each
+        // candidate's kind-max sequence against the global max for its
+        // source_id: one aggregated row per candidate.
+        if !latest.is_empty() {
+            let mut params = BTreeMap::new();
+            params.insert(
+                "sids".to_string(),
+                Value::List(Arc::new(
+                    latest.keys().map(|s| v_str(s.as_str())).collect::<Vec<_>>(),
+                )),
+            );
+            let result = conn
+                .query_with_params(
+                    "UNWIND $sids AS sid MATCH (n:Node {source_id: sid}) \
+                     RETURN n.source_id, max(n.revision_seq) AS max_seq",
+                    params,
+                )
+                .map_err(store_err)?;
+            inspected = inspected.saturating_add(result.rows.len() as u64);
+            let mut global_max: HashMap<String, u64> = HashMap::new();
+            for row in &result.rows {
+                global_max.insert(
+                    prop_str(&row[0], "node.source_id")?,
+                    prop_u64(&row[1], "node.max_seq")?,
+                );
+            }
+            latest.retain(|sid, (seq, _, _)| global_max.get(sid).is_some_and(|m| m == seq));
+        }
         let mut nodes = Vec::new();
         for (_, (_, payload, retracted)) in latest {
             if !retracted {
@@ -731,7 +763,7 @@ impl GraphStore {
                 .as_str()
                 .cmp(b.provenance.identity.source_id.as_str())
         });
-        Ok((nodes, keep as u64, truncated))
+        Ok((nodes, inspected, truncated))
     }
 
     /// All asserted edges of one kind: the edges each link record's

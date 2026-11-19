@@ -194,6 +194,31 @@ fn link(
     )
 }
 
+/// `link` with an explicit assertion — observed is the default; the
+/// recall fixture needs human_inference/model_interpretation edges.
+fn link_as(
+    change_seq: u64,
+    rev: Rev,
+    relation: Relation,
+    from: (&str, &str),
+    to: (&str, &str),
+    assertion: Assertion,
+    artifact_sha: &str,
+) -> Record {
+    make_record(
+        change_seq,
+        rev,
+        RecordKind::Link,
+        assertion,
+        artifact_sha,
+        RecordData::Link {
+            relation,
+            from: revision_ref(from.0, from.1),
+            to: revision_ref(to.0, to.1),
+        },
+    )
+}
+
 fn sort_records(records: &mut [Record]) {
     records.sort_by(|a, b| {
         (a.change_seq, &a.source_id, &a.revision).cmp(&(b.change_seq, &b.source_id, &b.revision))
@@ -1426,6 +1451,560 @@ fn main() {
         "files": [{"path": "retrieval/retract-bindings.json", "sha256": retract_file}],
         "expect": {"outcome": "accept"},
         "coverage": ["tombstone", "retry"]
+    }));
+
+    // --- recall export: matching by invariant/category for R3 `recall` --
+    // Six observed findings share category `contract-mismatch`, plus a
+    // human-inference finding with the same category and a
+    // model-interpretation finding that can never ground a match — more
+    // than the default bundle cap, so `recall --category` truncates with
+    // a dropped_bundles count. Three violates bindings reach invariant
+    // `inv-1` by observed, human-inference and model-interpretation
+    // edges; `inv-3` is declared but never violated (abstained anchor);
+    // f-nc declares no category at all (cannot be excluded).
+    let human = |rationale: &str| Assertion::HumanInference {
+        author: "operator-a".into(),
+        tool: "taisan-review".into(),
+        version: "1.0.0".into(),
+        rationale: rationale.into(),
+    };
+    let model = |rationale: &str| Assertion::ModelInterpretation {
+        author: "taisan-interpret".into(),
+        tool: "taisan-interpret".into(),
+        version: "0.9.0".into(),
+        rationale: rationale.into(),
+    };
+    let finding_payload = |key: &str, category: Option<&str>, invariants: Vec<RevisionRef>| {
+        EntityPayload::FindingOccurrence {
+            occurrence_id: key.replace("rule-", "finding-"),
+            source_finding_key: key.into(),
+            round: revision_ref("round-rc", "r1"),
+            reviewed_head: Some("head-rc0".into()),
+            body: Some(format!("Synthetic finding {key}.")),
+            disposition: Disposition::Open,
+            category: category.map(str::to_string),
+            invariants,
+        }
+    };
+    let mut recall_entities = vec![
+        entity(
+            60,
+            "work",
+            EntityPayload::Work {
+                work_id: WORK.into(),
+                version: 1,
+                intent: Some("Reconcile the synthetic ledger.".into()),
+                requirements: vec![],
+                constraints: vec![
+                    revision_ref("inv-1", "r1"),
+                    revision_ref("inv-2", "r1"),
+                    revision_ref("inv-3", "r1"),
+                ],
+                dispatch_source: None,
+            },
+            sha,
+        ),
+        entity(
+            60,
+            "inv-1",
+            EntityPayload::Invariant {
+                invariant_id: "inv-1".into(),
+                text: Some("Ledger assertions hold under retry.".into()),
+                category: Some("ledger".into()),
+                provenance: Provenance::Annotation,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            60,
+            "inv-2",
+            EntityPayload::Invariant {
+                invariant_id: "inv-2".into(),
+                text: Some("Ledger events commit in order.".into()),
+                category: Some("ordering".into()),
+                provenance: Provenance::Annotation,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            60,
+            "inv-3",
+            EntityPayload::Invariant {
+                invariant_id: "inv-3".into(),
+                text: Some("Declared but never violated.".into()),
+                category: None,
+                provenance: Provenance::Annotation,
+                source_revision: None,
+            },
+            sha,
+        ),
+        entity(
+            61,
+            "exec-rc",
+            EntityPayload::Execution {
+                execution_id: "exec-rc".into(),
+                work: revision_ref("work", "r1"),
+                state: State::Passed,
+                outcome: None,
+                base_head: Some("head-rc0".into()),
+                result_head: Some("head-rc2".into()),
+                started_at: None,
+                finished_at: None,
+            },
+            sha,
+        ),
+        entity(
+            61,
+            "invoke-rc",
+            EntityPayload::Invocation {
+                invocation_id: "invoke-rc".into(),
+                execution: revision_ref("exec-rc", "r1"),
+                process_attempt_id: "process-rc-1".into(),
+                state: State::Passed,
+            },
+            sha,
+        ),
+        entity(
+            62,
+            "round-rc",
+            EntityPayload::ReviewRound {
+                round_id: "round-rc".into(),
+                execution: revision_ref("exec-rc", "r1"),
+                change_id: "change-rc".into(),
+                reviewed_head: Some("head-rc0".into()),
+                completeness: Completeness::Complete,
+                observation_id: None,
+            },
+            sha,
+        ),
+    ];
+    // Twenty observed contract findings — one attempt each — so the
+    // grounded match set exceeds the 20-bundle cap: recall must collect
+    // uncapped and drop the §8-order tail, not whatever the collection
+    // order produced first. The first six keep the original seqs; the
+    // rest sit above the special-case findings (69–75).
+    for (i, seq) in (1..=20u64).map(|i| (i, if i <= 6 { 62 + i } else { 83 + i })) {
+        let sid = format!("f-c{i}");
+        let mut payload = finding_payload(
+            &format!("rule-contract-{i}"),
+            Some("contract-mismatch"),
+            vec![],
+        );
+        if let EntityPayload::FindingOccurrence { occurrence_id, .. } = &mut payload {
+            *occurrence_id = sid.clone();
+        }
+        recall_entities.push(entity(seq, &sid, payload, sha));
+    }
+    recall_entities.push(entity(
+        69,
+        "f-i1",
+        finding_payload("rule-inv-alpha", None, vec![revision_ref("inv-1", "r1")]),
+        sha,
+    ));
+    recall_entities.push(entity(
+        70,
+        "f-hi",
+        finding_payload("rule-inv-hint", None, vec![revision_ref("inv-1", "r1")]),
+        sha,
+    ));
+    recall_entities.push(entity(
+        71,
+        "f-mi",
+        finding_payload("rule-inv-phantom", None, vec![revision_ref("inv-1", "r1")]),
+        sha,
+    ));
+    recall_entities.push(entity(
+        72,
+        "f-i2",
+        finding_payload("rule-inv-order", None, vec![revision_ref("inv-2", "r1")]),
+        sha,
+    ));
+    recall_entities.push(entity(
+        73,
+        "f-nc",
+        finding_payload("rule-none", None, vec![]),
+        sha,
+    ));
+    // Category is declared but the whole record is model interpretation:
+    // it can never ground a --category match.
+    recall_entities.push(entity_rev(
+        74,
+        ("f-mi2", "r1", 1),
+        model("Model classified the finding category."),
+        finding_payload("rule-contract-phantom", Some("contract-mismatch"), vec![]),
+        sha,
+    ));
+    // A human-inference finding: it grounds a --category match, rendered
+    // explicitly as inference.
+    recall_entities.push(entity_rev(
+        75,
+        ("f-hc", "r1", 1),
+        human("Operator classified the finding category."),
+        finding_payload("rule-contract-hint", Some("contract-mismatch"), vec![]),
+        sha,
+    ));
+    // A grounded match with no repair attempt (inv-4 <- f-i3), and an
+    // invariant whose current revision is r2 while its only violates
+    // edge binds the stale r1 (inv-5 <- f-i4): the edge is not a match.
+    recall_entities.push(entity(
+        84,
+        "inv-4",
+        EntityPayload::Invariant {
+            invariant_id: "inv-4".into(),
+            text: Some("Violated but never repaired.".into()),
+            category: None,
+            provenance: Provenance::Annotation,
+            source_revision: None,
+        },
+        sha,
+    ));
+    recall_entities.push(entity(
+        84,
+        "inv-5",
+        EntityPayload::Invariant {
+            invariant_id: "inv-5".into(),
+            text: Some("Renegotiated invariant text.".into()),
+            category: None,
+            provenance: Provenance::Annotation,
+            source_revision: None,
+        },
+        sha,
+    ));
+    recall_entities.push(entity_rev(
+        85,
+        ("inv-5", "r2", 2),
+        Assertion::Observed,
+        EntityPayload::Invariant {
+            invariant_id: "inv-5".into(),
+            text: Some("Renegotiated invariant text, revision two.".into()),
+            category: None,
+            provenance: Provenance::Annotation,
+            source_revision: None,
+        },
+        sha,
+    ));
+    recall_entities.push(entity(
+        86,
+        "f-i3",
+        finding_payload("rule-inv-nowork", None, vec![revision_ref("inv-4", "r1")]),
+        sha,
+    ));
+    recall_entities.push(entity(
+        87,
+        "f-i4",
+        finding_payload("rule-inv-stale", None, vec![revision_ref("inv-5", "r1")]),
+        sha,
+    ));
+    // One attempt + one bound verification per grounded finding.
+    for (seq, repair, _finding, head, state) in [
+        (80, "repair-c1", "f-c1", "head-c1", State::Passed),
+        (81, "repair-c2", "f-c2", "head-c2", State::Failed),
+        (82, "repair-c3", "f-c3", "head-c3", State::Passed),
+        (83, "repair-c4", "f-c4", "head-c4", State::Passed),
+        (84, "repair-c5", "f-c5", "head-c5", State::Failed),
+        (85, "repair-c6", "f-c6", "head-c6", State::Passed),
+        (86, "repair-i1", "f-i1", "head-i1", State::Passed),
+        (87, "repair-hi", "f-hi", "head-hi", State::Passed),
+        (88, "repair-i2", "f-i2", "head-i2", State::Passed),
+        (89, "repair-hc", "f-hc", "head-hc", State::Passed),
+    ] {
+        recall_entities.push(entity(
+            seq,
+            repair,
+            EntityPayload::RepairAttempt {
+                attempt_id: repair.into(),
+                execution: revision_ref("exec-rc", "r1"),
+                round: Some(revision_ref("round-rc", "r1")),
+                target_head: Some("head-rc0".into()),
+                result_head: Some(head.into()),
+                state,
+                sequence: Some(1),
+            },
+            sha,
+        ));
+        let check = repair.replace("repair-", "check-");
+        recall_entities.push(entity(
+            seq,
+            &check,
+            EntityPayload::Verification {
+                check_id: check.clone(),
+                name: "recall check".into(),
+                tested_head: Some(head.into()),
+                state,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(if state == State::Passed { 0 } else { 1 }),
+            },
+            sha,
+        ));
+    }
+    for i in 7..=20u64 {
+        let seq = 98 + i;
+        let repair = format!("repair-c{i}");
+        let check = format!("check-c{i}");
+        let head = format!("head-c{i}");
+        recall_entities.push(entity(
+            seq,
+            &repair,
+            EntityPayload::RepairAttempt {
+                attempt_id: repair.clone(),
+                execution: revision_ref("exec-rc", "r1"),
+                round: Some(revision_ref("round-rc", "r1")),
+                target_head: Some("head-rc0".into()),
+                result_head: Some(head.clone()),
+                state: State::Passed,
+                sequence: Some(1),
+            },
+            sha,
+        ));
+        recall_entities.push(entity(
+            seq,
+            &check,
+            EntityPayload::Verification {
+                check_id: check.clone(),
+                name: "recall check".into(),
+                tested_head: Some(head),
+                state: State::Passed,
+                scope: VerificationScope::Targeted,
+                exit_code: Some(0),
+            },
+            sha,
+        ));
+    }
+    let mut recall_links = vec![
+        link(
+            61,
+            ("link-work-exec-rc", "r1", 1),
+            Relation::WorkHasExecution,
+            ("work", "r1"),
+            ("exec-rc", "r1"),
+            sha,
+        ),
+        link(
+            61,
+            ("link-exec-invoke-rc", "r1", 1),
+            Relation::ExecutionHasInvocation,
+            ("exec-rc", "r1"),
+            ("invoke-rc", "r1"),
+            sha,
+        ),
+        link(
+            62,
+            ("link-exec-round-rc", "r1", 1),
+            Relation::ExecutionHasRound,
+            ("exec-rc", "r1"),
+            ("round-rc", "r1"),
+            sha,
+        ),
+        // The three violates bindings into inv-1 — one per grounding
+        // assertion kind — plus the observed binding into inv-2.
+        link(
+            69,
+            ("binding-inv-i1", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-i1", "r1"),
+            ("inv-1", "r1"),
+            sha,
+        ),
+        link_as(
+            70,
+            ("binding-inv-hi", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-hi", "r1"),
+            ("inv-1", "r1"),
+            human("Operator linked the finding to the invariant."),
+            sha,
+        ),
+        link_as(
+            71,
+            ("binding-inv-mi", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-mi", "r1"),
+            ("inv-1", "r1"),
+            model("Model linked the finding to the invariant."),
+            sha,
+        ),
+        link(
+            72,
+            ("binding-inv-i2", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-i2", "r1"),
+            ("inv-2", "r1"),
+            sha,
+        ),
+        // A grounded match with no repair evidence at all.
+        link(
+            120,
+            ("binding-inv-i3", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-i3", "r1"),
+            ("inv-4", "r1"),
+            sha,
+        ),
+        // A violates edge written against the STALE r1 anchor — the
+        // current invariant is r2, so this edge is not a match.
+        link(
+            121,
+            ("binding-inv-i4", "r1", 1),
+            Relation::FindingViolatesInvariant,
+            ("f-i4", "r1"),
+            ("inv-5", "r1"),
+            sha,
+        ),
+    ];
+    for (seq, finding) in [
+        (63, "f-c1"),
+        (64, "f-c2"),
+        (65, "f-c3"),
+        (66, "f-c4"),
+        (67, "f-c5"),
+        (68, "f-c6"),
+        (69, "f-i1"),
+        (70, "f-hi"),
+        (71, "f-mi"),
+        (72, "f-i2"),
+        (73, "f-nc"),
+        (74, "f-mi2"),
+        (75, "f-hc"),
+        (86, "f-i3"),
+        (87, "f-i4"),
+        (90, "f-c7"),
+        (91, "f-c8"),
+        (92, "f-c9"),
+        (93, "f-c10"),
+        (94, "f-c11"),
+        (95, "f-c12"),
+        (96, "f-c13"),
+        (97, "f-c14"),
+        (98, "f-c15"),
+        (99, "f-c16"),
+        (100, "f-c17"),
+        (101, "f-c18"),
+        (102, "f-c19"),
+        (103, "f-c20"),
+    ] {
+        recall_links.push(link(
+            seq,
+            (&format!("link-round-{finding}"), "r1", 1),
+            Relation::RoundHasFinding,
+            ("round-rc", "r1"),
+            (finding, "r1"),
+            sha,
+        ));
+    }
+    for (seq, repair, finding) in [
+        (80, "repair-c1", "f-c1"),
+        (81, "repair-c2", "f-c2"),
+        (82, "repair-c3", "f-c3"),
+        (83, "repair-c4", "f-c4"),
+        (84, "repair-c5", "f-c5"),
+        (85, "repair-c6", "f-c6"),
+        (86, "repair-i1", "f-i1"),
+        (87, "repair-hi", "f-hi"),
+        (88, "repair-i2", "f-i2"),
+        (89, "repair-hc", "f-hc"),
+        (105, "repair-c7", "f-c7"),
+        (106, "repair-c8", "f-c8"),
+        (107, "repair-c9", "f-c9"),
+        (108, "repair-c10", "f-c10"),
+        (109, "repair-c11", "f-c11"),
+        (110, "repair-c12", "f-c12"),
+        (111, "repair-c13", "f-c13"),
+        (112, "repair-c14", "f-c14"),
+        (113, "repair-c15", "f-c15"),
+        (114, "repair-c16", "f-c16"),
+        (115, "repair-c17", "f-c17"),
+        (116, "repair-c18", "f-c18"),
+        (117, "repair-c19", "f-c19"),
+        (118, "repair-c20", "f-c20"),
+    ] {
+        recall_links.push(link(
+            seq,
+            (&format!("link-exec-{repair}"), "r1", 1),
+            Relation::ExecutionHasRepair,
+            ("exec-rc", "r1"),
+            (repair, "r1"),
+            sha,
+        ));
+        recall_links.push(link(
+            seq,
+            (&format!("binding-{repair}"), "r1", 1),
+            Relation::RepairAddressesFinding,
+            (repair, "r1"),
+            (finding, "r1"),
+            sha,
+        ));
+        let check = repair.replace("repair-", "check-");
+        recall_links.push(link(
+            seq,
+            (&format!("binding-{check}"), "r1", 1),
+            Relation::VerificationTestsRepair,
+            (&check, "r1"),
+            (repair, "r1"),
+            sha,
+        ));
+    }
+    // The ~197-record snapshot splits across two pages of at most 100
+    // records — the fixture replay pins the engine's 100-record limit.
+    // The split is positional but safe: every link is emitted after its
+    // endpoint entities in insertion order, so no page references an
+    // entity that has not been committed by an earlier page.
+    let mut entities = recall_entities.into_iter();
+    let entities_1: Vec<_> = entities.by_ref().take(60).collect();
+    let entities_2: Vec<_> = entities.collect();
+    let mut links = recall_links.into_iter();
+    let links_1: Vec<_> = links.by_ref().take(40).collect();
+    let links_2: Vec<_> = links.collect();
+    let recall_page_1 = export_page(
+        ("snapshot-recall", 130, None),
+        entities_1,
+        links_1,
+        vec![],
+        vec![],
+        (Some("cursor-recall-2".into()), None),
+    );
+    let recall_page_2 = export_page(
+        ("snapshot-recall", 130, None),
+        entities_2,
+        links_2,
+        vec![],
+        vec![],
+        (None, Some("checkpoint-recall".into())),
+    );
+    let recall_file_1 = write_pretty(
+        &dir.join("retrieval/recall-page-01.json"),
+        &doc(
+            export_request(None, None),
+            accepted_export_envelope(&recall_page_1, 1_700_004_000),
+        ),
+    );
+    let recall_file_2 = write_pretty(
+        &dir.join("retrieval/recall-page-02.json"),
+        &doc(
+            export_request(None, Some("cursor-recall-2")),
+            accepted_export_envelope(&recall_page_2, 1_700_004_600),
+        ),
+    );
+    file_shas.push((
+        "retrieval/recall-page-01.json".into(),
+        recall_file_1.clone(),
+    ));
+    file_shas.push((
+        "retrieval/recall-page-02.json".into(),
+        recall_file_2.clone(),
+    ));
+    cases.push(json!({
+        "id": "retrieval-recall",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Two-page self-contained snapshot for R3 recall: twenty observed contract-mismatch findings plus human-inference and model-interpretation category candidates, observed/human-inference/model-interpretation violates bindings into inv-1, an observed binding into inv-2, an unviolated anchor inv-3, a violated-but-unrepaired anchor inv-4, a stale-revision violates edge into inv-5, and an uncategorized finding.",
+        "files": [
+            {"path": "retrieval/recall-page-01.json", "sha256": recall_file_1},
+            {"path": "retrieval/recall-page-02.json", "sha256": recall_file_2},
+        ],
+        "expect": {"outcome": "accept"},
+        "coverage": ["assertion", "retry", "pagination"]
     }));
 
     // --- error envelopes ---
