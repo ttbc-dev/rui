@@ -530,11 +530,28 @@ impl ProcessSource {
                 Ok(Some(status)) => break status,
                 Ok(None) if std::time::Instant::now() < deadline => {
                     // Bound disk consumption while the child still
-                    // runs: a producer filling $TMPDIR is killed
-                    // before the deadline, classified as the bound
-                    // violation it is — best-effort; the post-exit
-                    // capped reads are the hard bound. stderr is
-                    // diagnostics, never a kill reason.
+                    // runs — best-effort; the post-exit capped reads
+                    // are the hard bound. stdout/artifact breaches
+                    // kill and classify Bound (rui's own enforcement,
+                    // class 2 regardless of child exit state). stderr
+                    // is diagnostics: a breach kills the child to
+                    // bound the disk but never decides the answer —
+                    // classification falls through to the normal
+                    // exit-status + stdout rules.
+                    if std::fs::metadata(&stderr_path)
+                        .map(|m| m.len() > STDERR_CAP)
+                        .unwrap_or(false)
+                    {
+                        let _ = child.kill();
+                        match child.wait() {
+                            Ok(status) => break status,
+                            Err(_) => {
+                                return Err(SourceError::Unavailable(
+                                    "reap source call after stderr bound kill".to_string(),
+                                ));
+                            }
+                        }
+                    }
                     for (path, cap, name) in [(
                         stdout_path.as_path(),
                         self.max_stdout_bytes,
@@ -583,20 +600,17 @@ impl ProcessSource {
         // truncated decode. stderr is diagnostic-only: its tail is
         // best-effort so a read failure can't discard a decodable
         // envelope.
+        let tail = stderr_tail(&stderr_path);
         let stdout = read_capped(&stdout_path, self.max_stdout_bytes).map_err(|e| match e {
             CappedRead::Io(e) => SourceError::Unavailable(format!("read captured stdout: {e}")),
             CappedRead::Over if !status.success() => SourceError::Unavailable(format!(
-                "source exited non-zero after writing over-bound output: {}",
-                stderr_tail(&stderr_path)
+                "source exited non-zero after writing over-bound output: {tail}"
             )),
             CappedRead::Over => SourceError::Bound(format!(
                 "limit_exceeded: export_json_bytes during source-call (cap {} bytes)",
                 self.max_stdout_bytes
             )),
         })?;
-        let stderr_bytes = read_tail(&stderr_path, STDERR_CAP).unwrap_or_default();
-        let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
-        let tail = tail_chars(stderr_lossy.trim(), 512).to_string();
         Ok(CallOutput {
             stdout,
             stderr_tail: tail,
