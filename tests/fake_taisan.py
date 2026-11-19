@@ -31,7 +31,7 @@ Test hooks:
                           payload to N bytes
 - RUI_FAKE_TAISAN_PAD     in artifact replay, append N 'z' bytes to the
                           --output payload
-- RUI_FAKE_TAISAN_EXIT    override the exit code (error mode)
+- RUI_FAKE_TAISAN_EXIT    override the exit code (error, huge, exact modes)
 - RUI_FAKE_TAISAN_BYTES   mode "exact": print exactly this many 'x'
                           bytes (read_capped boundary pins)
 - RUI_FAKE_TAISAN_STDERR  mode "giant-stderr": dump N bytes (default
@@ -82,10 +82,10 @@ def main():
         return 0
     if mode == "huge":
         sys.stdout.write("x" * (1024 * 1024) + "\n")
-        return 0
+        return rc_override or 0
     if mode == "exact":
         sys.stdout.write("x" * int(os.environ["RUI_FAKE_TAISAN_BYTES"]))
-        return 0
+        return rc_override or 0
     if mode == "giant-stderr":
         sys.stderr.write(
             "y" * int(os.environ.get("RUI_FAKE_TAISAN_STDERR", "8192"))

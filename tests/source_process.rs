@@ -398,6 +398,27 @@ fn error_envelope_with_nonzero_exit_stays_authoritative() {
 }
 
 #[test]
+fn over_bound_stdout_with_a_crash_is_a_source_fault() {
+    // Over-bound output from a producer that also exits non-zero is
+    // the source fault (3) — deterministically, never the bound (2):
+    // stdout volume no longer kills the child mid-answer, so the exit
+    // status is always the producer's own.
+    let dir = tempfile::tempdir().unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "fake",
+        &[
+            ("RUI_FAKE_TAISAN_MODE", "huge".to_string()),
+            ("RUI_FAKE_TAISAN_EXIT", "7".to_string()),
+        ],
+    );
+    let mut src = process(&bin, Duration::from_secs(10), 1024);
+    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
+    assert_eq!(exit_code(&err), 3);
+}
+
+#[test]
 fn stderr_tail_survives_a_giant_dump() {
     let dir = tempfile::tempdir().unwrap();
     let bin = wrapper(

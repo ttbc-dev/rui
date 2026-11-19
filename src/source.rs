@@ -346,6 +346,11 @@ struct CallOutput {
     stdout: Vec<u8>,
     stderr_tail: String,
     exit_ok: bool,
+    /// Set when rui's own bound watch killed the child: the breached
+    /// `(limit name, cap)` pair. The kill is rui's enforcement — the
+    /// call classifies as the bound violation (2), not whatever the
+    /// killed exit status would suggest.
+    bound_breach: Option<(&'static str, u64)>,
 }
 
 /// A per-call scratch directory under the system temp dir, removed on
@@ -353,9 +358,9 @@ struct CallOutput {
 /// symlink or directory on a shared `/tmp`) fails and the caller retries
 /// with a fresh suffix. The dir is created owner-only (0700) so captured
 /// evidence bytes are not readable by other users of a shared machine,
-/// and nothing planted inside it can be followed. Capture files and the
-/// artifact `--output` path live inside — predictable names are harmless
-/// when the parent is owned.
+/// and nothing planted inside it can be followed. The artifact
+/// `--output` path lives inside — predictable names are harmless when
+/// the parent is owned.
 struct CallDir {
     path: std::path::PathBuf,
 }
@@ -448,6 +453,26 @@ fn tail_chars(s: &str, max: usize) -> &str {
     &s[start..]
 }
 
+/// A pipe-drain thread's shared buffer and handle.
+type Drain = (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+);
+
+/// Collect a pipe-drain thread's buffer once the child has exited. The
+/// thread ends at pipe EOF — normally instant; the wait is bounded so
+/// a stray descendant holding the pipe cannot stall the answer.
+fn collect_drain(drain: Option<Drain>) -> Vec<u8> {
+    let Some((buf, handle)) = drain else {
+        return Vec::new();
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 impl ProcessSource {
     /// `bin` and `config` come from the registered [`SourceConfig`];
     /// `call_timeout` is the per-call `source_call_timeout` limit and
@@ -469,43 +494,66 @@ impl ProcessSource {
     }
 
     /// Spawn `args`, bound the run to `call_timeout`, and drain the
-    /// captured output files. A deadline breach kills the child and is
+    /// captured output. A deadline breach kills the child and is
     /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
     ///
-    /// File-size watches bound disk consumption while the child still
-    /// runs: captured stdout may not exceed `max_stdout_bytes` and each
-    /// `watch` entry its own cap — a breach kills the child and is a
-    /// bound violation regardless of the child's exit state (the kill
-    /// is rui's own bound enforcement). stderr is piped to a drain
-    /// thread keeping a bounded tail: diagnostic-only, so its volume
-    /// can never stall, fill, or change the answer.
+    /// stdout and stderr are pipes drained on side threads: stdout
+    /// keeps the first `max_stdout_bytes + 1` bytes (one past the cap
+    /// marks the call over-bound) and stderr keeps a bounded tail.
+    /// Neither stream can stall the child on a full pipe nor grow
+    /// without bound, and stream volume never kills the child — the
+    /// over-bound classification waits for the child's own exit
+    /// status, so the same producer behavior always maps to the same
+    /// class. `watch` entries (the artifact `--output` file) are still
+    /// size-watched while the child runs: a breach kills the child,
+    /// then classification waits for the exit status — a natural
+    /// non-zero exit stays a source fault (3), otherwise the bound
+    /// violation (2) is rui's own enforcement.
     fn call(
         &mut self,
-        dir: &CallDir,
         args: &[&std::ffi::OsStr],
         watch: &[(&std::path::Path, u64, &'static str)],
     ) -> Result<CallOutput, SourceError> {
-        let stdout_path = dir.path.join("stdout");
-        // create_new: inside our own dir this can only fail on a real
-        // IO problem, but staying exclusive keeps the invariant local.
-        let stdout_file = std::fs::File::create_new(&stdout_path)
-            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
             .arg(&self.config)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .stdout(stdout_file)
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| {
                 SourceError::Unavailable(format!("spawn {}: {e}", self.bin.to_string_lossy()))
             })?;
 
-        // stderr is diagnostic-only: a side thread drains the pipe and
-        // keeps a bounded tail, so a verbose producer can never stall
-        // on a full pipe, fill the disk, or change the answer — the
-        // child is never killed for stderr volume.
+        // stdout keeps the first `cap + 1` bytes — one past the bound
+        // marks the call over-bound without an unbounded allocation.
+        let stdout_drain = child.stdout.take().map(|mut pipe| {
+            use std::io::Read;
+            let cap = self.max_stdout_bytes;
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let shared = std::sync::Arc::clone(&buf);
+            let handle = std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = (cap as usize).saturating_add(1).saturating_sub(guard.len());
+                            if room > 0 {
+                                guard.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            });
+            (buf, handle)
+        });
+        // stderr is diagnostic-only: the drain keeps a bounded tail,
+        // so a verbose producer can never stall on a full pipe, fill
+        // the disk, or change the answer — the child is never killed
+        // for stderr volume.
         let stderr_drain = child.stderr.take().map(|mut pipe| {
             use std::io::Read;
             let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -530,33 +578,36 @@ impl ProcessSource {
         });
 
         let deadline = std::time::Instant::now() + self.call_timeout;
-        let status = loop {
+        let mut bound_breach: Option<(&'static str, u64)> = None;
+        let mut we_killed = false;
+        let status = 'status: loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => break 'status status,
                 Ok(None) if std::time::Instant::now() < deadline => {
                     // Bound disk consumption while the child still
-                    // runs — best-effort; the post-exit capped reads
-                    // are the hard bound. stdout/artifact breaches
-                    // kill and classify Bound (rui's own enforcement,
-                    // class 2 regardless of child exit state). stderr
-                    // volume is drained, never a kill reason.
-                    for (path, cap, name) in [(
-                        stdout_path.as_path(),
-                        self.max_stdout_bytes,
-                        "export_json_bytes",
-                    )]
-                    .into_iter()
-                    .chain(watch.iter().map(|(p, cap, name)| (*p, *cap, *name)))
-                    {
+                    // runs — best-effort; the post-exit checks are the
+                    // hard bound. A watched file (the artifact
+                    // --output) past its cap kills the child; the
+                    // classification waits for the exit status below
+                    // so a producer that crashed on its own stays a
+                    // source fault. stdout/stderr volume is drained,
+                    // never a kill reason.
+                    for &(path, cap, name) in watch {
                         if std::fs::metadata(path)
                             .map(|m| m.len() > cap)
                             .unwrap_or(false)
                         {
+                            bound_breach = Some((name, cap));
+                            we_killed = true;
                             let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(SourceError::Bound(format!(
-                                "limit_exceeded: {name} during source-call (cap {cap} bytes)"
-                            )));
+                            match child.wait() {
+                                Ok(status) => break 'status status,
+                                Err(e) => {
+                                    return Err(SourceError::Unavailable(format!(
+                                        "wait on source call after bound kill: {e}"
+                                    )));
+                                }
+                            }
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -579,46 +630,52 @@ impl ProcessSource {
             }
         };
 
-        // A failed stdout read is a local IO fault, not "empty
-        // output" — propagate it instead of decoding silence into a
-        // wrong class. Output is bounded BEFORE parse: a producer that
-        // writes past the configured bound hits a class-2 limit error
-        // — or class-3 when it also crashed, a dying producer being a
-        // source fault first — never an unbounded allocation or a
-        // truncated decode. stderr is diagnostic-only: its tail is
-        // best-effort so a read failure can't discard a decodable
-        // envelope.
-        // The drain thread ends at pipe EOF — normally instant once
-        // the child exits. A stray descendant holding the write end
-        // could delay it, so the wait is bounded and whatever tail
-        // arrived is used; diagnostics never decide the answer.
-        let tail = match stderr_drain {
-            Some((buf, handle)) => {
-                let drain_deadline =
-                    std::time::Instant::now() + std::time::Duration::from_millis(250);
-                while !handle.is_finished() && std::time::Instant::now() < drain_deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                let bytes = buf.lock().unwrap_or_else(|e| e.into_inner());
-                let start = bytes.len().saturating_sub(STDERR_CAP);
-                tail_chars(String::from_utf8_lossy(&bytes[start..]).trim(), 512).to_string()
+        let stderr_bytes = collect_drain(stderr_drain);
+        let start = stderr_bytes.len().saturating_sub(STDERR_CAP);
+        let tail =
+            tail_chars(String::from_utf8_lossy(&stderr_bytes[start..]).trim(), 512).to_string();
+        let stdout = collect_drain(stdout_drain);
+
+        // Did rui's kill decide the exit? On unix our SIGKILL leaves
+        // no exit code, so a status carrying one is the child's own
+        // failure — kill() on an exited child is a no-op and the real
+        // code survives. Elsewhere the kill is taken as landed
+        // (best effort; the ambiguous window is one poll tick).
+        #[cfg(unix)]
+        let kill_landed = we_killed && status.code().is_none();
+        #[cfg(not(unix))]
+        let kill_landed = we_killed;
+
+        // A natural non-zero exit is a source fault even when a bound
+        // was also exceeded — the producer died on its own.
+        if bound_breach.is_some() && !kill_landed && !status.success() {
+            return Err(SourceError::Unavailable(format!(
+                "source exited during a bound-limited call: {tail}"
+            )));
+        }
+
+        // stdout volume never killed the child, so the exit status is
+        // always the producer's own: over-bound + clean exit (or a
+        // landed bound kill) is the bound violation (2); over-bound +
+        // a crash is the source fault first (3). Deterministic — no
+        // watch race.
+        if stdout.len() as u64 > self.max_stdout_bytes {
+            if status.success() || kill_landed {
+                return Err(SourceError::Bound(format!(
+                    "limit_exceeded: export_json_bytes during source-call (cap {} bytes)",
+                    self.max_stdout_bytes
+                )));
             }
-            None => String::new(),
-        };
-        let stdout = read_capped(&stdout_path, self.max_stdout_bytes).map_err(|e| match e {
-            CappedRead::Io(e) => SourceError::Unavailable(format!("read captured stdout: {e}")),
-            CappedRead::Over if !status.success() => SourceError::Unavailable(format!(
+            return Err(SourceError::Unavailable(format!(
                 "source exited non-zero after writing over-bound output: {tail}"
-            )),
-            CappedRead::Over => SourceError::Bound(format!(
-                "limit_exceeded: export_json_bytes during source-call (cap {} bytes)",
-                self.max_stdout_bytes
-            )),
-        })?;
+            )));
+        }
+
         Ok(CallOutput {
             stdout,
             stderr_tail: tail,
             exit_ok: status.success(),
+            bound_breach: if kill_landed { bound_breach } else { None },
         })
     }
 
@@ -634,6 +691,13 @@ impl ProcessSource {
     ) -> Result<T, SourceError> {
         match decode(&out.stdout) {
             Ok(d) => Ok(d),
+            // rui's own bound kill truncated the call — the observed
+            // violation is the answer, not the killed exit status.
+            Err(_) if out.bound_breach.is_some() => Err(SourceError::Bound(format!(
+                "limit_exceeded: {} during source-call (cap {} bytes)",
+                out.bound_breach.map(|(n, _)| n).unwrap_or("bound"),
+                out.bound_breach.map(|(_, c)| c).unwrap_or(0),
+            ))),
             Err(e) if !out.exit_ok => Err(SourceError::Unavailable(format!(
                 "source exited with undecodable output ({e}): {}",
                 out.stderr_tail
@@ -663,9 +727,7 @@ impl EvidenceSource for ProcessSource {
             }
         }
         let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
-        self.temp_counter = self.temp_counter.wrapping_add(1);
-        let dir = CallDir::create(self.temp_counter)?;
-        let out = self.call(&dir, &args, &[])?;
+        let out = self.call(&args, &[])?;
         let envelope =
             Self::decode_or_unavailable(&out, |raw| decode_and_validate_export(raw, request))?;
         let as_of = envelope.as_of;
@@ -708,8 +770,16 @@ impl EvidenceSource for ProcessSource {
             crate::protocol::MAX_ARTIFACT_BYTES as u64,
             "artifact output",
         )];
-        let out = self.call(&dir, &args_refs, &watch)?;
+        let out = self.call(&args_refs, &watch)?;
         let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;
+        // A bound kill that still produced a decodable envelope is
+        // still the bound violation — class 2, not whatever the
+        // truncated artifact file would report below.
+        if let Some((name, cap)) = out.bound_breach {
+            return Err(SourceError::Bound(format!(
+                "limit_exceeded: {name} during source-call (cap {cap} bytes)"
+            )));
+        }
         let result = match envelope.status {
             crate::protocol::QueryStatus::Accepted => {
                 envelope.result.expect("accepted envelope carries a result")
