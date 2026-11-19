@@ -51,6 +51,8 @@ pub struct HistoryReport {
     pub missing_conditions: Vec<String>,
     pub warnings: Vec<String>,
     pub truncated: bool,
+    /// Bundles dropped by the result `--limit` only — a scan-limit
+    /// truncation is reported by `truncated` + conditions, not here.
     pub dropped_bundles: u64,
     pub rows_inspected: u64,
 }
@@ -200,6 +202,7 @@ pub fn history_bounded(
         dropped,
         total_attempts,
         findings_with_attempts: _,
+        binding_edges_complete: _,
         inspected: section_inspected,
     } = section;
     missing.extend(section_missing);
@@ -263,7 +266,11 @@ struct AttemptSection {
     total_attempts: usize,
     /// Matched findings at least one asserted ADDRESSES edge resolves to
     /// — a grounded match with none has no attempt evidence at all.
+    /// Meaningful only when `binding_edges_complete` is true.
     findings_with_attempts: HashSet<String>,
+    /// False when the scan cap cut the binding-edge pass short: absence
+    /// claims derived from `findings_with_attempts` would then guess.
+    binding_edges_complete: bool,
     inspected: u64,
 }
 
@@ -302,9 +309,11 @@ fn attempt_evidence(
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
     let mut bindings: HashMap<String, Vec<(Node, Edge)>> = HashMap::new();
     let mut findings_with_attempts: HashSet<String> = HashSet::new();
+    let mut binding_edges_complete = true;
     for edge in &addresses {
         if inspected >= max_rows {
             truncated = true;
+            binding_edges_complete = false;
             missing.push("scan limit reached while resolving binding edges".to_string());
             break;
         }
@@ -566,6 +575,7 @@ fn attempt_evidence(
         dropped,
         total_attempts,
         findings_with_attempts,
+        binding_edges_complete,
         inspected,
     })
 }
@@ -718,6 +728,9 @@ pub fn recall_bounded(
     let mut matched_sids: Vec<String> = Vec::new();
     let mut interpretation_only = 0usize;
     let mut anchor_absent = false;
+    // An anchor that exists only as model interpretation abstains too,
+    // but it is not a "candidate match" — keep it out of that count.
+    let mut anchor_interpreted = false;
     let match_kind = match query.target {
         RecallTarget::Invariant(_) => "invariant",
         RecallTarget::Category(_) => "category",
@@ -762,7 +775,7 @@ pub fn recall_bounded(
                     missing.push(format!(
                         "invariant `{invariant_id}` exists only as model interpretation and cannot ground a match"
                     ));
-                    interpretation_only += 1;
+                    anchor_interpreted = true;
                 }
                 anchor_absent = true;
             } else {
@@ -856,26 +869,27 @@ pub fn recall_bounded(
     // Findings whose own record is model interpretation can never ground
     // a match either — but exclusions must be attributed honestly: a
     // matched sid with no current finding node was retracted, not
-    // interpretation-grounded.
-    let finding_by_sid: HashMap<&str, &Node> = findings
-        .iter()
-        .map(|n| (n.provenance.identity.source_id.as_str(), n))
-        .collect();
+    // interpretation-grounded. Iterate `findings` (deterministically
+    // sid-sorted), not the match order.
+    let matched_set: HashSet<&str> = matched_sids.iter().map(String::as_str).collect();
     let mut matched: Vec<&Node> = Vec::new();
-    let mut no_current = 0usize;
-    for sid in &matched_sids {
-        match finding_by_sid.get(sid.as_str()) {
-            Some(n) => match grounding(&n.provenance.assertion) {
-                AssertionKind::ModelInterpretation => interpretation_only += 1,
-                AssertionKind::HumanInference => {
-                    inference.insert(sid.clone(), true);
-                    matched.push(n);
-                }
-                _ => matched.push(n),
-            },
-            None => no_current += 1,
+    let mut resolved = 0usize;
+    for n in &findings {
+        let sid = n.provenance.identity.source_id.as_str();
+        if !matched_set.contains(sid) {
+            continue;
+        }
+        resolved += 1;
+        match grounding(&n.provenance.assertion) {
+            AssertionKind::ModelInterpretation => interpretation_only += 1,
+            AssertionKind::HumanInference => {
+                inference.insert(sid.to_string(), true);
+                matched.push(n);
+            }
+            _ => matched.push(n),
         }
     }
+    let no_current = matched_set.len() - resolved;
     if no_current > 0 {
         missing.push(format!(
             "{no_current} matched finding record(s) have no current revision — likely retracted"
@@ -916,7 +930,7 @@ pub fn recall_bounded(
             }
         }
         let status = if anchor_absent {
-            if record_gaps || interpretation_only > 0 {
+            if record_gaps || interpretation_only > 0 || anchor_interpreted {
                 AnswerStatus::Abstained
             } else {
                 AnswerStatus::Unanswerable
@@ -954,6 +968,7 @@ pub fn recall_bounded(
         dropped: _,
         total_attempts,
         findings_with_attempts,
+        binding_edges_complete,
         inspected: section_inspected,
     } = section;
     missing.extend(section_missing);
@@ -988,11 +1003,15 @@ pub fn recall_bounded(
     evidence_notes(&matched, &bundles, &coverage, &mut missing, &mut warnings);
 
     // A grounded match without any bound attempt is still a match —
-    // name it honestly instead of letting it vanish into the bundle set.
-    for n in &matched {
-        let sid = n.provenance.identity.source_id.as_str();
-        if !findings_with_attempts.contains(sid) {
-            missing.push(format!("finding {sid} has no recorded repair attempts"));
+    // name it honestly instead of letting it vanish into the bundle
+    // set. Only when the binding-edge scan completed, though: a
+    // truncated pass cannot tell "no attempt" from "not yet resolved".
+    if binding_edges_complete {
+        for n in &matched {
+            let sid = n.provenance.identity.source_id.as_str();
+            if !findings_with_attempts.contains(sid) {
+                missing.push(format!("finding {sid} has no recorded repair attempts"));
+            }
         }
     }
     let status = if bundles.is_empty() {

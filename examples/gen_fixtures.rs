@@ -1947,6 +1947,9 @@ fn main() {
     }
     // The ~197-record snapshot splits across two pages of at most 100
     // records — the fixture replay pins the engine's 100-record limit.
+    // The split is positional but safe: every link is emitted after its
+    // endpoint entities in insertion order, so no page references an
+    // entity that has not been committed by an earlier page.
     let mut entities = recall_entities.into_iter();
     let entities_1: Vec<_> = entities.by_ref().take(60).collect();
     let entities_2: Vec<_> = entities.collect();
