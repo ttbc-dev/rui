@@ -341,6 +341,63 @@ struct CallOutput {
     exit_ok: bool,
 }
 
+/// A per-call scratch directory under the system temp dir, removed on
+/// drop. `fs::create_dir` is atomic-exclusive: a pre-existing path
+/// (planted symlink or directory on a shared `/tmp`) fails and the
+/// caller retries with a fresh counter, and a directory this process
+/// created is only owner-writable, so nothing planted inside it can be
+/// followed. Capture files and the artifact `--output` path live inside
+/// it — predictable names are harmless when the parent is owned.
+struct CallDir {
+    path: std::path::PathBuf,
+}
+
+impl CallDir {
+    fn create(counter: u64) -> Result<Self, SourceError> {
+        for attempt in 0..16_u64 {
+            let path = std::env::temp_dir().join(format!(
+                "rui-source-{}-{}",
+                std::process::id(),
+                counter.wrapping_add(attempt)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(SourceError::Unavailable(format!(
+                        "create source call dir {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Err(SourceError::Unavailable(
+            "could not allocate a unique source call dir".to_string(),
+        ))
+    }
+}
+
+impl Drop for CallDir {
+    fn drop(&mut self) {
+        // Best-effort: a leftover dir is inert scratch space, never
+        // part of the committed store.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Byte-safe tail of `s`: at most `max` bytes ending on a char
+/// boundary — `String` slicing panics mid-codepoint.
+fn tail_chars(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 impl ProcessSource {
     /// `bin` and `config` come from the registered [`SourceConfig`];
     /// `call_timeout` is the per-call `source_call_timeout` limit.
@@ -357,37 +414,22 @@ impl ProcessSource {
         }
     }
 
-    /// A scratch path unique to this call — created by the callee, never
-    /// pre-existing (the artifact command refuses existing outputs).
-    fn temp_path(&mut self, tag: &str) -> std::path::PathBuf {
-        self.temp_counter = self.temp_counter.wrapping_add(1);
-        std::env::temp_dir().join(format!(
-            "rui-source-{}-{}-{tag}",
-            std::process::id(),
-            self.temp_counter
-        ))
-    }
-
     /// Spawn `args`, bound the run to `call_timeout`, and drain the
     /// captured output files. A deadline breach kills the child and is
     /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
-    fn call(&mut self, args: &[&std::ffi::OsStr]) -> Result<CallOutput, SourceError> {
-        let stdout_path = self.temp_path("out");
-        let stderr_path = self.temp_path("err");
-        let (stdout_file, stderr_file) = match (
-            std::fs::File::create(&stdout_path),
-            std::fs::File::create(&stderr_path),
-        ) {
-            (Ok(o), Ok(e)) => (o, e),
-            (o, e) => {
-                let _ = std::fs::remove_file(&stdout_path);
-                let _ = std::fs::remove_file(&stderr_path);
-                let err = o.err().or(e.err()).expect("one create failed");
-                return Err(SourceError::Unavailable(format!(
-                    "prepare source call capture: {err}"
-                )));
-            }
-        };
+    fn call(
+        &mut self,
+        dir: &CallDir,
+        args: &[&std::ffi::OsStr],
+    ) -> Result<CallOutput, SourceError> {
+        let stdout_path = dir.path.join("stdout");
+        let stderr_path = dir.path.join("stderr");
+        // create_new: inside our own dir this can only fail on a real
+        // IO problem, but staying exclusive keeps the invariant local.
+        let stdout_file = std::fs::File::create_new(&stdout_path)
+            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
+        let stderr_file = std::fs::File::create_new(&stderr_path)
+            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
             .arg(&self.config)
@@ -410,8 +452,6 @@ impl ProcessSource {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = std::fs::remove_file(&stdout_path);
-                    let _ = std::fs::remove_file(&stderr_path);
                     return Err(SourceError::Timeout(format!(
                         "source call exceeded {:?}",
                         self.call_timeout
@@ -420,8 +460,6 @@ impl ProcessSource {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = std::fs::remove_file(&stdout_path);
-                    let _ = std::fs::remove_file(&stderr_path);
                     return Err(SourceError::Unavailable(format!(
                         "wait on source call: {e}"
                     )));
@@ -429,15 +467,14 @@ impl ProcessSource {
             }
         };
 
-        let stdout = std::fs::read(&stdout_path).unwrap_or_default();
-        let stderr = std::fs::read(&stderr_path).unwrap_or_default();
-        let _ = std::fs::remove_file(&stdout_path);
-        let _ = std::fs::remove_file(&stderr_path);
-        let mut stderr_tail = String::from_utf8_lossy(&stderr).trim().to_string();
-        const TAIL: usize = 512;
-        if stderr_tail.len() > TAIL {
-            stderr_tail = stderr_tail[stderr_tail.len() - TAIL..].to_string();
-        }
+        // A failed read is a local IO fault, not "empty output" —
+        // propagate it instead of decoding silence into a wrong class.
+        let stdout = std::fs::read(&stdout_path)
+            .map_err(|e| SourceError::Unavailable(format!("read captured stdout: {e}")))?;
+        let stderr = std::fs::read(&stderr_path)
+            .map_err(|e| SourceError::Unavailable(format!("read captured stderr: {e}")))?;
+        let stderr_lossy = String::from_utf8_lossy(&stderr);
+        let stderr_tail = tail_chars(stderr_lossy.trim(), 512).to_string();
         Ok(CallOutput {
             stdout,
             stderr_tail,
@@ -486,7 +523,9 @@ impl EvidenceSource for ProcessSource {
             }
         }
         let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
-        let out = self.call(&args)?;
+        self.temp_counter = self.temp_counter.wrapping_add(1);
+        let dir = CallDir::create(self.temp_counter)?;
+        let out = self.call(&dir, &args)?;
         let envelope =
             Self::decode_or_unavailable(&out, |raw| decode_and_validate_export(raw, request))?;
         let as_of = envelope.as_of;
@@ -503,7 +542,11 @@ impl EvidenceSource for ProcessSource {
     }
 
     fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError> {
-        let output_path = self.temp_path("artifact");
+        // The call's scratch dir also holds the producer's output file —
+        // it drops (removing leftovers) when this function returns.
+        self.temp_counter = self.temp_counter.wrapping_add(1);
+        let dir = CallDir::create(self.temp_counter)?;
+        let output_path = dir.path.join("artifact");
         let args: Vec<std::ffi::OsString> = vec![
             "evidence".into(),
             "artifact".into(),
@@ -516,36 +559,34 @@ impl EvidenceSource for ProcessSource {
         ];
         let args_refs: Vec<&std::ffi::OsStr> =
             args.iter().map(std::ffi::OsString::as_os_str).collect();
-        let out = self.call(&args_refs)?;
+        let out = self.call(&dir, &args_refs)?;
         let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;
         let result = match envelope.status {
             crate::protocol::QueryStatus::Accepted => {
                 envelope.result.expect("accepted envelope carries a result")
             }
             crate::protocol::QueryStatus::Error => {
-                let _ = std::fs::remove_file(&output_path);
                 return Err(SourceError::Protocol(
                     envelope.reason.expect("error envelope carries a reason"),
                 ));
             }
         };
         if result.descriptor.artifact_id != request.artifact_id {
-            let _ = std::fs::remove_file(&output_path);
             return Err(SourceError::Invalid(
                 ValidationError::ArtifactIdentityMismatch,
             ));
         }
         if result.descriptor.sha256 != request.sha256 {
-            let _ = std::fs::remove_file(&output_path);
             return Err(SourceError::Invalid(ValidationError::ArtifactDigest));
         }
+        // `accepted` without a readable output file is a producer-side
+        // failure: the envelope claimed bytes_written the call did not
+        // deliver.
         let bytes = std::fs::read(&output_path).map_err(|e| {
             SourceError::Unavailable(format!(
-                "read artifact output {}: {e}",
-                output_path.display()
+                "source accepted but produced no readable artifact output: {e}"
             ))
         })?;
-        let _ = std::fs::remove_file(&output_path);
         if bytes.len() as u64 != result.bytes_written {
             return Err(SourceError::Invalid(ValidationError::ArtifactLength));
         }
@@ -562,6 +603,19 @@ mod tests {
 
     fn fixture_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
+    }
+
+    #[test]
+    fn tail_chars_never_splits_a_codepoint() {
+        // 600 bytes of multibyte text — a byte-level slice would panic.
+        let s = "あ".repeat(200); // 3 bytes each
+        let tail = tail_chars(&s, 512);
+        assert!(tail.len() <= 512);
+        assert!(s.is_char_boundary(s.len() - tail.len()));
+        assert!(tail.ends_with('あ'));
+
+        assert_eq!(tail_chars("short", 512), "short");
+        assert_eq!(tail_chars("", 512), "");
     }
 
     fn doc(rel: &str) -> Vec<u8> {

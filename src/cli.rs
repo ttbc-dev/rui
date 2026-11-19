@@ -834,27 +834,37 @@ fn status_command(
         "installation_id": null,
         "store_epoch": null,
         "snapshot_seq": null,
-        "last_sync": null,
+        "committed_at": null,
     });
     let mut coverage_rows: Vec<crate::model::Coverage> = Vec::new();
     let mut last_sync: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
     if !empty {
         let store = GraphStore::open_read_only(&graph_dir)?;
         coverage_rows = store.coverage()?;
-        if let Some(state) = store.source_state()? {
-            status["synced"] = serde_json::Value::Bool(true);
-            status["checkpoint"] = serde_json::Value::from(state.checkpoint.clone());
-            status["installation_id"] = serde_json::Value::from(state.installation_id);
-            status["store_epoch"] = serde_json::Value::from(state.store_epoch);
-            status["snapshot_seq"] = serde_json::Value::from(state.snapshot_seq);
-            status["last_sync"] = serde_json::Value::from(state.last_sync);
-            last_sync = Some(state.checkpoint);
+        match store.source_state()? {
+            Some(state) => {
+                status["synced"] = serde_json::Value::Bool(true);
+                status["checkpoint"] = serde_json::Value::from(state.checkpoint.clone());
+                status["installation_id"] = serde_json::Value::from(state.installation_id);
+                status["store_epoch"] = serde_json::Value::from(state.store_epoch);
+                status["snapshot_seq"] = serde_json::Value::from(state.snapshot_seq);
+                status["committed_at"] = serde_json::Value::from(state.last_sync);
+                last_sync = Some(state.checkpoint);
+            }
+            // A non-empty store with no committed source state is an
+            // anomaly — report it honestly rather than claiming synced
+            // or hiding the coverage rows it does hold.
+            None => warnings.push(
+                "committed index has rows but no source state — checkpoint unavailable".to_string(),
+            ),
         }
     }
 
     let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);
     envelope.last_sync = last_sync;
     envelope.bundles = vec![status];
+    envelope.warnings = warnings;
     envelope.coverage.insert(
         "rows".to_string(),
         serde_json::to_value(&coverage_rows)

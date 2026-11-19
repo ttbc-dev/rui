@@ -19,7 +19,10 @@ from pathlib import Path
 
 
 def flag(args, name):
-    return args[args.index(name) + 1] if name in args else None
+    if name not in args:
+        return None
+    i = args.index(name)
+    return args[i + 1] if i + 1 < len(args) else None
 
 
 def main():
