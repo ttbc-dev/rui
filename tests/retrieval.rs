@@ -272,6 +272,77 @@ fn tombstoned_finding_is_absent_from_current_reads() {
 }
 
 #[test]
+fn retracted_binding_is_a_retraction_not_a_bound_check() {
+    // Sync the retrieval snapshot, then the delta that tombstones both
+    // verification bindings. `binding-check-x1` was bound — its latest
+    // revision retracts the VALIDATES edge even though the tombstone's
+    // endpoints live in stored history.
+    let mut source = retrieval_source();
+    let (_dir, home) = synced_home(&mut source);
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retrieval/retract-bindings.json"));
+    sync::sync(&home, &mut delta, &Limits::default()).unwrap();
+    let report = report(&home, "rule-ledger-flaky");
+
+    assert_eq!(report.bundles.len(), 2, "{:?}", report.missing_conditions);
+    // repair-x1's only verification was the retracted check-x1 binding:
+    // nothing bound, nothing unbound, and the attempt is partial.
+    let verifs = report.bundles[0]["verifications"].as_array().unwrap();
+    assert!(verifs.is_empty(), "{verifs:?}");
+    // repair-x2's binding was not retracted and stays bound.
+    assert_eq!(
+        report.bundles[1]["verifications"][0]["binding"]
+            .as_str()
+            .unwrap(),
+        "bound"
+    );
+    // The retraction is surfaced as a warning, not silently dropped.
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("binding-check-x1") && w.contains("retracted")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn retracted_declaration_is_never_reported_unbound() {
+    // `binding-check-y1` was a declared-unbound verification. Its
+    // tombstone must not be recycled into an "unbound" entry — that
+    // would fabricate a declaration the source withdrew.
+    let mut source = retrieval_source();
+    let (_dir, home) = synced_home(&mut source);
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(doc("retrieval/retract-bindings.json"));
+    sync::sync(&home, &mut delta, &Limits::default()).unwrap();
+    let report = report(&home, "rule-ledger-order");
+
+    assert_eq!(report.bundles.len(), 1);
+    let verifs = report.bundles[0]["verifications"].as_array().unwrap();
+    assert!(verifs.is_empty(), "{verifs:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("binding-check-y1") && w.contains("retracted")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        !report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("unbound")),
+        "{:?}",
+        report.missing_conditions
+    );
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
 fn delta_bound_attempt_without_verification_is_incomplete() {
     // Syncing populated + its delta binds repair-c to finding-a through
     // the delta link (the endpoint resolves in retained history). The
@@ -323,6 +394,24 @@ fn limit_truncates_bundles_and_downgrades() {
     assert_eq!(report.dropped_bundles, 1);
     // Truncation claims no completeness.
     assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+}
+
+#[test]
+fn limit_zero_clamps_instead_of_fabricating_absence() {
+    // Library callers are not the CLI: `limit: 0` must not produce an
+    // empty-bundle "no attempts recorded" answer.
+    let (_dir, home) = synced_home(&mut retrieval_source());
+    let report = query::history(
+        &reader(&home),
+        &HistoryQuery {
+            finding: "rule-ledger-flaky",
+            limit: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.bundles.len(), 1);
+    assert!(report.truncated);
+    assert_eq!(report.dropped_bundles, 1);
 }
 
 #[test]
@@ -529,4 +618,44 @@ fn cli_history_usage_errors() {
         ]);
     }
     run(&["history", "extra", "--source", "x", "--finding", "y"]);
+    // History-only flags must not be silently accepted by `source add`.
+    run(&[
+        "source",
+        "add",
+        "taisan",
+        "--id",
+        "a",
+        "--bin",
+        "/bin/true",
+        "--config",
+        "/tmp/x",
+        "--source",
+        "x",
+    ]);
+    run(&[
+        "source",
+        "add",
+        "taisan",
+        "--id",
+        "a",
+        "--bin",
+        "/bin/true",
+        "--config",
+        "/tmp/x",
+        "--finding",
+        "y",
+    ]);
+    run(&[
+        "source",
+        "add",
+        "taisan",
+        "--id",
+        "a",
+        "--bin",
+        "/bin/true",
+        "--config",
+        "/tmp/x",
+        "--limit",
+        "3",
+    ]);
 }

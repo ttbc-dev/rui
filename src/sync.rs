@@ -1423,7 +1423,11 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         );
                     }
                     // VALIDATES binds only when tested_head equals the
-                    // remediation's resulting head (plan §6).
+                    // remediation's resulting head (plan §6). A tombstone
+                    // retracts the relation outright — head confirmation
+                    // is meaningless for a retraction, and the endpoints
+                    // may live in stored history where the heads cannot
+                    // be re-evaluated.
                     let tested = entity_at(from).and_then(|b| match &b.data {
                         RecordData::Entity {
                             entity: protocol::EntityPayload::Verification { tested_head, .. },
@@ -1436,10 +1440,11 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                         } => result_head.clone(),
                         _ => None,
                     });
-                    let bound = matches!(
-                        (tested.as_ref(), result_head.as_ref()),
-                        (Some(t), Some(r)) if t == r
-                    );
+                    let bound = matches!(state, EdgeState::Retracted { .. })
+                        || matches!(
+                            (tested.as_ref(), result_head.as_ref()),
+                            (Some(t), Some(r)) if t == r
+                        );
                     if !bound {
                         unplaceable(
                             &mut coverage,
@@ -1962,11 +1967,11 @@ fn record_revisions(pages: &[ExportPage]) -> Result<Vec<RecordRevision>, Validat
         }
         for r in &page.links {
             let body = protocol::parse_record(r, protocol::RecordKind::Link)?;
-            let (relation, from, to) = match body.data {
-                RecordData::Link { relation, from, to }
-                | RecordData::LinkTombstone {
+            let (relation, from, to, tombstone) = match body.data {
+                RecordData::Link { relation, from, to } => (relation, from, to, false),
+                RecordData::LinkTombstone {
                     relation, from, to, ..
-                } => (relation, from, to),
+                } => (relation, from, to, true),
                 _ => return Err(ValidationError::InvalidField),
             };
             push(
@@ -1976,11 +1981,12 @@ fn record_revisions(pages: &[ExportPage]) -> Result<Vec<RecordRevision>, Validat
                     relation: serde_json::to_value(relation)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_else(|| format!("{relation:?}")),
+                        .expect("vocabulary enums serialize to a snake_case string"),
                     from_source_id: from.source_id,
                     from_revision: from.revision,
                     to_source_id: to.source_id,
                     to_revision: to.revision,
+                    tombstone,
                 }),
             );
         }

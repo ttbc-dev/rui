@@ -19,6 +19,8 @@ const DELTA_SNAPSHOT: &str = "snapshot-delta";
 const DELTA_SEQ: u64 = 45;
 const RETRIEVAL_SNAPSHOT: &str = "snapshot-retrieval";
 const RETRIEVAL_SEQ: u64 = 60;
+const RETRACT_SNAPSHOT: &str = "snapshot-retract";
+const RETRACT_SEQ: u64 = 70;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
@@ -1360,6 +1362,70 @@ fn main() {
             "ordered_attempts", "bound_verification", "unbound_binding",
             "retention_gap"
         ]
+    }));
+
+    // --- retrieval delta: retract both verification bindings -----------
+    // The source withdraws its verification bindings after the retrieval
+    // checkpoint: `binding-check-x1` was bound (a VALIDATES edge exists)
+    // and `binding-check-y1` was declared but withheld. The tombstones are
+    // successor revisions of the link records themselves and resolve their
+    // endpoints in retained history — `history` must report a retraction,
+    // neither a still-bound check nor an "unbound" declaration.
+    let retract_links = vec![
+        make_record(
+            70,
+            ("binding-check-x1", "r2", 2),
+            RecordKind::Link,
+            Assertion::Observed,
+            sha,
+            RecordData::LinkTombstone {
+                relation: Relation::VerificationTestsRepair,
+                from: revision_ref("check-x1", "r1"),
+                to: revision_ref("repair-x1", "r1"),
+                reason: "Source withdrew the bound check.".into(),
+            },
+        ),
+        make_record(
+            70,
+            ("binding-check-y1", "r2", 2),
+            RecordKind::Link,
+            Assertion::Observed,
+            sha,
+            RecordData::LinkTombstone {
+                relation: Relation::VerificationTestsRepair,
+                from: revision_ref("check-y1", "r1"),
+                to: revision_ref("repair-y1", "r1"),
+                reason: "Source withdrew the unconfirmed binding.".into(),
+            },
+        ),
+    ];
+    let retract_page = export_page(
+        (RETRACT_SNAPSHOT, RETRACT_SEQ, Some(RETRIEVAL_SEQ)),
+        vec![],
+        retract_links,
+        vec![],
+        vec![],
+        (None, Some("checkpoint-retract".into())),
+    );
+    let retract_file = write_pretty(
+        &dir.join("retrieval/retract-bindings.json"),
+        &doc(
+            export_request(Some("checkpoint-retrieval"), None),
+            accepted_export_envelope(&retract_page, 1_700_003_000),
+        ),
+    );
+    file_shas.push((
+        "retrieval/retract-bindings.json".into(),
+        retract_file.clone(),
+    ));
+    cases.push(json!({
+        "id": "retrieval-retract-bindings",
+        "kind": "export",
+        "shape": "request_envelope",
+        "description": "Delta after the retrieval checkpoint that tombstones both verification bindings: the bound check-x1 link and the withheld check-y1 declaration. Each latest link revision is a retraction, not a bound edge or an unbound declaration.",
+        "files": [{"path": "retrieval/retract-bindings.json", "sha256": retract_file}],
+        "expect": {"outcome": "accept"},
+        "coverage": ["tombstone", "retry"]
     }));
 
     // --- error envelopes ---

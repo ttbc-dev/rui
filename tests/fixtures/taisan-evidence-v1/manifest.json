@@ -72,6 +72,25 @@
     },
     {
       "coverage": [
+        "tombstone",
+        "retry"
+      ],
+      "description": "Delta after the retrieval checkpoint that tombstones both verification bindings: the bound check-x1 link and the withheld check-y1 declaration. Each latest link revision is a retraction, not a bound edge or an unbound declaration.",
+      "expect": {
+        "outcome": "accept"
+      },
+      "files": [
+        {
+          "path": "retrieval/retract-bindings.json",
+          "sha256": "9e4a1f9cd8684696571128022548fc5e16cc87d87212461a509397502a15748a"
+        }
+      ],
+      "id": "retrieval-retract-bindings",
+      "kind": "export",
+      "shape": "request_envelope"
+    },
+    {
+      "coverage": [
         "expired_token"
       ],
       "description": "Typed error envelope for an expired export token.",

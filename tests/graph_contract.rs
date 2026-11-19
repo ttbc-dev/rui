@@ -50,11 +50,13 @@ fn populated() -> (EvidenceBatch, Vec<RecordRevision>) {
         }
         for r in &page.links {
             let body = rui::protocol::parse_record(r, rui::protocol::RecordKind::Link).unwrap();
-            let (relation, from, to) = match body.data {
-                rui::protocol::RecordData::Link { relation, from, to }
-                | rui::protocol::RecordData::LinkTombstone {
+            let (relation, from, to, tombstone) = match body.data {
+                rui::protocol::RecordData::Link { relation, from, to } => {
+                    (relation, from, to, false)
+                }
+                rui::protocol::RecordData::LinkTombstone {
                     relation, from, to, ..
-                } => (relation, from, to),
+                } => (relation, from, to, true),
                 _ => unreachable!(),
             };
             records.push(RecordRevision {
@@ -72,6 +74,7 @@ fn populated() -> (EvidenceBatch, Vec<RecordRevision>) {
                     from_revision: from.revision,
                     to_source_id: to.source_id,
                     to_revision: to.revision,
+                    tombstone,
                 }),
             });
         }

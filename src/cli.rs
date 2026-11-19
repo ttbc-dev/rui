@@ -252,6 +252,14 @@ where
                     "unknown source kind `{kind}` (expected `taisan`)"
                 )));
             }
+            reject_command_flags(
+                &[
+                    ("--source", source.is_some()),
+                    ("--finding", finding.is_some()),
+                    ("--limit", limit.is_some()),
+                ],
+                "for `source add`",
+            )?;
             let missing = [
                 ("--id", id.is_none()),
                 ("--bin", bin.is_none()),

@@ -62,6 +62,9 @@ pub struct RecordLink {
     pub from_revision: String,
     pub to_source_id: String,
     pub to_revision: String,
+    /// `true` when this revision is the link's tombstone: the record
+    /// retracts its declared relation rather than asserting it.
+    pub tombstone: bool,
 }
 
 /// One source record revision as the wire emitted it. The commit's ledger
@@ -115,6 +118,10 @@ pub struct LinkRow {
     pub from_revision: String,
     pub to_source_id: String,
     pub to_revision: String,
+    /// `true` when this revision is the link's tombstone. A link record
+    /// whose latest revision is a tombstone declares no binding — the
+    /// retraction is reported, never an "unbound" declaration.
+    pub tombstone: bool,
 }
 
 /// The graph store rooted at `graph/` under RUI_HOME.
@@ -451,11 +458,15 @@ impl GraphStore {
 
     /// The edges a link's current revision emits: the emitted set at the
     /// greatest stored `revision_seq`, minus retracted edges. A link
-    /// tombstone therefore reads as empty while its asserted revisions
-    /// stay retrievable through [`Self::edge_revisions`] — which relies
-    /// on normalize's rule that a link tombstone revision emits
-    /// `EdgeState::Retracted` edges for what it retracts.
+    /// tombstone therefore reads as empty — either through the
+    /// `EdgeState::Retracted` edges normalize emits for it, or through the
+    /// ledger's tombstone flag when the tombstone emitted none — while
+    /// its asserted revisions stay retrievable through
+    /// [`Self::edge_revisions`].
     pub fn current_edges(&self, source_id: &str) -> Result<Vec<Edge>, RuiError> {
+        if self.retracted_link_ids()?.contains(source_id) {
+            return Ok(Vec::new());
+        }
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));
@@ -556,10 +567,13 @@ impl GraphStore {
     /// All asserted edges of one kind: the max-`revision_seq` payload per
     /// edge source record (one link revision can emit several edges of
     /// the same kind — they share the record id, so all are kept),
-    /// filtered to [`EdgeState::Asserted`]. Edges bind the endpoint
-    /// revision vertices they were written against; use
-    /// [`Self::node_at`] to resolve them.
+    /// filtered to [`EdgeState::Asserted`]. A link record whose latest
+    /// ledger revision is a tombstone asserts nothing — this also covers
+    /// tombstone revisions that emitted no `Retracted` edge (e.g. a
+    /// gap-covered endpoint). Edges bind the endpoint revision vertices
+    /// they were written against; use [`Self::node_at`] to resolve them.
     pub fn asserted_edges(&self, kind: EdgeKind) -> Result<Vec<Edge>, RuiError> {
+        let retracted = self.retracted_link_ids()?;
         let mut conn = self.connect()?;
         let cypher = format!(
             "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq",
@@ -585,7 +599,7 @@ impl GraphStore {
         for row in &result.rows {
             let sid = prop_str(&row[1], "edge.source_id")?;
             let seq = prop_u64(&row[2], "edge.revision_seq")?;
-            if latest.get(sid.as_str()) != Some(&seq) {
+            if latest.get(sid.as_str()) != Some(&seq) || retracted.contains(sid.as_str()) {
                 continue;
             }
             let edge: Edge = read_payload(&row[0])?;
@@ -622,17 +636,26 @@ impl GraphStore {
     }
 
     /// `link` ledger rows for one relation — the declared endpoints of
-    /// binding records. Reads attribute bindings a link revision
-    /// declared, including ones that produced no edge (an unbound
-    /// `verification_tests_repair`). `relation` is an internal constant,
-    /// interpolated as a literal since relate binds params only to
-    /// values.
+    /// binding records, all revisions including tombstones. Reads
+    /// attribute bindings a link revision declared, including ones that
+    /// produced no edge (an unbound `verification_tests_repair`).
+    /// `relation` is interpolated as a literal since relate binds params
+    /// only to values; the charset guard confines callers to
+    /// identifier-shaped names.
     pub fn link_rows(&self, relation: &str) -> Result<Vec<LinkRow>, RuiError> {
+        if !relation
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(RuiError::usage(format!(
+                "invalid link relation name `{relation}`"
+            )));
+        }
         let mut conn = self.connect()?;
         let cypher = format!(
             "MATCH (r:Record {{role: \"link\", relation: \"{relation}\"}}) \
              RETURN r.source_id, r.revision, r.revision_seq, r.from_sid, r.from_rev, \
-             r.to_sid, r.to_rev"
+             r.to_sid, r.to_rev, r.tombstone"
         );
         let result = conn.query(&cypher).map_err(store_err)?;
         result
@@ -648,9 +671,45 @@ impl GraphStore {
                     from_revision: prop_str(&row[4], "record.from_rev")?,
                     to_source_id: prop_str(&row[5], "record.to_sid")?,
                     to_revision: prop_str(&row[6], "record.to_rev")?,
+                    tombstone: matches!(row.get(7), Some(Value::Bool(true))),
                 })
             })
             .collect()
+    }
+
+    /// Link record ids whose latest ledger revision is a tombstone: the
+    /// record retracted its relation, so none of its revisions' edges
+    /// are asserted — even revisions a tombstone could not retract
+    /// explicitly because it emitted no `Retracted` edge.
+    fn retracted_link_ids(&self) -> Result<HashSet<String>, RuiError> {
+        let mut conn = self.connect()?;
+        let result = conn
+            .query(
+                "MATCH (r:Record {role: \"link\"}) \
+                 RETURN r.source_id, r.revision_seq, r.tombstone",
+            )
+            .map_err(store_err)?;
+        let mut latest: HashMap<String, (u64, bool)> = HashMap::new();
+        for row in &result.rows {
+            let sid = prop_str(&row[0], "record.source_id")?;
+            let seq = prop_u64(&row[1], "record.revision_seq")?;
+            let tombstone = matches!(row.get(2), Some(Value::Bool(true)));
+            match latest.entry(sid) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if seq > e.get().0 {
+                        e.insert((seq, tombstone));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((seq, tombstone));
+                }
+            }
+        }
+        Ok(latest
+            .into_iter()
+            .filter(|(_, (_, tombstone))| *tombstone)
+            .map(|(sid, _)| sid)
+            .collect())
     }
 
     fn connect(&self) -> Result<Connection, RuiError> {
@@ -1012,6 +1071,11 @@ fn record_rows(planned: &[PlannedRecord]) -> Vec<Value> {
                     (
                         "to_rev",
                         link.map(|l| v_str(&l.to_revision)).unwrap_or(Value::Null),
+                    ),
+                    (
+                        "tombstone",
+                        link.map(|l| Value::Bool(l.tombstone))
+                            .unwrap_or(Value::Null),
                     ),
                 ],
             )

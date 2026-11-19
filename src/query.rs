@@ -30,7 +30,9 @@ const VERIFICATION_BINDING_RELATION: &str = "verification_tests_repair";
 pub struct HistoryQuery<'a> {
     /// The finding's source-level `source_finding_key`.
     pub finding: &'a str,
-    /// Bundle cap; the CLI clamps to `1..=MAX_BUNDLES`.
+    /// Bundle cap; the CLI enforces `1..=MAX_BUNDLES`. Callers below the
+    /// CLI layer get `limit.max(1)` — a zero cap must not fabricate "no
+    /// attempts recorded".
     pub limit: usize,
 }
 
@@ -121,13 +123,29 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         let status = if last_sync.is_none() {
             missing.push("no sync has committed to this home".to_string());
             AnswerStatus::Unanswerable
-        } else if coverage.is_empty() {
-            AnswerStatus::Unanswerable
         } else {
-            // Coverage rows mean some records may never have reached us:
-            // absence cannot be claimed (plan §8).
-            missing.extend(coverage.iter().map(describe_coverage));
-            AnswerStatus::Abstained
+            // Record-scope gaps (revision, history) mean some records may
+            // never have reached us: absence cannot be claimed (plan §8).
+            // Artifact gaps do not explain a missing finding record —
+            // they surface as warnings, same as the resolved path.
+            let mut record_gaps = false;
+            for cov in &coverage {
+                match &cov.scope {
+                    CoverageScope::Artifact { artifact_id, .. } => warnings.push(format!(
+                        "artifact {artifact_id} not retrievable: {}",
+                        cov.reason
+                    )),
+                    _ => {
+                        record_gaps = true;
+                        missing.push(describe_coverage(cov));
+                    }
+                }
+            }
+            if record_gaps {
+                AnswerStatus::Abstained
+            } else {
+                AnswerStatus::Unanswerable
+            }
         };
         return Ok(HistoryReport {
             status,
@@ -140,6 +158,13 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
             dropped_bundles: 0,
             rows_inspected: inspected,
         });
+    }
+    if matched.len() > 1 {
+        warnings.push(format!(
+            "finding key `{}` matched {} finding records",
+            query.finding,
+            matched.len()
+        ));
     }
 
     // ---- attempts bound to the finding ----------------------------------
@@ -185,7 +210,30 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         .saturating_add(validates.len() as u64)
         .saturating_add(binding_links.len() as u64);
 
-    // Latest binding link per link record id.
+    // Index each VALIDATES edge by the attempt record it ends at — once.
+    // A scan cut short leaves bound-link attribution incomplete, so the
+    // unbound pass below must not guess from a partial index.
+    let mut validates_for: HashMap<String, Vec<&Edge>> = HashMap::new();
+    let mut binding_scan_incomplete = false;
+    for edge in &validates {
+        if inspected >= MAX_ROWS_SCANNED {
+            truncated = true;
+            binding_scan_incomplete = true;
+            break;
+        }
+        let Some(to) = store.node_at(&edge.to)? else {
+            continue;
+        };
+        inspected = inspected.saturating_add(1);
+        validates_for
+            .entry(to.provenance.identity.source_id.as_str().to_string())
+            .or_default()
+            .push(edge);
+    }
+
+    // Latest binding link per link record id. A tombstone latest revision
+    // means the record retracted its declaration — it is evidence of a
+    // withdrawn binding, never a "declared but unbound" one.
     let mut latest_link: HashMap<&str, &LinkRow> = HashMap::new();
     for link in &binding_links {
         latest_link
@@ -197,6 +245,12 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
             })
             .or_insert(link);
     }
+    let retracted_links: Vec<&LinkRow> = latest_link
+        .values()
+        .filter(|l| l.tombstone)
+        .copied()
+        .collect();
+    latest_link.retain(|_, l| !l.tombstone);
 
     // Coverage reason per scoped record (revision or link identity).
     let mut coverage_reason: HashMap<(&str, &str), &str> = HashMap::new();
@@ -228,16 +282,8 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         // attempt. Edge provenance source_id is the emitting link record.
         let mut bound_link_ids: HashSet<&str> = HashSet::new();
         let mut verifications: Vec<VerificationBinding> = Vec::new();
-        for edge in &validates {
-            let Some(to) = store.node_at(&edge.to)? else {
-                continue;
-            };
-            inspected = inspected.saturating_add(1);
-            if to.provenance.identity.source_id.as_str() != sid {
-                continue;
-            }
-            let link_sid = edge.provenance.identity.source_id.as_str();
-            bound_link_ids.insert(link_sid);
+        for edge in validates_for.get(&sid).into_iter().flatten() {
+            bound_link_ids.insert(edge.provenance.identity.source_id.as_str());
             match store.node_at(&edge.from)? {
                 Some(vertex) => {
                     inspected = inspected.saturating_add(1);
@@ -249,7 +295,7 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
                             inspected = inspected.saturating_add(1);
                             verifications.push(VerificationBinding::Bound {
                                 verification,
-                                edge: edge.clone(),
+                                edge: (*edge).clone(),
                             });
                         }
                         None => missing.push(format!(
@@ -264,33 +310,53 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
             }
             if inspected >= MAX_ROWS_SCANNED {
                 truncated = true;
+                binding_scan_incomplete = true;
                 break;
             }
         }
 
-        // Declared bindings without a VALIDATES edge: the link row is the
-        // evidence and its coverage row carries the withheld reason.
-        for link in latest_link.values() {
-            if link.to_source_id != sid || bound_link_ids.contains(link.source_id.as_str()) {
-                continue;
+        // A retracted binding is evidence too: warn rather than report
+        // the check as bound or the declaration as unbound.
+        for link in &retracted_links {
+            if link.to_source_id == sid {
+                warnings.push(format!(
+                    "verification binding {} ({} -> {}) was retracted at {}",
+                    link.source_id, link.from_source_id, link.to_source_id, link.revision
+                ));
             }
-            let verification = store.current_node(&link.from_source_id)?;
-            inspected = inspected.saturating_add(1);
-            let reason = coverage_reason
-                .get(&(link.source_id.as_str(), link.revision.as_str()))
-                .map(|r| (*r).to_string())
-                .unwrap_or_else(|| {
-                    "VALIDATES edge withheld: no coverage reason recorded".to_string()
+        }
+
+        // Declared bindings without a VALIDATES edge: the link row is the
+        // evidence and its coverage row carries the withheld reason. When
+        // the binding scan was cut short, bound-link attribution is
+        // incomplete and unbound resolution would guess — abstain per
+        // attempt instead of reporting a false declaration.
+        if binding_scan_incomplete {
+            missing
+                .push("scan limit reached before all verification bindings resolved".to_string());
+        } else {
+            for link in latest_link.values() {
+                if link.to_source_id != sid || bound_link_ids.contains(link.source_id.as_str()) {
+                    continue;
+                }
+                let verification = store.current_node(&link.from_source_id)?;
+                inspected = inspected.saturating_add(1);
+                let reason = coverage_reason
+                    .get(&(link.source_id.as_str(), link.revision.as_str()))
+                    .map(|r| (*r).to_string())
+                    .unwrap_or_else(|| {
+                        "VALIDATES edge withheld: no coverage reason recorded".to_string()
+                    });
+                missing.push(format!(
+                    "verification {} is declared against {sid} but unbound: {reason}",
+                    link.from_source_id
+                ));
+                verifications.push(VerificationBinding::Unbound {
+                    verification,
+                    link: (*link).clone(),
+                    reason,
                 });
-            missing.push(format!(
-                "verification {} is declared against {sid} but unbound: {reason}",
-                link.from_source_id
-            ));
-            verifications.push(VerificationBinding::Unbound {
-                verification,
-                link: (*link).clone(),
-                reason,
-            });
+            }
         }
 
         // Deterministic order: bound before unbound, then by the
@@ -334,43 +400,46 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
         };
         key(a).cmp(&key(b))
     });
-    let dropped = bundles.len().saturating_sub(query.limit) as u64;
+    let limit = query.limit.max(1);
+    let dropped = bundles.len().saturating_sub(limit) as u64;
     if dropped > 0 {
         truncated = true;
-        bundles.truncate(query.limit);
+        bundles.truncate(limit);
     }
 
     // Coverage relevant to this query's scope: a history boundary could
-    // hide earlier attempts; a revision-scope row on a record this answer
-    // uses names a concrete gap. Artifact rows warn but the committed
-    // facts still stand.
-    let mut in_scope: BTreeSet<String> = finding_sids.iter().map(|s| (*s).to_string()).collect();
+    // hide earlier attempts; a revision-scope row on a (record, revision)
+    // this answer actually uses names a concrete gap — an unrelated older
+    // revision of a scoped record does not. Artifact rows warn but the
+    // committed facts still stand.
+    let pair = |i: &crate::model::SourceIdentity| {
+        (
+            i.source_id.as_str().to_string(),
+            i.revision.as_str().to_string(),
+        )
+    };
+    let mut in_scope: BTreeSet<(String, String)> = matched
+        .iter()
+        .map(|n| pair(&n.provenance.identity))
+        .collect();
     for b in &bundles {
-        in_scope.insert(b.attempt.provenance.identity.source_id.as_str().to_string());
-        in_scope.insert(
-            b.binding_edge
-                .provenance
-                .identity
-                .source_id
-                .as_str()
-                .to_string(),
-        );
+        in_scope.insert(pair(&b.attempt.provenance.identity));
+        in_scope.insert(pair(&b.binding_edge.provenance.identity));
         for v in &b.verifications {
             match v {
                 VerificationBinding::Bound { verification, edge } => {
-                    in_scope.insert(
-                        verification
-                            .provenance
-                            .identity
-                            .source_id
-                            .as_str()
-                            .to_string(),
-                    );
-                    in_scope.insert(edge.provenance.identity.source_id.as_str().to_string());
+                    in_scope.insert(pair(&verification.provenance.identity));
+                    in_scope.insert(pair(&edge.provenance.identity));
                 }
-                VerificationBinding::Unbound { link, .. } => {
-                    in_scope.insert(link.source_id.clone());
-                    in_scope.insert(link.from_source_id.clone());
+                VerificationBinding::Unbound {
+                    verification, link, ..
+                } => {
+                    in_scope.insert((link.source_id.clone(), link.revision.clone()));
+                    in_scope.insert((link.from_source_id.clone(), link.from_revision.clone()));
+                    in_scope.insert((link.to_source_id.clone(), link.to_revision.clone()));
+                    if let Some(v) = verification {
+                        in_scope.insert(pair(&v.provenance.identity));
+                    }
                 }
             }
         }
@@ -380,8 +449,15 @@ pub fn history(store: &GraphStore, query: &HistoryQuery<'_>) -> Result<HistoryRe
             CoverageScope::History { before_seq } => missing.push(format!(
                 "retained history starts at change_seq {before_seq}; earlier attempts may exist"
             )),
-            CoverageScope::Revision { source_id, .. } => {
-                if in_scope.contains(source_id.as_str()) {
+            CoverageScope::Revision {
+                source_id,
+                revision,
+            } => {
+                let key = (
+                    source_id.as_str().to_string(),
+                    revision.as_str().to_string(),
+                );
+                if in_scope.contains(&key) {
                     missing.push(describe_coverage(cov));
                 }
             }
@@ -483,10 +559,9 @@ fn serialize_bundle(b: &AttemptBundle) -> Result<serde_json::Value, RuiError> {
             }
         })
         .collect();
-    serde_json::to_value(serde_json::json!({
+    Ok(serde_json::json!({
         "attempt": b.attempt,
         "binding_edge": b.binding_edge,
         "verifications": verifications,
     }))
-    .map_err(|e| RuiError::store(format!("serialize bundle: {e}")))
 }
