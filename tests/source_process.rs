@@ -420,6 +420,39 @@ fn stderr_tail_survives_a_giant_dump() {
 }
 
 #[test]
+fn giant_stderr_never_changes_a_valid_answer() {
+    // stderr is diagnostic-only: a producer that floods it past any
+    // bound must still get its valid envelope answered — the drain
+    // bounds memory, it never kills the child.
+    let dir = tempfile::tempdir().unwrap();
+    let tape = tape(
+        dir.path(),
+        &[("populated/export-page-01.json", "export-01.json")],
+    );
+    // A wrapper that floods stderr before exec'ing the replay fake.
+    let script = dir.path().join("fake");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\npython3 -c 'import sys; sys.stderr.write(\"y\" * 200000)'\nexport RUI_FAKE_TAISAN_TAPE='{}'\nexec python3 '{}' \"$@\"\n",
+            tape.display(),
+            fake_script().display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut src = process(&script, Duration::from_secs(10), 1 << 20);
+    let page = src
+        .export_page(&export_req(None, None))
+        .expect("flooded stderr must not sink a valid answer");
+    assert_eq!(page.page.installation_id, "install-fixture");
+}
+
+#[test]
 fn accepted_artifact_without_output_is_a_source_fault() {
     let dir = tempfile::tempdir().unwrap();
     let tape = tape(

@@ -413,8 +413,9 @@ enum CappedRead {
 }
 
 /// Captured stderr is diagnostics for an error tail — 64 KiB is far
-/// more than the 512-byte tail keeps.
-const STDERR_CAP: u64 = 64 * 1024;
+/// more than the 512-byte tail keeps. The drain thread retains at most
+/// this many trailing bytes.
+const STDERR_CAP: usize = 64 * 1024;
 
 /// Read at most `cap` bytes of `path`; one byte past the cap reports
 /// [`CappedRead::Over`] instead of a truncated buffer, so callers
@@ -432,26 +433,6 @@ fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>, CappedRead> 
     } else {
         Ok(buf)
     }
-}
-
-/// Read the LAST `cap` bytes of `path` — the diagnostics that matter
-/// live at the end of a stderr dump, not its head.
-fn read_tail(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(cap)))?;
-    let mut buf = Vec::new();
-    // `take` keeps the bound even if the file grew since `metadata`.
-    file.take(cap).read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-/// The stderr tail for error messages: last `STDERR_CAP` bytes read,
-/// last 512 bytes kept.
-fn stderr_tail(path: &std::path::Path) -> String {
-    let bytes = read_tail(path, STDERR_CAP).unwrap_or_default();
-    tail_chars(String::from_utf8_lossy(&bytes).trim(), 512).to_string()
 }
 
 /// Byte-safe tail of `s`: at most `max` bytes ending on a char
@@ -495,9 +476,9 @@ impl ProcessSource {
     /// runs: captured stdout may not exceed `max_stdout_bytes` and each
     /// `watch` entry its own cap — a breach kills the child and is a
     /// bound violation regardless of the child's exit state (the kill
-    /// is rui's own bound enforcement). stderr is intentionally NOT
-    /// watched: it is diagnostic-only and must never change the
-    /// answer; its tail is truncated at read time instead.
+    /// is rui's own bound enforcement). stderr is piped to a drain
+    /// thread keeping a bounded tail: diagnostic-only, so its volume
+    /// can never stall, fill, or change the answer.
     fn call(
         &mut self,
         dir: &CallDir,
@@ -505,12 +486,9 @@ impl ProcessSource {
         watch: &[(&std::path::Path, u64, &'static str)],
     ) -> Result<CallOutput, SourceError> {
         let stdout_path = dir.path.join("stdout");
-        let stderr_path = dir.path.join("stderr");
         // create_new: inside our own dir this can only fail on a real
         // IO problem, but staying exclusive keeps the invariant local.
         let stdout_file = std::fs::File::create_new(&stdout_path)
-            .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
-        let stderr_file = std::fs::File::create_new(&stderr_path)
             .map_err(|e| SourceError::Unavailable(format!("prepare source call capture: {e}")))?;
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
@@ -518,11 +496,38 @@ impl ProcessSource {
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(stdout_file)
-            .stderr(stderr_file)
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| {
                 SourceError::Unavailable(format!("spawn {}: {e}", self.bin.to_string_lossy()))
             })?;
+
+        // stderr is diagnostic-only: a side thread drains the pipe and
+        // keeps a bounded tail, so a verbose producer can never stall
+        // on a full pipe, fill the disk, or change the answer — the
+        // child is never killed for stderr volume.
+        let stderr_drain = child.stderr.take().map(|mut pipe| {
+            use std::io::Read;
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let shared = std::sync::Arc::clone(&buf);
+            let handle = std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.extend_from_slice(&chunk[..n]);
+                            if guard.len() > STDERR_CAP * 2 {
+                                let excess = guard.len() - STDERR_CAP;
+                                guard.drain(..excess);
+                            }
+                        }
+                    }
+                }
+            });
+            (buf, handle)
+        });
 
         let deadline = std::time::Instant::now() + self.call_timeout;
         let status = loop {
@@ -534,24 +539,7 @@ impl ProcessSource {
                     // are the hard bound. stdout/artifact breaches
                     // kill and classify Bound (rui's own enforcement,
                     // class 2 regardless of child exit state). stderr
-                    // is diagnostics: a breach kills the child to
-                    // bound the disk but never decides the answer —
-                    // classification falls through to the normal
-                    // exit-status + stdout rules.
-                    if std::fs::metadata(&stderr_path)
-                        .map(|m| m.len() > STDERR_CAP)
-                        .unwrap_or(false)
-                    {
-                        let _ = child.kill();
-                        match child.wait() {
-                            Ok(status) => break status,
-                            Err(_) => {
-                                return Err(SourceError::Unavailable(
-                                    "reap source call after stderr bound kill".to_string(),
-                                ));
-                            }
-                        }
-                    }
+                    // volume is drained, never a kill reason.
                     for (path, cap, name) in [(
                         stdout_path.as_path(),
                         self.max_stdout_bytes,
@@ -600,7 +588,23 @@ impl ProcessSource {
         // truncated decode. stderr is diagnostic-only: its tail is
         // best-effort so a read failure can't discard a decodable
         // envelope.
-        let tail = stderr_tail(&stderr_path);
+        // The drain thread ends at pipe EOF — normally instant once
+        // the child exits. A stray descendant holding the write end
+        // could delay it, so the wait is bounded and whatever tail
+        // arrived is used; diagnostics never decide the answer.
+        let tail = match stderr_drain {
+            Some((buf, handle)) => {
+                let drain_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while !handle.is_finished() && std::time::Instant::now() < drain_deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let bytes = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let start = bytes.len().saturating_sub(STDERR_CAP);
+                tail_chars(String::from_utf8_lossy(&bytes[start..]).trim(), 512).to_string()
+            }
+            None => String::new(),
+        };
         let stdout = read_capped(&stdout_path, self.max_stdout_bytes).map_err(|e| match e {
             CappedRead::Io(e) => SourceError::Unavailable(format!("read captured stdout: {e}")),
             CappedRead::Over if !status.success() => SourceError::Unavailable(format!(
