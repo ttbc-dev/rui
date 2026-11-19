@@ -49,8 +49,8 @@ fn tape(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
     tape
 }
 
-fn process(bin: &Path, timeout: Duration, cap: u64) -> ProcessSource {
-    ProcessSource::new(bin.as_os_str(), "source-config", timeout, cap)
+fn process(bin: &Path, cap: u64) -> ProcessSource {
+    ProcessSource::new(bin.as_os_str(), "source-config", cap)
 }
 
 fn export_req(after: Option<&str>, cursor: Option<&str>) -> ExportRequest {
@@ -70,7 +70,7 @@ fn artifact_req(sha256: &str) -> ArtifactRequest {
     }
 }
 
-const OBS_SHA: &str = "9a2817bc9a40f532c1c640626717f6ac944e31ff622684885ff124f399f0adb2";
+const OBS_SHA: &str = "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4";
 
 fn exit_code(e: &SourceError) -> u8 {
     e.to_rui_error().exit_code()
@@ -103,14 +103,17 @@ fn export_replays_tape_and_forwards_tokens_verbatim() {
             ("RUI_FAKE_TAISAN_ARGV", log.display().to_string()),
         ],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
+    let mut src = process(&bin, 1 << 20);
 
     let page = src
-        .export_page(&export_req(None, None))
+        .export_page(&export_req(None, None), Duration::from_secs(10))
         .expect("initial export");
     assert_eq!(page.page.installation_id, "install-fixture");
     let page = src
-        .export_page(&export_req(None, Some("cursor-page-2")))
+        .export_page(
+            &export_req(None, Some("cursor-page-2")),
+            Duration::from_secs(10),
+        )
         .expect("cursor continuation");
     assert_eq!(
         page.page.checkpoint.as_deref(),
@@ -120,7 +123,10 @@ fn export_replays_tape_and_forwards_tokens_verbatim() {
     // A token the tape does not record still reaches the process
     // byte-verbatim — the failure is "no matching doc", not mangling.
     let weird = "ckp/weird+= %奇";
-    assert!(src.export_page(&export_req(Some(weird), None)).is_err());
+    assert!(
+        src.export_page(&export_req(Some(weird), None), Duration::from_secs(10))
+            .is_err()
+    );
 
     let argv = logged_argv(&log);
     assert_eq!(argv.len(), 3);
@@ -148,8 +154,10 @@ fn undecodable_output_maps_by_exit_status() {
             &format!("fake-{mode}"),
             &[("RUI_FAKE_TAISAN_MODE", mode.to_string())],
         );
-        let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-        let err = src.export_page(&export_req(None, None)).unwrap_err();
+        let mut src = process(&bin, 1 << 20);
+        let err = src
+            .export_page(&export_req(None, None), Duration::from_secs(10))
+            .unwrap_err();
         assert_eq!(exit_code(&err), want, "mode {mode}: {err:?}");
     }
 }
@@ -169,8 +177,10 @@ fn unknown_inner_version_is_a_schema_violation() {
             ("RUI_FAKE_TAISAN_VERSION", "rui-evidence/9".to_string()),
         ],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .unwrap_err();
     assert!(matches!(
         err,
         SourceError::Invalid(rui::protocol::ValidationError::UnsupportedProtocol)
@@ -196,8 +206,10 @@ fn error_envelopes_map_to_reason_classes() {
                 ),
             ],
         );
-        let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-        let err = src.export_page(&export_req(None, None)).unwrap_err();
+        let mut src = process(&bin, 1 << 20);
+        let err = src
+            .export_page(&export_req(None, None), Duration::from_secs(10))
+            .unwrap_err();
         assert!(matches!(err, SourceError::Protocol(_)), "{doc}: {err:?}");
         assert_eq!(exit_code(&err), want, "{doc}: {err:?}");
     }
@@ -211,8 +223,10 @@ fn a_hung_call_times_out() {
         "fake",
         &[("RUI_FAKE_TAISAN_MODE", "hang".to_string())],
     );
-    let mut src = process(&bin, Duration::from_millis(300), 1 << 20);
-    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_millis(300))
+        .unwrap_err();
     assert!(matches!(err, SourceError::Timeout(_)), "{err:?}");
     assert_eq!(exit_code(&err), 3);
 }
@@ -225,8 +239,10 @@ fn oversized_output_is_a_bound_violation() {
         "fake",
         &[("RUI_FAKE_TAISAN_MODE", "huge".to_string())],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 4096);
-    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let mut src = process(&bin, 4096);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .unwrap_err();
     assert!(matches!(err, SourceError::Bound(_)), "{err:?}");
     assert_eq!(exit_code(&err), 2);
 }
@@ -249,8 +265,10 @@ fn artifact_fetch_verifies_descriptor_and_delivers_bytes() {
         "fake",
         &[("RUI_FAKE_TAISAN_TAPE", tape.display().to_string())],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-    let bytes = src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap();
+    let mut src = process(&bin, 1 << 20);
+    let bytes = src
+        .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+        .unwrap();
     assert_eq!(
         bytes,
         fs::read(fixture_dir().join("artifacts/observations.json")).unwrap()
@@ -282,9 +300,9 @@ fn artifact_fetch_verifies_descriptor_and_delivers_bytes() {
         "fake",
         &[("RUI_FAKE_TAISAN_TAPE", tape2.display().to_string())],
     );
-    let mut src2 = process(&bin2, Duration::from_secs(10), 1 << 20);
+    let mut src2 = process(&bin2, 1 << 20);
     let err = src2
-        .fetch_artifact(&artifact_req(&"f".repeat(64)))
+        .fetch_artifact(&artifact_req(&"f".repeat(64)), Duration::from_secs(10))
         .unwrap_err();
     assert_eq!(exit_code(&err), 5, "{err:?}");
 }
@@ -308,8 +326,10 @@ fn absent_artifact_is_an_explicit_protocol_error() {
                 ),
             ],
         );
-        let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-        let err = src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap_err();
+        let mut src = process(&bin, 1 << 20);
+        let err = src
+            .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+            .unwrap_err();
         assert!(matches!(err, SourceError::Protocol(_)), "{doc}: {err:?}");
         assert_eq!(exit_code(&err), want, "{doc}: {err:?}");
     }
@@ -343,8 +363,10 @@ fn artifact_size_mismatch_taxonomy() {
                 (env.0, env.1.to_string()),
             ],
         );
-        let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-        let err = src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap_err();
+        let mut src = process(&bin, 1 << 20);
+        let err = src
+            .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+            .unwrap_err();
         assert_eq!(exit_code(&err), want, "{}: {err:?}", env.0);
     }
 }
@@ -361,8 +383,10 @@ fn stdout_bound_fires_exactly_at_cap_plus_one() {
                 ("RUI_FAKE_TAISAN_BYTES", bytes.to_string()),
             ],
         );
-        let mut src = process(&bin, Duration::from_secs(10), 4096);
-        let err = src.export_page(&export_req(None, None)).unwrap_err();
+        let mut src = process(&bin, 4096);
+        let err = src
+            .export_page(&export_req(None, None), Duration::from_secs(10))
+            .unwrap_err();
         if over {
             assert!(matches!(err, SourceError::Bound(_)), "{bytes}: {err:?}");
         } else {
@@ -391,8 +415,10 @@ fn error_envelope_with_nonzero_exit_stays_authoritative() {
             ("RUI_FAKE_TAISAN_EXIT", "7".to_string()),
         ],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .unwrap_err();
     assert!(matches!(err, SourceError::Protocol(_)), "{err:?}");
     assert_eq!(exit_code(&err), 5);
 }
@@ -408,8 +434,10 @@ fn stderr_tail_survives_a_giant_dump() {
             ("RUI_FAKE_TAISAN_STDERR", "100000".to_string()),
         ],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .unwrap_err();
     let SourceError::Unavailable(msg) = err else {
         panic!("expected Unavailable, got {err:?}");
     };
@@ -437,8 +465,10 @@ fn accepted_artifact_without_output_is_a_source_fault() {
             ("RUI_FAKE_TAISAN_NO_BIN", "1".to_string()),
         ],
     );
-    let mut src = process(&bin, Duration::from_secs(10), 1 << 20);
-    let err = src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap_err();
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+        .unwrap_err();
     assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
     assert_eq!(exit_code(&err), 3);
 }
@@ -682,11 +712,13 @@ fn every_reason_code_has_a_failing_fake_case() {
                 ("RUI_FAKE_TAISAN_ERROR", errdoc.display().to_string()),
             ],
         );
-        let mut src = process(&bin, Duration::from_secs(5), 1 << 20);
+        let mut src = process(&bin, 1 << 20);
         let err = if artifact_scoped {
-            src.fetch_artifact(&artifact_req(OBS_SHA)).unwrap_err()
+            src.fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+                .unwrap_err()
         } else {
-            src.export_page(&export_req(None, None)).unwrap_err()
+            src.export_page(&export_req(None, None), Duration::from_secs(10))
+                .unwrap_err()
         };
         let SourceError::Protocol(reason) = err else {
             panic!("{want_name}: expected a protocol error, got {err:?}");
@@ -923,8 +955,10 @@ fn valid_outer_with_invalid_inner_is_a_schema_violation() {
         "inner",
         &[("RUI_FAKE_TAISAN_TAPE", tape.display().to_string())],
     );
-    let mut src = process(&bin, Duration::from_secs(5), 1 << 20);
-    let err = src.export_page(&export_req(None, None)).unwrap_err();
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .unwrap_err();
     // Name the exact variant: malformed JSON lands on InvalidJson and
     // an unknown inner version on UnsupportedProtocol — a plain
     // `Invalid(_)` match could not tell the three cases apart.

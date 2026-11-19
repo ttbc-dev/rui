@@ -351,7 +351,7 @@ impl EvidenceSource for FixtureSource {
 /// taisan --config CONFIG evidence artifact --id I --sha256 D --output P
 /// ```
 ///
-/// One spawned process per call, bounded by `call_timeout`. Child output
+/// One spawned process per call, bounded by the call's `timeout`. Child output
 /// is redirected to unique temporary files rather than pipes: a page may
 /// outgrow a pipe buffer and a `try_wait` poll would then see a child
 /// blocked mid-write as "still running" until the deadline fired. The
@@ -361,7 +361,6 @@ impl EvidenceSource for FixtureSource {
 pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
-    call_timeout: std::time::Duration,
     /// Cap on captured stdout bytes, checked before any parse — the
     /// `export_json_bytes` bound applied per call.
     max_stdout_bytes: u64,
@@ -499,25 +498,24 @@ fn tail_chars(s: &str, max: usize) -> &str {
 
 impl ProcessSource {
     /// `bin` and `config` come from the registered [`SourceConfig`];
-    /// `call_timeout` is the per-call `source_call_timeout` limit and
-    /// `max_stdout_bytes` the `export_json_bytes` bound applied to each
-    /// captured response before it is parsed.
+    /// each call's deadline is the `timeout` the trait passes
+    /// (`source_call_timeout`, RM-2) and `max_stdout_bytes` the
+    /// `export_json_bytes` bound applied to each captured response
+    /// before it is parsed.
     pub fn new(
         bin: impl Into<std::ffi::OsString>,
         config: impl Into<std::ffi::OsString>,
-        call_timeout: std::time::Duration,
         max_stdout_bytes: u64,
     ) -> Self {
         Self {
             bin: bin.into(),
             config: config.into(),
-            call_timeout,
             max_stdout_bytes,
             temp_counter: 0,
         }
     }
 
-    /// Spawn `args`, bound the run to `call_timeout`, and drain the
+    /// Spawn `args`, bound the run to `timeout`, and drain the
     /// captured output files. A deadline breach kills the child and is
     /// reported as `Timeout`; spawn/IO trouble is `Unavailable`.
     ///
@@ -533,6 +531,7 @@ impl ProcessSource {
         dir: &CallDir,
         args: &[&std::ffi::OsStr],
         watch: &[(&std::path::Path, u64, &'static str)],
+        timeout: Duration,
     ) -> Result<CallOutput, SourceError> {
         let stdout_path = dir.path.join("stdout");
         let stderr_path = dir.path.join("stderr");
@@ -554,11 +553,13 @@ impl ProcessSource {
                 SourceError::Unavailable(format!("spawn {}: {e}", self.bin.to_string_lossy()))
             })?;
 
-        let deadline = std::time::Instant::now() + self.call_timeout;
+        // A deadline so large it overflows `Instant` means "no
+        // effective deadline" — never a panic on a config value.
+        let deadline = std::time::Instant::now().checked_add(timeout);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
+                Ok(None) if deadline.is_none_or(|d| std::time::Instant::now() < d) => {
                     // Bound disk consumption while the child still
                     // runs — best-effort; the post-exit capped reads
                     // are the hard bound. stdout/artifact breaches
@@ -608,7 +609,7 @@ impl ProcessSource {
                     let _ = child.wait();
                     return Err(SourceError::Timeout(format!(
                         "source call exceeded {:?}",
-                        self.call_timeout
+                        timeout
                     )));
                 }
                 Err(e) => {
@@ -670,7 +671,11 @@ impl ProcessSource {
 }
 
 impl EvidenceSource for ProcessSource {
-    fn export_page(&mut self, request: &ExportRequest) -> Result<FetchedPage, SourceError> {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
         let mut args: Vec<std::ffi::OsString> = vec![
             "evidence".into(),
             "export".into(),
@@ -691,7 +696,7 @@ impl EvidenceSource for ProcessSource {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
         self.temp_counter = self.temp_counter.wrapping_add(1);
         let dir = CallDir::create(self.temp_counter)?;
-        let out = self.call(&dir, &args, &[])?;
+        let out = self.call(&dir, &args, &[], timeout)?;
         let envelope =
             Self::decode_or_unavailable(&out, |raw| decode_and_validate_export(raw, request))?;
         let as_of = envelope.as_of;
@@ -707,7 +712,11 @@ impl EvidenceSource for ProcessSource {
         }
     }
 
-    fn fetch_artifact(&mut self, request: &ArtifactRequest) -> Result<Vec<u8>, SourceError> {
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
         // The call's scratch dir also holds the producer's output file —
         // it drops (removing leftovers) when this function returns.
         self.temp_counter = self.temp_counter.wrapping_add(1);
@@ -734,7 +743,7 @@ impl EvidenceSource for ProcessSource {
             crate::protocol::MAX_ARTIFACT_BYTES as u64,
             "artifact output",
         )];
-        let out = self.call(&dir, &args_refs, &watch)?;
+        let out = self.call(&dir, &args_refs, &watch, timeout)?;
         let envelope = Self::decode_or_unavailable(&out, decode_artifact_envelope)?;
         let result = match envelope.status {
             crate::protocol::QueryStatus::Accepted => {
