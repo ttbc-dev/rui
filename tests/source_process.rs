@@ -4,7 +4,7 @@
 //! version, non-zero exits, timeouts, oversized output, structured
 //! error envelopes, and artifact fetch paths.
 
-use rui::protocol::{ArtifactRequest, ExportRequest, ProtocolVersion};
+use rui::protocol::{ArtifactRequest, ErrorCode, ExportRequest, ProtocolVersion, ValidationError};
 use rui::source::{EvidenceSource, ProcessSource, SourceError};
 use serde_json::Value;
 use std::fs;
@@ -695,4 +695,335 @@ fn cli_installation_change_is_a_conflict() {
         &envs2,
     );
     assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("install-other"), "{stderr}");
+}
+
+/// Expected (wire name, exit class) per reason code — the class-A
+/// table in docs/source-contract.md. Exhaustive on purpose: adding an
+/// `ErrorCode` variant fails the build until this oracle is updated.
+fn expected(code: ErrorCode) -> (&'static str, u8) {
+    match code {
+        ErrorCode::UnsupportedProtocol => ("unsupported_protocol", 2),
+        ErrorCode::InvalidRequest => ("invalid_request", 2),
+        ErrorCode::InvalidCursor => ("invalid_cursor", 3),
+        ErrorCode::SnapshotExpired => ("snapshot_expired", 3),
+        ErrorCode::CheckpointExpired => ("checkpoint_expired", 5),
+        ErrorCode::InstallationMismatch => ("installation_mismatch", 5),
+        ErrorCode::EpochMismatch => ("epoch_mismatch", 5),
+        ErrorCode::RecordTooLarge => ("record_too_large", 2),
+        ErrorCode::ArtifactUnavailable => ("artifact_unavailable", 3),
+        ErrorCode::ArtifactTooLarge => ("artifact_too_large", 2),
+        ErrorCode::DigestMismatch => ("digest_mismatch", 5),
+        ErrorCode::Usage => ("usage", 2),
+        ErrorCode::Config => ("config", 4),
+        ErrorCode::Store => ("store", 4),
+        ErrorCode::Forbidden => ("forbidden", 2),
+        ErrorCode::StoreUnavailable => ("store_unavailable", 3),
+    }
+}
+
+#[test]
+fn every_reason_code_has_a_failing_fake_case() {
+    // AC: every reason code the proposal names has a failing
+    // fake-executable case asserting its mapped error and exit class
+    // (docs/source-contract.md's class-A table). Iterating
+    // `ErrorCode::ALL` keeps the sweep bound to the enum — any variant
+    // added to the enum is exercised even if this list is not updated.
+    // The error envelope reuses
+    // the fixture shape as its single source of truth; only the
+    // code/message differ per case.
+    let template: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("errors/checkpoint-expired.json")).unwrap(),
+    )
+    .unwrap();
+    for code in ErrorCode::ALL {
+        let code = *code;
+        let (want_name, want) = expected(code);
+        // The serde wire name is checked against the doc-derived
+        // literal — a wrong `rename` would silently self-agree.
+        let serialized = serde_json::to_value(code).unwrap();
+        assert_eq!(serialized.as_str().unwrap(), want_name, "{code:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = template.clone();
+        doc["reason"]["code"] = Value::from(want_name);
+        doc["reason"]["message"] = Value::from(format!("{want_name} case"));
+        // Artifact-scoped codes travel the artifact path — its
+        // envelope validation requires the artifact command kind; the
+        // rest are export answers. The sweep pins the reason→class
+        // mapping, not each subcommand's plumbing.
+        let artifact_scoped = matches!(
+            code,
+            ErrorCode::ArtifactUnavailable
+                | ErrorCode::ArtifactTooLarge
+                | ErrorCode::DigestMismatch
+        );
+        if artifact_scoped {
+            doc["command"]["kind"] = Value::from("evidence_artifact");
+        }
+        let errdoc = dir.path().join("err.json");
+        fs::write(&errdoc, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let bin = wrapper(
+            dir.path(),
+            "err",
+            &[
+                ("RUI_FAKE_TAISAN_MODE", "error".to_string()),
+                ("RUI_FAKE_TAISAN_ERROR", errdoc.display().to_string()),
+            ],
+        );
+        let mut src = process(&bin, 1 << 20);
+        let err = if artifact_scoped {
+            src.fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+                .unwrap_err()
+        } else {
+            src.export_page(&export_req(None, None), Duration::from_secs(10))
+                .unwrap_err()
+        };
+        let SourceError::Protocol(reason) = err else {
+            panic!("{want_name}: expected a protocol error, got {err:?}");
+        };
+        assert_eq!(reason.code, code, "{want_name}");
+        assert_eq!(
+            exit_code(&SourceError::Protocol(reason)),
+            want,
+            "{want_name}"
+        );
+    }
+}
+
+#[test]
+fn epoch_change_mid_sequence_is_a_conflict() {
+    // Mirror of cli_installation_change_is_a_conflict for store_epoch:
+    // a resumed export under a different epoch is a new generation —
+    // conflict, never silent adoption.
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _cfg) = registered_home(&dir);
+    let tape1 = populated_tape(&dir.path().join("t1"));
+    let envs1 = sync_envs(&tape1, None);
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &envs1,
+    );
+    assert!(out.status.success(), "initial sync: {out:?}");
+
+    let mut doc: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("retry/delta-after-checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    doc["envelope"]["result"]["store_epoch"] = Value::from("epoch-other");
+    let tape2 = dir.path().join("t2/tape");
+    fs::create_dir_all(&tape2).unwrap();
+    fs::write(
+        tape2.join("export-01.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape2, None),
+    );
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    // Exit 5 alone would not name the cause — the identity-conflict
+    // message must cite the epoch that actually changed.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("epoch-other"), "{stderr}");
+}
+
+#[test]
+fn failed_sync_commits_nothing() {
+    // AC: a fake run that dies mid-sync leaves no staged state committed
+    // — the checkpoint does not advance and the page-1 records are not
+    // visible to read paths.
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _cfg) = registered_home(&dir);
+    let tape1 = populated_tape(&dir.path().join("t1"));
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape1, None),
+    );
+    assert!(out.status.success(), "initial sync: {out:?}");
+
+    // Page 1 of the resume is a valid non-terminal delta that would
+    // commit `delta-addresses`; page 2 dies on checkpoint_expired.
+    let mut delta: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("retry/delta-after-checkpoint.json")).unwrap(),
+    )
+    .unwrap();
+    delta["envelope"]["result"]["checkpoint"] = Value::Null;
+    delta["envelope"]["result"]["next_cursor"] = Value::from("cursor-more");
+    let errdoc: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("errors/checkpoint-expired.json")).unwrap(),
+    )
+    .unwrap();
+    let tape2 = dir.path().join("t2/tape");
+    fs::create_dir_all(&tape2).unwrap();
+    fs::write(
+        tape2.join("export-01.json"),
+        serde_json::to_vec(&delta).unwrap(),
+    )
+    .unwrap();
+    // Page 2 is requested by cursor only (after=null) — the fake
+    // matches taped docs on the full {after, cursor, limit} triple, so
+    // this stubbed request is exactly what the engine sends for a
+    // non-terminal continuation.
+    fs::write(
+        tape2.join("export-02.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "request": {
+                "after": null,
+                "cursor": "cursor-more",
+                "limit": 100,
+                "protocol_version": "rui-evidence/1"
+            },
+            "envelope": errdoc,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape2, None),
+    );
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+
+    // The committed checkpoint did not advance.
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "status",
+            "--source",
+            "taisan-fixture",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "status: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bundles = v["bundles"].as_array().unwrap();
+    assert_eq!(bundles.len(), 1, "{v}");
+    assert_eq!(
+        bundles[0]["checkpoint"].as_str().unwrap(),
+        "checkpoint-populated"
+    );
+
+    // The staged page never committed — `delta-addresses` is absent.
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "explain",
+            "--source",
+            "taisan-fixture",
+            "--record",
+            "delta-addresses",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "explain: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["bundles"].as_array().unwrap().is_empty(),
+        "staged record leaked into committed state: {v}"
+    );
+
+    // Positive control: the same page-1 doc commits `delta-addresses`
+    // when page 2 does not fail — otherwise the absence above proves
+    // nothing.
+    let tape3 = tape(
+        &dir.path().join("t3"),
+        &[("retry/delta-after-checkpoint.json", "export-01.json")],
+    );
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape3, None),
+    );
+    assert!(out.status.success(), "control sync: {out:?}");
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "explain",
+            "--source",
+            "taisan-fixture",
+            "--record",
+            "delta-addresses",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "control explain: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !v["bundles"].as_array().unwrap().is_empty(),
+        "delta-addresses missing after a successful resume: {v}"
+    );
+}
+
+#[test]
+fn valid_outer_with_invalid_inner_is_a_schema_violation() {
+    // AC: a well-formed outer envelope whose inner `rui-evidence/1`
+    // payload fails validation is a schema violation (2) — distinct
+    // from malformed outer JSON and from unknown protocol versions.
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc: Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("populated/export-page-01.json")).unwrap(),
+    )
+    .unwrap();
+    // snapshot_seq must equal the outer as_of; break the tie.
+    doc["envelope"]["result"]["snapshot_seq"] = Value::from(999);
+    let tape = tape(
+        &dir.path().join("t"),
+        &[("populated/export-page-01.json", "export-01.json")],
+    );
+    fs::write(
+        tape.join("export-01.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "inner",
+        &[("RUI_FAKE_TAISAN_TAPE", tape.display().to_string())],
+    );
+    let mut src = process(&bin, 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .unwrap_err();
+    // Name the exact variant: malformed JSON lands on InvalidJson and
+    // an unknown inner version on UnsupportedProtocol — a plain
+    // `Invalid(_)` match could not tell the three cases apart.
+    assert!(
+        matches!(err, SourceError::Invalid(ValidationError::InvalidField)),
+        "{err:?}"
+    );
+    assert_eq!(exit_code(&err), 2);
 }

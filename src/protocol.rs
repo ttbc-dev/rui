@@ -21,6 +21,11 @@ macro_rules! vocabulary {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $name { $($variant),+ }
+        impl $name {
+            /// Every variant — contract sweeps iterate this so a new
+            /// vocabulary member is never silently skipped.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
     };
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -819,6 +819,30 @@ fn page_rejects_duplicate_revision_in_one_page() {
 }
 
 #[test]
+fn page_splits_duplicate_identity_by_digest() {
+    // RM-7: the same (source_id, revision) twice is a schema duplicate
+    // only when the declared digests match; two digests is the
+    // identity conflict (exit 5), checked before bodies are parsed.
+    let mut p = page();
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 6));
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::DuplicateRevision)
+    );
+
+    let mut p = page();
+    p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
+    let mut other = wrap(&work_body("work-1", "rev-1", 2), 6);
+    other.body_sha256 = "f".repeat(64);
+    p.entities.push(other);
+    assert_eq!(
+        validate_page(&request(), &p),
+        Err(ValidationError::ConflictingRevision)
+    );
+}
+
+#[test]
 fn page_rejects_revision_seq_rebinding() {
     let mut p = page();
     p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
@@ -830,13 +854,14 @@ fn page_rejects_revision_seq_rebinding() {
     );
 
     // Same source_id and revision identity again (even with a different
-    // revision_seq) is a duplicate identity, not a binding conflict.
+    // revision_seq) carries a different body digest — RM-7's identity
+    // conflict, not a schema duplicate.
     let mut p = page();
     p.entities.push(wrap(&work_body("work-1", "rev-1", 1), 5));
     p.entities.push(wrap(&work_body("work-1", "rev-1", 2), 6));
     assert_eq!(
         validate_page(&request(), &p),
-        Err(ValidationError::DuplicateRevision)
+        Err(ValidationError::ConflictingRevision)
     );
 
     // An artifact identity that conflicts with a record's binding is rejected.
