@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+/// Per-call deadline for the process-source tests.
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taisan-evidence-v1")
 }
@@ -106,14 +109,11 @@ fn export_replays_tape_and_forwards_tokens_verbatim() {
     let mut src = process(&bin, 1 << 20);
 
     let page = src
-        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
         .expect("initial export");
     assert_eq!(page.page.installation_id, "install-fixture");
     let page = src
-        .export_page(
-            &export_req(None, Some("cursor-page-2")),
-            Duration::from_secs(10),
-        )
+        .export_page(&export_req(None, Some("cursor-page-2")), TEST_TIMEOUT)
         .expect("cursor continuation");
     assert_eq!(
         page.page.checkpoint.as_deref(),
@@ -124,7 +124,7 @@ fn export_replays_tape_and_forwards_tokens_verbatim() {
     // byte-verbatim — the failure is "no matching doc", not mangling.
     let weird = "ckp/weird+= %奇";
     assert!(
-        src.export_page(&export_req(Some(weird), None), Duration::from_secs(10))
+        src.export_page(&export_req(Some(weird), None), TEST_TIMEOUT)
             .is_err()
     );
 
@@ -156,7 +156,7 @@ fn undecodable_output_maps_by_exit_status() {
         );
         let mut src = process(&bin, 1 << 20);
         let err = src
-            .export_page(&export_req(None, None), Duration::from_secs(10))
+            .export_page(&export_req(None, None), TEST_TIMEOUT)
             .unwrap_err();
         assert_eq!(exit_code(&err), want, "mode {mode}: {err:?}");
     }
@@ -179,7 +179,7 @@ fn unknown_inner_version_is_a_schema_violation() {
     );
     let mut src = process(&bin, 1 << 20);
     let err = src
-        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -208,7 +208,7 @@ fn error_envelopes_map_to_reason_classes() {
         );
         let mut src = process(&bin, 1 << 20);
         let err = src
-            .export_page(&export_req(None, None), Duration::from_secs(10))
+            .export_page(&export_req(None, None), TEST_TIMEOUT)
             .unwrap_err();
         assert!(matches!(err, SourceError::Protocol(_)), "{doc}: {err:?}");
         assert_eq!(exit_code(&err), want, "{doc}: {err:?}");
@@ -241,7 +241,7 @@ fn oversized_output_is_a_bound_violation() {
     );
     let mut src = process(&bin, 4096);
     let err = src
-        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
         .unwrap_err();
     assert!(matches!(err, SourceError::Bound(_)), "{err:?}");
     assert_eq!(exit_code(&err), 2);
@@ -267,7 +267,7 @@ fn artifact_fetch_verifies_descriptor_and_delivers_bytes() {
     );
     let mut src = process(&bin, 1 << 20);
     let bytes = src
-        .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+        .fetch_artifact(&artifact_req(OBS_SHA), TEST_TIMEOUT)
         .unwrap();
     assert_eq!(
         bytes,
@@ -302,7 +302,7 @@ fn artifact_fetch_verifies_descriptor_and_delivers_bytes() {
     );
     let mut src2 = process(&bin2, 1 << 20);
     let err = src2
-        .fetch_artifact(&artifact_req(&"f".repeat(64)), Duration::from_secs(10))
+        .fetch_artifact(&artifact_req(&"f".repeat(64)), TEST_TIMEOUT)
         .unwrap_err();
     assert_eq!(exit_code(&err), 5, "{err:?}");
 }
@@ -328,7 +328,7 @@ fn absent_artifact_is_an_explicit_protocol_error() {
         );
         let mut src = process(&bin, 1 << 20);
         let err = src
-            .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+            .fetch_artifact(&artifact_req(OBS_SHA), TEST_TIMEOUT)
             .unwrap_err();
         assert!(matches!(err, SourceError::Protocol(_)), "{doc}: {err:?}");
         assert_eq!(exit_code(&err), want, "{doc}: {err:?}");
@@ -365,7 +365,7 @@ fn artifact_size_mismatch_taxonomy() {
         );
         let mut src = process(&bin, 1 << 20);
         let err = src
-            .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+            .fetch_artifact(&artifact_req(OBS_SHA), TEST_TIMEOUT)
             .unwrap_err();
         assert_eq!(exit_code(&err), want, "{}: {err:?}", env.0);
     }
@@ -385,7 +385,7 @@ fn stdout_bound_fires_exactly_at_cap_plus_one() {
         );
         let mut src = process(&bin, 4096);
         let err = src
-            .export_page(&export_req(None, None), Duration::from_secs(10))
+            .export_page(&export_req(None, None), TEST_TIMEOUT)
             .unwrap_err();
         if over {
             assert!(matches!(err, SourceError::Bound(_)), "{bytes}: {err:?}");
@@ -417,14 +417,40 @@ fn error_envelope_with_nonzero_exit_stays_authoritative() {
     );
     let mut src = process(&bin, 1 << 20);
     let err = src
-        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
         .unwrap_err();
     assert!(matches!(err, SourceError::Protocol(_)), "{err:?}");
     assert_eq!(exit_code(&err), 5);
 }
 
 #[test]
-fn stderr_tail_survives_a_giant_dump() {
+fn over_bound_stdout_with_a_crash_is_a_source_fault() {
+    // Over-bound output from a producer that also exits non-zero is
+    // the source fault (3) — deterministically, never the bound (2):
+    // stdout volume no longer kills the child mid-answer, so the exit
+    // status is always the producer's own.
+    let dir = tempfile::tempdir().unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "fake",
+        &[
+            ("RUI_FAKE_TAISAN_MODE", "huge".to_string()),
+            ("RUI_FAKE_TAISAN_EXIT", "7".to_string()),
+        ],
+    );
+    let mut src = process(&bin, 1024);
+    let err = src
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
+    assert_eq!(exit_code(&err), 3);
+}
+
+#[test]
+fn giant_stderr_never_reaches_diagnostics() {
+    // stderr is producer-controlled text: the drain keeps the pipe
+    // moving, but the bytes are discarded — diagnostics carry codes
+    // and safe identifiers only, never producer output.
     let dir = tempfile::tempdir().unwrap();
     let bin = wrapper(
         dir.path(),
@@ -436,15 +462,48 @@ fn stderr_tail_survives_a_giant_dump() {
     );
     let mut src = process(&bin, 1 << 20);
     let err = src
-        .export_page(&export_req(None, None), Duration::from_secs(10))
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
         .unwrap_err();
     let SourceError::Unavailable(msg) = err else {
         panic!("expected Unavailable, got {err:?}");
     };
     assert!(
-        msg.contains("END-MARKER"),
-        "diagnostic tail must keep the end of stderr: {msg}"
+        !msg.contains("END-MARKER"),
+        "producer stderr must not leak into diagnostics: {msg}"
     );
+}
+
+#[test]
+fn giant_stderr_never_changes_a_valid_answer() {
+    // stderr is diagnostic-only: a producer that floods it past any
+    // bound must still get its valid envelope answered — the drain
+    // bounds memory, it never kills the child.
+    let dir = tempfile::tempdir().unwrap();
+    let tape = tape(
+        dir.path(),
+        &[("populated/export-page-01.json", "export-01.json")],
+    );
+    // A wrapper that floods stderr before exec'ing the replay fake.
+    let script = dir.path().join("fake");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\npython3 -c 'import sys; sys.stderr.write(\"y\" * 200000)'\nexport RUI_FAKE_TAISAN_TAPE='{}'\nexec python3 '{}' \"$@\"\n",
+            tape.display(),
+            fake_script().display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut src = process(&script, 1 << 20);
+    let page = src
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
+        .expect("flooded stderr must not sink a valid answer");
+    assert_eq!(page.page.installation_id, "install-fixture");
 }
 
 #[test]
@@ -467,7 +526,7 @@ fn accepted_artifact_without_output_is_a_source_fault() {
     );
     let mut src = process(&bin, 1 << 20);
     let err = src
-        .fetch_artifact(&artifact_req(OBS_SHA), Duration::from_secs(10))
+        .fetch_artifact(&artifact_req(OBS_SHA), TEST_TIMEOUT)
         .unwrap_err();
     assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
     assert_eq!(exit_code(&err), 3);
