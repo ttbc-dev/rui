@@ -103,6 +103,11 @@ pub struct LedgerRow {
     pub role: String,
     /// Set for `node` rows: the domain [`NodeId`] the revision mapped to.
     pub local_id: Option<String>,
+    /// `true` when this revision is a link record's tombstone — the
+    /// record retracted its declaration. Always `false` for `node` and
+    /// `folded` rows (entity retraction lives on the node vertex or the
+    /// folded attributes, not this flag).
+    pub tombstone: bool,
 }
 
 /// A stored `link` ledger row: the declared relation and endpoints of a
@@ -337,7 +342,7 @@ impl GraphStore {
     pub fn ledger_rows(&self) -> Result<Vec<LedgerRow>, RuiError> {
         let mut conn = self.connect()?;
         let result = conn
-            .query("MATCH (r:Record) RETURN r.source_id, r.revision, r.revision_seq, r.body_sha256, r.role, r.local_id")
+            .query("MATCH (r:Record) RETURN r.source_id, r.revision, r.revision_seq, r.body_sha256, r.role, r.local_id, r.tombstone")
             .map_err(store_err)?;
         result
             .rows
@@ -350,6 +355,7 @@ impl GraphStore {
                     body_sha256: prop_str(&row[3], "record.body_sha256")?,
                     role: prop_str(&row[4], "record.role")?,
                     local_id: prop_opt_str(&row[5], "record.local_id")?,
+                    tombstone: matches!(row.get(6), Some(Value::Bool(true))),
                 })
             })
             .collect()

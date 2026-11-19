@@ -1659,6 +1659,25 @@ fn explain_binding_record_reports_produced_edges() {
 }
 
 #[test]
+fn explain_tombstoned_link_record_reports_retraction() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    // `link-round-repair-c` r2 is a link tombstone: the record exists in
+    // the ledger but its latest revision retracted the declaration —
+    // never a live link with an empty edge list.
+    let report = explain_report(&home, "link-round-repair-c");
+
+    let bundle = &report.bundles[0];
+    assert_eq!(bundle["record"]["role"], "link");
+    assert_eq!(bundle["record"]["revision"], "r2");
+    assert_eq!(bundle["record"]["retracted"], true);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("retracted")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
 fn explain_scan_cap_truncates_endpoint_resolution() {
     let (_dir, home) = synced_home(&mut populated_source());
     let run = |cap: u64| {

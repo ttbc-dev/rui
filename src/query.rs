@@ -1431,6 +1431,22 @@ pub fn explain_bounded(
         None
     };
 
+    // A record whose latest revision retracted it is not a live record:
+    // a link tombstone sets the ledger flag, a node tombstone is the
+    // `Retracted` vertex itself. Report the retraction as a fact — the
+    // empty edge/artifact lists below are then honest, not a silent
+    // live-record answer.
+    let retracted = latest.tombstone
+        || node
+            .as_ref()
+            .is_some_and(|n| matches!(n.data, NodeData::Retracted { .. }));
+    if retracted {
+        warnings.push(format!(
+            "record `{}` is retracted at revision {}",
+            query.record, latest.revision
+        ));
+    }
+
     // ---- cited artifacts resolve against the object store ---------------
     let mut artifacts: Vec<serde_json::Value> = Vec::new();
     if let Some(n) = &node {
@@ -1563,6 +1579,7 @@ pub fn explain_bounded(
             "revision_seq": latest.revision_seq,
             "body_sha256": latest.body_sha256,
             "role": latest.role,
+            "retracted": retracted,
             "node": node,
         },
         "artifacts": artifacts,
