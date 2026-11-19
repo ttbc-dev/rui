@@ -225,6 +225,53 @@ fn resync_over_same_checkpoint_reports_unchanged() {
 }
 
 #[test]
+fn redelivering_committed_content_is_unchanged_and_refetches_nothing() {
+    let (_dir, home) = init_home();
+    let mut first = populated_source();
+    run(&home, &mut first).unwrap();
+
+    // A delta re-delivering page-01's records, links, gaps and artifact
+    // descriptors verbatim: every endpoint resolves against retained
+    // history exactly as in the original export, so the whole batch is
+    // already held.
+    let page01: serde_json::Value =
+        serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+    let mut result = page01["envelope"]["result"].clone();
+    // The source re-emits the retained window under fresh change
+    // sequences: identical bodies, so every record is already held.
+    // Shifting every change_seq by the same offset preserves the
+    // page's required ordering.
+    for coll in ["entities", "links"] {
+        for rec in result[coll].as_array_mut().unwrap() {
+            let seq = rec["change_seq"].as_u64().unwrap();
+            rec["change_seq"] = serde_json::json!(seq + 40);
+        }
+    }
+    let mut second = FixtureSource::new();
+    second.push_export_doc(delta_doc(
+        "checkpoint-populated",
+        "checkpoint-replay",
+        60,
+        move |page| {
+            page["entities"] = result["entities"].clone();
+            page["links"] = result["links"].clone();
+            page["gaps"] = result["gaps"].clone();
+            page["artifacts"] = result["artifacts"].clone();
+        },
+    ));
+    let report = run(&home, &mut second).unwrap();
+    assert!(report.records > 0, "the delta re-delivers held records");
+    assert_eq!(
+        report.artifacts, 0,
+        "stored objects verify in place — content addressing skips the fetch"
+    );
+    assert!(
+        report.unchanged,
+        "RM-21: redelivery of already-held content reports unchanged"
+    );
+}
+
+#[test]
 fn delta_endpoints_resolve_against_stored_history() {
     let (_dir, home) = init_home();
     let mut source = populated_source();
@@ -658,6 +705,50 @@ fn a_malformed_graph_entry_is_a_store_error_before_sync() {
     assert!(err.message().contains("graph"), "{}", err.message());
     // No state assertion: the corrupted home's graph is unreadable, so
     // the published state is unknown, not known-empty.
+}
+
+#[cfg(unix)]
+#[test]
+fn a_receipt_promotion_io_failure_is_a_store_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // RM-14: receipts/ read-only makes the P2 promote_pages rename
+    // fail — a store error (exit 4), staging retained for diagnosis,
+    // nothing published.
+    let (_dir, home) = init_home();
+    let receipts = home.path().join("receipts");
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(
+        !staging_entries(&home).is_empty(),
+        "failed-sync staging is kept for diagnosis"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_artifact_rename_io_failure_is_a_store_error() {
+    use std::os::unix::fs::PermissionsExt;
+    // RM-14: objects/sha256 read-only makes the P3 artifact rename fail
+    // after a successful fetch and digest verification — a store error,
+    // nothing published, staging retained.
+    let (_dir, home) = init_home();
+    let objects = home.path().join("objects").join("sha256");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut source = populated_source();
+    let err = run(&home, &mut source).unwrap_err();
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(state(&home).is_none(), "nothing published");
+    assert!(
+        !staging_entries(&home).is_empty(),
+        "failed-sync staging is kept for diagnosis"
+    );
 }
 
 #[test]

@@ -55,7 +55,7 @@ refer to them.
 | P0 | `acquire-lock` | Take the exclusive home lock. Busy fails fast (exit 4). |
 | P1 | `open-staging` | Create `staging/<sync-id>/`. Remove orphan `staging/*` left by dead syncs — only safe now, under the exclusive lock. |
 | P2 | `fetch-pages` | Pull export pages, write each page's raw bytes verbatim to `staging/<sync-id>/pages/NNNN.json`. Pages are parsed and wire-validated as they arrive; nothing enters `graph/`. When the final `checkpoint` is staged, the complete page set is renamed to `receipts/<sync-id>/pages/` — receipts become durable *before* any commit attempt, so a post-commit crash cannot lose them. |
-| P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. |
+| P3 | `fetch-artifacts` | For each referenced artifact descriptor that declares `available` and whose digest is not already stored under `objects/sha256/`, fetch bytes to `staging/<sync-id>/tmp/`, verify SHA-256, then rename to `objects/sha256/<digest>`. An already-stored digest verifies in place and is not re-fetched. |
 | P4 | `normalize` | Run `normalize` over the full batch (read from `receipts/<sync-id>/pages/`) plus the store's retained-revision index (`StoredIndex`). Output is domain nodes/edges plus coverage, in memory only. |
 | P5 | `commit` | One graph transaction (see Commit boundary). The only phase that mutates published state. |
 | P6 | `report` | Emit exactly one sync-report JSON document on stdout, remove `staging/<sync-id>/` — the success path only; a failed sync keeps its staging for diagnosis. |

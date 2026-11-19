@@ -13,6 +13,27 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// `true` when `objects_root/<digest>` exists and its bytes verify —
+/// the P3 check that decides whether a fetch is needed at all.
+/// Content addressing makes the write idempotent: an object already
+/// stored under its digest is never re-fetched. A present-but-corrupt
+/// object is store corruption (conflict, exit 5), never silently
+/// accepted.
+pub fn object_verified(objects_root: &Path, digest: &str) -> Result<bool, RuiError> {
+    let target = objects_root.join(digest);
+    if !target.exists() {
+        return Ok(false);
+    }
+    let existing = fs::read(&target).map_err(|e| store_err("read", &target, e))?;
+    if sha256(&existing) != digest {
+        return Err(RuiError::conflict(format!(
+            "{} exists but does not match its digest name — object store corruption",
+            target.display()
+        )));
+    }
+    Ok(true)
+}
+
 /// Store `bytes` as the artifact named by `descriptor`.
 ///
 /// Byte-count mismatches are producer contract violations (schema,
@@ -73,22 +94,16 @@ pub fn store_artifact(
     }
 
     let target = objects_root.join(&digest);
-    if target.exists() {
-        // Same digest name should mean same content — verify instead
-        // of trusting the path so a corrupt store is reported, not
-        // silently accepted.
-        let existing = fs::read(&target).map_err(|e| {
+    match object_verified(objects_root, &digest) {
+        Ok(true) => {
             let _ = fs::remove_file(&tmp);
-            store_err("read", &target, e)
-        })?;
-        let _ = fs::remove_file(&tmp);
-        if sha256(&existing) != digest {
-            return Err(RuiError::conflict(format!(
-                "{} exists but does not match its digest name — object store corruption",
-                target.display()
-            )));
+            return Ok(target);
         }
-        return Ok(target);
+        Ok(false) => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);

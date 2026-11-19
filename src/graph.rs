@@ -314,6 +314,93 @@ impl GraphStore {
         Ok(StoredIndex { nodes, non_nodes })
     }
 
+    /// `true` when committing `input` would publish nothing the store
+    /// does not already hold: every planned record revision is stored
+    /// with an identical digest, sequence and node/link mapping, every
+    /// batch node and edge id exists, and every coverage row is
+    /// present. `source_state` is excluded — its checkpoint and
+    /// timestamps always advance. Sync reads this before commit to
+    /// report the RM-21 idempotent case; a `false` here does not imply
+    /// the commit will succeed (conflicts still surface inside
+    /// [`Self::commit`]).
+    pub fn holds_all(&self, input: &CommitInput<'_>) -> Result<bool, RuiError> {
+        let ledger = self.ledger_rows()?;
+        let planned = planned_records(input);
+        let mut stored: HashMap<(&str, &str), &LedgerRow> = HashMap::new();
+        for row in &ledger {
+            stored.insert((row.source_id.as_str(), row.revision.as_str()), row);
+        }
+        for p in &planned {
+            match stored.get(&(p.source_id.as_str(), p.revision.as_str())) {
+                Some(prev)
+                    if prev.revision_seq == p.revision_seq
+                        && prev.body_sha256 == p.body_sha256
+                        && prev.role == p.role
+                        && prev.local_id == p.local_id => {}
+                _ => return Ok(false),
+            }
+        }
+        let node_ids: HashSet<&str> = ledger
+            .iter()
+            .filter(|r| r.role == "node")
+            .filter_map(|r| r.local_id.as_deref())
+            .collect();
+        if input
+            .batch
+            .nodes
+            .iter()
+            .any(|n| !node_ids.contains(n.id.as_str()))
+        {
+            return Ok(false);
+        }
+        let edge_ids = self.stored_edge_ids()?;
+        if input
+            .batch
+            .edges
+            .iter()
+            .any(|e| !edge_ids.contains(e.id.as_str()))
+        {
+            return Ok(false);
+        }
+        let coverage_keys = self.stored_coverage_keys()?;
+        if input
+            .batch
+            .coverage
+            .iter()
+            .any(|c| !coverage_keys.contains(&coverage_key(c)))
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Edge ids currently committed — [`Self::holds_all`]'s edge check.
+    fn stored_edge_ids(&self) -> Result<HashSet<String>, RuiError> {
+        let mut conn = self.connect()?;
+        let result = conn
+            .query("MATCH ()-[e]->() RETURN e.id")
+            .map_err(store_err)?;
+        result
+            .rows
+            .iter()
+            .map(|row| prop_str(&row[0], "edge.id"))
+            .collect()
+    }
+
+    /// Coverage row keys currently committed — [`Self::holds_all`]'s
+    /// coverage check.
+    fn stored_coverage_keys(&self) -> Result<HashSet<String>, RuiError> {
+        let mut conn = self.connect()?;
+        let result = conn
+            .query("MATCH (c:Coverage) RETURN c.key")
+            .map_err(store_err)?;
+        result
+            .rows
+            .iter()
+            .map(|row| prop_str(&row[0], "coverage.key"))
+            .collect()
+    }
+
     /// The committed source-state row — `None` before the first sync.
     pub fn source_state(&self) -> Result<Option<SourceState>, RuiError> {
         let mut conn = self.connect()?;
