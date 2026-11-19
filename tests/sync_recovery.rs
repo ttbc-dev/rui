@@ -227,6 +227,82 @@ fn resync_over_same_checkpoint_reports_unchanged() {
 }
 
 #[test]
+fn a_full_redelivery_of_stored_revisions_reports_unchanged() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    let first = run(&home, &mut source).unwrap();
+    assert!(!first.unchanged, "a first sync is all new");
+    assert_eq!(open(&home).ledger_rows().unwrap().len(), 45);
+
+    // A legal delta that re-emits both populated pages: page 1 resumes
+    // from the stored checkpoint while both pages declare `after_seq` 2,
+    // below the retention boundary's first record (`change_seq` 3). All
+    // 45 delivered revisions are already in the ledger, so the upsert
+    // adds no rows even though `records` counts every delivered one.
+    let mut replay = FixtureSource::new();
+    replay.push_export_doc(mutated_doc("populated/export-page-01.json", |doc| {
+        doc["request"]["after"] = serde_json::json!("checkpoint-populated");
+        doc["envelope"]["result"]["after_seq"] = serde_json::json!(2);
+    }));
+    replay.push_export_doc(mutated_doc("populated/export-page-02.json", |doc| {
+        doc["envelope"]["result"]["after_seq"] = serde_json::json!(2);
+        doc["envelope"]["result"]["checkpoint"] = serde_json::json!("checkpoint-redelivered");
+    }));
+    replay.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+
+    let report = run(&home, &mut replay).unwrap();
+    assert_eq!(report.records, 45, "records counts delivered revisions");
+    assert!(
+        report.unchanged,
+        "RM-21: redelivering stored revisions adds nothing to the store"
+    );
+    assert_eq!(report.checkpoint, "checkpoint-redelivered");
+    let store = open(&home);
+    assert_eq!(store.ledger_rows().unwrap().len(), 45);
+    assert_eq!(
+        store.source_state().unwrap().unwrap().checkpoint,
+        "checkpoint-redelivered",
+        "the checkpoint still advances on an idempotent re-sync"
+    );
+}
+
+#[test]
+fn a_new_coverage_row_alone_is_not_unchanged() {
+    let (_dir, home) = init_home();
+    let mut source = populated_source();
+    run(&home, &mut source).unwrap();
+
+    // No records arrive, but one newly declared gap is a coverage change.
+    let mut delta = FixtureSource::new();
+    delta.push_export_doc(delta_doc(
+        "checkpoint-populated",
+        "checkpoint-delta-gap",
+        46,
+        |page| {
+            page["entities"] = serde_json::json!([]);
+            page["links"] = serde_json::json!([]);
+            page["gaps"] = serde_json::json!([{
+                "code": "not_recorded",
+                "scope": {
+                    "kind": "revision",
+                    "record": {"source_id": "finding-z", "revision": "r1"}
+                },
+                "evidence_class": "body",
+                "reason": "never recorded"
+            }]);
+        },
+    ));
+    let report = run(&home, &mut delta).unwrap();
+    assert_eq!(report.records, 0);
+    assert_eq!(report.coverage, 1);
+    assert!(!report.unchanged, "a new coverage row is not unchanged");
+}
+
+#[test]
 fn delta_endpoints_resolve_against_stored_history() {
     let (_dir, home) = init_home();
     let mut source = populated_source();
@@ -238,6 +314,10 @@ fn delta_endpoints_resolve_against_stored_history() {
     delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
     let report = run(&home, &mut delta).unwrap();
     assert_eq!(report.records, 1);
+    assert!(
+        !report.unchanged,
+        "a genuinely new revision is not an unchanged sync"
+    );
     assert_eq!(report.checkpoint, "checkpoint-delta");
 
     let store = open(&home);
@@ -685,39 +765,118 @@ fn sync_deadline_is_a_limit_not_a_timeout() {
     assert!(err.message().contains("sync_deadline_secs"));
 }
 
-#[test]
-fn a_staging_write_fault_is_a_store_error() {
-    // RM-14: filesystem faults classify as store errors (exit 4). A
-    // regular file standing where `staging/` should be fails every uid,
-    // root included — no permission bits involved.
-    let (_dir, home) = init_home();
-    fs::remove_dir_all(home.path().join("staging")).unwrap();
-    fs::write(home.path().join("staging"), b"not a directory").unwrap();
-    let mut source = populated_source();
-    let err = run(&home, &mut source).unwrap_err();
-    assert_eq!(err.exit_class(), ExitClass::Store);
-    assert_eq!(err.exit_code(), 4);
+/// A fixture source that breaks its own staging dir on the first fetch,
+/// so the P2 `write_page` boundary — not `Home::validate` — sees the
+/// fault. The home itself stays valid.
+struct BreakPagesSource {
+    inner: FixtureSource,
+    staging_root: PathBuf,
+    broken: bool,
+}
+
+impl BreakPagesSource {
+    fn new(inner: FixtureSource, home: &Home) -> Self {
+        Self {
+            inner,
+            staging_root: home.path().join("staging"),
+            broken: false,
+        }
+    }
+}
+
+impl EvidenceSource for BreakPagesSource {
+    fn export_page(
+        &mut self,
+        request: &ExportRequest,
+        timeout: Duration,
+    ) -> Result<FetchedPage, SourceError> {
+        if !self.broken {
+            self.broken = true;
+            let dir = fs::read_dir(&self.staging_root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            // Replace the live `pages/` directory with a regular file:
+            // the next `write_page` fails at the staging boundary.
+            fs::remove_dir(dir.join("pages")).unwrap();
+            fs::write(dir.join("pages"), b"not a directory").unwrap();
+        }
+        self.inner.export_page(request, timeout)
+    }
+
+    fn fetch_artifact(
+        &mut self,
+        request: &ArtifactRequest,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.inner.fetch_artifact(request, timeout)
+    }
 }
 
 #[test]
-fn a_store_open_fault_is_a_store_error() {
-    // RM-14 at the store boundary: the store engine failing to open
-    // fails the sync — exit 4 and the prior published state is intact.
+fn a_staging_write_fault_is_a_store_error() {
+    // RM-14: a filesystem fault after a valid home and a live staging
+    // dir surfaces at the P2 `write_page` boundary — exit 4 and nothing
+    // published. The home stays well-formed, so this is not the
+    // `Home::validate` short-circuit.
+    let (_dir, home) = init_home();
+    let mut source = BreakPagesSource::new(populated_source(), &home);
+    let err = run(&home, &mut source).unwrap_err();
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("pages/0000.json"),
+        "the fault must surface at the staging write, not home validation: {}",
+        err.message()
+    );
+    assert!(state(&home).is_none(), "nothing committed");
+}
+
+#[test]
+fn a_store_open_fault_is_a_store_error_and_prior_state_survives() {
+    // RM-14 at the store-open boundary: with a valid home, sync reaches
+    // `GraphStore::open`, and a held writer makes that open fail busy.
+    // The failed run publishes nothing and the prior checkpoint and
+    // ledger stay intact.
     let (_dir, home) = init_home();
     let mut source = populated_source();
     run(&home, &mut source).unwrap();
+    let before_state = state(&home).unwrap();
+    let before_ledger = open(&home).ledger_rows().unwrap();
+    assert_eq!(before_ledger.len(), 45);
 
-    // A corrupt store: graph/ replaced by a regular file — the open
-    // fails as a store error and nothing about the checkpoint moves.
-    fs::remove_dir_all(home.path().join("graph")).unwrap();
-    fs::write(home.path().join("graph"), b"not a store").unwrap();
+    let held = open(&home);
     let mut delta = FixtureSource::new();
     delta.push_export_doc(doc("retry/delta-after-checkpoint.json"));
     let err = run(&home, &mut delta).unwrap_err();
     assert_eq!(err.exit_class(), ExitClass::Store);
-    // The failed commit attempt cannot move the checkpoint; the home is
-    // corrupted, so verify via a fresh graph instead: the error itself
-    // is the store-class assertion.
+    assert_eq!(err.exit_code(), 4);
+    assert!(
+        err.message().contains("graph store already open"),
+        "the fault must surface at GraphStore::open, not home validation: {}",
+        err.message()
+    );
+    drop(held);
+
+    assert_eq!(state(&home).unwrap(), before_state);
+    assert_eq!(open(&home).ledger_rows().unwrap(), before_ledger);
+}
+
+#[test]
+fn graph_store_open_on_a_non_store_path_is_a_store_error() {
+    // The generic mapping: the store engine rejecting a path is a store
+    // failure (exit 4), never a success or an empty read.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph");
+    fs::write(&path, b"not a store").unwrap();
+    let err = match GraphStore::open(&path) {
+        Ok(_) => panic!("a non-store path must not open"),
+        Err(err) => err,
+    };
+    assert_eq!(err.exit_class(), ExitClass::Store);
+    assert_eq!(err.exit_code(), 4);
 }
 
 #[test]

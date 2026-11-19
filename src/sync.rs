@@ -24,6 +24,17 @@ pub struct StoredIndex {
     pub non_nodes: BTreeSet<(String, String)>,
 }
 
+impl StoredIndex {
+    /// `true` when the store's ledger already holds `(source_id,
+    /// revision)`. `nodes` and `non_nodes` partition the stored ledger
+    /// rows, so their union is exactly the stored ledger keys —
+    /// redelivering one of them upserts a row that is already there.
+    pub fn contains_record(&self, source_id: &str, revision: &str) -> bool {
+        let key = (source_id.to_string(), revision.to_string());
+        self.nodes.contains_key(&key) || self.non_nodes.contains(&key)
+    }
+}
+
 /// A verified export batch plus the time it was fetched (`envelope.as_of`).
 pub struct WireBatch<'a> {
     pub pages: &'a [ExportPage],
@@ -1528,9 +1539,12 @@ pub struct SyncReport {
     pub edges: u64,
     pub coverage: u64,
     /// `true` when the export delivered nothing the store does not
-    /// already hold — no record revisions and no new coverage rows.
-    /// The idempotent re-sync case (RM-21): a delta re-declaring an
-    /// identical gap merges idempotently and still reports unchanged.
+    /// already hold — no record revision whose `(source_id, revision)`
+    /// key is absent from the stored ledger and no new coverage rows.
+    /// Redelivering stored revisions is an idempotent upsert (RM-21), so
+    /// it reports unchanged even though `records` counts every delivered
+    /// revision. A delta re-declaring an identical gap merges
+    /// idempotently and still reports unchanged.
     pub unchanged: bool,
 }
 
@@ -1831,12 +1845,19 @@ fn run_sync_body(
     .map_err(map_normalize_error)?;
     deadline("normalize")?;
     // `unchanged` means the export delivered nothing the store does not
-    // already hold. A delta re-declaring an identical gap produces an
-    // identical coverage row that merges idempotently — count only
-    // genuinely new coverage, read pre-commit.
+    // already hold. `record_count` counts every delivered revision, so it
+    // cannot answer that: a re-sync may redeliver stored revisions, and
+    // the ledger MERGE upserts them without adding a row. Count only
+    // revisions whose `(source_id, revision)` key is absent from the
+    // stored ledger, and separately count genuinely new coverage rows. A
+    // delta re-declaring an identical gap produces an identical coverage
+    // row that merges idempotently.
     let stored_coverage = store.coverage()?;
     let new_coverage = batch.coverage.iter().any(|c| !stored_coverage.contains(c));
     let records = record_revisions(&pages).map_err(|e| classify_validation(&e))?;
+    let has_new_records = records
+        .iter()
+        .any(|r| !stored_index.contains_record(&r.source_id, &r.revision));
 
     // ---- P5: commit -------------------------------------------------------
     deadline("commit")?;
@@ -1888,7 +1909,7 @@ fn run_sync_body(
         nodes: batch.nodes.len() as u64,
         edges: batch.edges.len() as u64,
         coverage: batch.coverage.len() as u64,
-        unchanged: record_count == 0 && !new_coverage,
+        unchanged: !has_new_records && !new_coverage,
     })
 }
 
