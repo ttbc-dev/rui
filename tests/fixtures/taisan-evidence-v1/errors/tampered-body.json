@@ -83,6 +83,18 @@
         {
           "code": "not_recorded",
           "evidence_class": "body",
+          "reason": "Source does not retain finding body text.",
+          "scope": {
+            "kind": "revision",
+            "record": {
+              "revision": "r1",
+              "source_id": "finding-b"
+            }
+          }
+        },
+        {
+          "code": "not_recorded",
+          "evidence_class": "body",
           "reason": "Source reported a finding revision it never emitted.",
           "scope": {
             "kind": "revision",

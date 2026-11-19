@@ -142,6 +142,34 @@ fn export_replays_tape_and_forwards_tokens_verbatim() {
 }
 
 #[test]
+fn export_preserves_unrelated_optional_fields_in_raw_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let tape = tape(
+        dir.path(),
+        &[("populated/export-page-01.json", "export-01.json")],
+    );
+    let doc_path = tape.join("export-01.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&doc_path).unwrap()).unwrap();
+    doc["envelope"]["future_extension"] = serde_json::json!({"note": "retained extension"});
+    doc["envelope"]["result"]["future_optional"] = Value::from(true);
+    fs::write(&doc_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let bin = wrapper(
+        dir.path(),
+        "fake",
+        &[("RUI_FAKE_TAISAN_TAPE", tape.display().to_string())],
+    );
+    let mut src = process(&bin, 1 << 20);
+    let page = src
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
+        .expect("extension fields must not sink a valid answer");
+    assert_eq!(page.page.installation_id, "install-fixture");
+    assert_eq!(page.as_of, Some(40));
+    let raw: Value = serde_json::from_slice(&page.raw).unwrap();
+    assert_eq!(raw["future_extension"]["note"], "retained extension");
+    assert_eq!(raw["result"]["future_optional"], true);
+}
+
+#[test]
 fn undecodable_output_maps_by_exit_status() {
     let dir = tempfile::tempdir().unwrap();
     for (mode, want) in [

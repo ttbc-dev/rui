@@ -1,6 +1,5 @@
 {
   "envelope": {
-    "as_of": 40,
     "command": {
       "actor": "rui-fixture",
       "id": null,
@@ -29,13 +28,6 @@
       "protocol_version": "rui-evidence/1"
     },
     "schema_version": "1",
-    "sources": [
-      {
-        "availability": "known",
-        "observed_unix_seconds": 1700000600,
-        "source": "taisan-fixture-source"
-      }
-    ],
     "status": "accepted",
     "work_id": null
   },

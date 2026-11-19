@@ -236,6 +236,78 @@ fn cli_sync_and_status_reject_unknown_or_missing_source() {
 }
 
 #[test]
+fn cli_sync_surfaces_finding_b_body_coverage() {
+    let (_dir, home, tape) = registered_home();
+    let envs = envs_for(tape.path());
+    let home_s = home.to_str().unwrap();
+
+    let out = rui(
+        &["--home", home_s, "sync", "--source", "taisan-fixture"],
+        &envs,
+    );
+    assert!(
+        out.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = rui(
+        &["--home", home_s, "status", "--source", "taisan-fixture"],
+        &envs,
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    let rows = env["coverage"]["rows"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| {
+            row["class"] == "Body"
+                && row["scope"]["Revision"]["source_id"] == "finding-b"
+                && row["scope"]["Revision"]["revision"] == "r1"
+        }),
+        "expected finding-b@r1 body coverage: {}",
+        env["coverage"]
+    );
+}
+
+#[test]
+fn cli_sync_rejects_emitted_record_missing_required_gap() {
+    let (_dir, home, tape) = registered_home();
+    let envs = envs_for(tape.path());
+    let home_s = home.to_str().unwrap();
+
+    // Strip the finding-b@r1 body gap from the second page of the tape:
+    // the emitted record has body: null, so the export is malformed
+    // without its exact revision gap.
+    let page_path = tape.path().join("export-page-02.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&page_path).unwrap()).unwrap();
+    let gaps = doc["envelope"]["result"]["gaps"].as_array_mut().unwrap();
+    gaps.retain(|g| {
+        !(g["evidence_class"] == "body"
+            && g["scope"]["kind"] == "revision"
+            && g["scope"]["record"]["source_id"] == "finding-b"
+            && g["scope"]["record"]["revision"] == "r1")
+    });
+    fs::write(&page_path, serde_json::to_string(&doc).unwrap()).unwrap();
+
+    let out = rui(
+        &["--home", home_s, "sync", "--source", "taisan-fixture"],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "no partial document on failure");
+
+    // The failed sync must not have committed a checkpoint.
+    let out = rui(
+        &["--home", home_s, "status", "--source", "taisan-fixture"],
+        &envs,
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    let status = &env["bundles"][0];
+    assert_eq!(status["synced"], false);
+    assert_eq!(status["checkpoint"], Value::Null);
+}
+
+#[test]
 fn cli_sync_reports_busy_when_lock_held() {
     let (_dir, home, tape) = registered_home();
     let envs = envs_for(tape.path());

@@ -77,9 +77,16 @@ PATH`. Stored checkpoints and cursors are forwarded verbatim. On
 success it prints one sync-report JSON document and commits one atomic
 graph transaction (see `docs/architecture.md`).
 
-The export API is still a proposal
-(`docs/taisan-evidence-export-proposal.md`). Until a compatible taisan
-CLI is installed, `sync` fails as a *classified* error, never a crash
+The export contract originated as a proposal
+(`docs/taisan-evidence-export-proposal.md`) and is now implemented by
+a compatible producer: an isolated, fully synthetic live run through
+the real CLI is recorded in
+`docs/taisan-live-interop-acceptance.md` (issue #26). That is separate
+manual evidence from the automated fixture suites below, and not a
+guarantee about any particular installed producer. Whether
+the taisan CLI on a given machine speaks `rui-evidence/1` remains a
+per-installation question. When it does not, `sync` fails as a
+*classified* error, never a crash
 and never a fabricated success. Pointing it at the step-2 stub — a
 script that exits 0 while writing undecodable output — yields:
 
@@ -94,10 +101,13 @@ exit 2, an unreachable or hanging source is exit 3, a local store fault
 or busy lock is exit 4, and an identity/epoch/digest conflict is exit 5
 (see the exit table below).
 
-A successful `sync` needs a real taisan CLI implementing the proposal;
-the fixture-verified path is exercised through the source-process
-boundary in `tests/sync_status.rs` and `tests/source_process.rs`
-against a fixture-serving fake.
+A successful `sync` needs an installed taisan CLI implementing
+`rui-evidence/1`. The automated tests exercise that path through the
+source-process boundary in `tests/sync_status.rs` and
+`tests/source_process.rs` against fixture-serving fakes; the isolated
+live acceptance in `docs/taisan-live-interop-acceptance.md` is separate
+manual evidence. Neither proves that an arbitrary installed binary is
+compatible.
 
 ## 4. Search the committed index
 

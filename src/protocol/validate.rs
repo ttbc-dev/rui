@@ -212,14 +212,16 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
 /// Validates a complete page sequence: every page against the shared
 /// request, identical snapshot pinning across pages, the checkpoint on the
 /// final page only, no revision repeated across pages, repeated artifact
-/// descriptors identical, and — for a full export — every link endpoint
+/// descriptors identical, no revision gap contradicting an emitted record
+/// (a gap on an emitted revision is valid only when it names evidence the
+/// record actually lacks — the frozen protocol requires a `body` gap on a
+/// finding whose `body` is null and an `intent` gap on a work whose
+/// `intent` is null), every emitted record carrying the exact revision gap
+/// its absent evidence requires, and — for a full export — every link
+/// endpoint
 /// resolving to a record in the sequence or to a declared revision gap.
 /// Endpoints that may resolve in the retained history preceding a delta
-/// checkpoint are unknowable from the wire; consumer sync owns that
-/// check. A revision gap declares missing evidence *of a class* (body,
-/// intent, relation, ...), not a missing record: the frozen producer
-/// contract requires e.g. a `body` gap for a finding whose `body` is
-/// null, so a gap may legitimately name a delivered record.
+/// checkpoint are unknowable from the wire; consumer sync owns that check.
 pub fn validate_page_sequence(
     request: &ExportRequest,
     pages: &[ExportPage],
@@ -227,18 +229,17 @@ pub fn validate_page_sequence(
     require(!pages.is_empty(), PageTokens)?;
     let first = &pages[0];
     let mut revisions = std::collections::BTreeMap::new();
-    let mut revision_gaps = std::collections::BTreeSet::new();
+    let mut emitted_bodies: std::collections::BTreeMap<(String, String), RecordBody> =
+        std::collections::BTreeMap::new();
+    let mut revision_gaps: std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeSet<EvidenceClass>,
+    > = std::collections::BTreeMap::new();
     let mut revision_bindings = RevisionBindings::default();
     let mut descriptors: std::collections::BTreeMap<&str, &ArtifactDescriptor> =
         std::collections::BTreeMap::new();
     let mut source_refs = Vec::new();
     let mut endpoints = Vec::new();
-    // Class-scoped evidence the delivered records verifiably carry, so a
-    // revision gap contradicting it can be rejected after all pages are
-    // seen (a gap may name a record delivered on a later page).
-    let mut bodies_present = std::collections::BTreeSet::new();
-    let mut intents_present = std::collections::BTreeSet::new();
-    let mut scoped_gaps = Vec::new();
     for (i, page) in pages.iter().enumerate() {
         validate_page(request, page)?;
         require(
@@ -285,30 +286,16 @@ pub fn validate_page_sequence(
                         endpoints.push((endpoint.source_id.clone(), endpoint.revision.clone()));
                     }
                 }
-                if kind == RecordKind::Entity
-                    && let RecordData::Entity { entity } = &body.data
-                {
-                    let key = (record.source_id.clone(), record.revision.clone());
-                    match entity {
-                        EntityPayload::FindingOccurrence { body: Some(_), .. } => {
-                            bodies_present.insert(key);
-                        }
-                        EntityPayload::Work {
-                            intent: Some(_), ..
-                        } => {
-                            intents_present.insert(key);
-                        }
-                        _ => {}
-                    }
-                }
-                source_refs.extend(body.source_refs);
+                source_refs.extend(body.source_refs.iter().cloned());
+                emitted_bodies.insert((record.source_id.clone(), record.revision.clone()), body);
             }
         }
         for gap in &page.gaps {
             if let GapScope::Revision { record } = &gap.scope {
-                let key = (record.source_id.clone(), record.revision.clone());
-                revision_gaps.insert(key.clone());
-                scoped_gaps.push((key, gap.evidence_class));
+                revision_gaps
+                    .entry((record.source_id.clone(), record.revision.clone()))
+                    .or_default()
+                    .insert(gap.evidence_class);
             }
         }
         for a in &page.artifacts {
@@ -330,28 +317,52 @@ pub fn validate_page_sequence(
             )?;
         }
     }
-    // A revision gap coexisting with its record is legal only while the
-    // declared evidence class is actually absent. Where the payload makes
-    // presence decidable — a finding's `body`, a work's `intent` — a gap
-    // claiming it missing contradicts the delivered record and is a
-    // malformed export. Other classes stay the producer's obligation.
-    for (key, class) in &scoped_gaps {
-        let contradicted = match class {
-            EvidenceClass::Body => bodies_present.contains(key),
-            EvidenceClass::Intent => intents_present.contains(key),
-            _ => false,
-        };
-        require(!contradicted, InvalidField)?;
+    for (gapped, classes) in &revision_gaps {
+        if let Some(body) = emitted_bodies.get(gapped) {
+            for class in classes {
+                require(absent_evidence_class(body) == Some(*class), InvalidField)?;
+            }
+        }
+    }
+    // The frozen protocol mandates an exact revision gap naming each
+    // evidence class an emitted record lacks; the consumer must not
+    // synthesize missing producer evidence.
+    for (record, body) in &emitted_bodies {
+        if let Some(class) = absent_evidence_class(body) {
+            require(
+                revision_gaps
+                    .get(record)
+                    .is_some_and(|classes| classes.contains(&class)),
+                InvalidField,
+            )?;
+        }
     }
     if first.after_seq.is_none() {
         for endpoint in &endpoints {
             require(
-                revisions.contains_key(endpoint) || revision_gaps.contains(endpoint),
+                revisions.contains_key(endpoint) || revision_gaps.contains_key(endpoint),
                 UnresolvedEndpoint,
             )?;
         }
     }
     Ok(())
+}
+
+/// The evidence class an emitted record body lacks, if any. The frozen
+/// protocol mandates an exact revision gap of class `body` for a finding
+/// whose `body` is null and of class `intent` for a work whose `intent`
+/// is null; a gap claiming any other absence on an emitted revision
+/// contradicts the record.
+fn absent_evidence_class(body: &RecordBody) -> Option<EvidenceClass> {
+    match &body.data {
+        RecordData::Entity {
+            entity: EntityPayload::FindingOccurrence { body: None, .. },
+        } => Some(EvidenceClass::Body),
+        RecordData::Entity {
+            entity: EntityPayload::Work { intent: None, .. },
+        } => Some(EvidenceClass::Intent),
+        _ => None,
+    }
 }
 
 pub fn parse_record(r: &Record, kind: RecordKind) -> Result<RecordBody, ValidationError> {
@@ -656,11 +667,13 @@ fn same_artifact_binding(a: &ArtifactDescriptor, b: &ArtifactDescriptor) -> bool
 }
 
 impl<T> QueryEnvelope<T> {
+    /// `accepted` states the snapshot fields an accepted receipt of this
+    /// command kind must carry: exports stamp `as_of`/`sources` while
+    /// artifact receipts omit both (frozen protocol, envelope section).
     fn validate_query(
         &self,
         kind: CommandKind,
-        watermark: Option<u64>,
-        provenance_required: bool,
+        accepted: impl Fn(&Self) -> bool,
     ) -> Result<(), ValidationError> {
         let identity = |c: &QueryCommand| {
             c.kind == kind
@@ -683,14 +696,13 @@ impl<T> QueryEnvelope<T> {
                 self.result.is_some()
                     && self.reason.is_none()
                     && self.command.as_ref().is_some_and(identity)
-                    && (!provenance_required
-                        || (self.as_of.is_some()
-                            && watermark.is_none_or(|w| self.as_of == Some(w))
-                            && self.sources.is_some())),
+                    && accepted(self),
                 InvalidField,
             ),
             QueryStatus::Error => require(
                 self.result.is_none()
+                    && self.as_of.is_none()
+                    && self.sources.is_none()
                     && self.command.as_ref().is_none_or(identity)
                     && self.reason.as_ref().is_some_and(|r| {
                         !r.message.trim().is_empty() && r.message.chars().count() <= 240
@@ -703,19 +715,17 @@ impl<T> QueryEnvelope<T> {
 
 impl QueryEnvelope<ExportPage> {
     pub fn validate_export(&self) -> Result<(), ValidationError> {
-        self.validate_query(
-            CommandKind::EvidenceExport,
-            self.result.as_ref().map(|p| p.snapshot_seq),
-            true,
-        )
+        let watermark = self.result.as_ref().map(|p| p.snapshot_seq);
+        self.validate_query(CommandKind::EvidenceExport, |e| {
+            e.as_of.is_some() && watermark.is_none_or(|w| e.as_of == Some(w)) && e.sources.is_some()
+        })
     }
 }
 impl QueryEnvelope<ArtifactResult> {
     pub fn validate_artifact_receipt(&self) -> Result<(), ValidationError> {
-        // Artifact receipts and errors omit `as_of`/`sources` per the
-        // frozen contract — presence stays tolerated (additive fields
-        // are permitted) but is never required here.
-        self.validate_query(CommandKind::EvidenceArtifact, None, false)?;
+        self.validate_query(CommandKind::EvidenceArtifact, |e| {
+            e.as_of.is_none() && e.sources.is_none()
+        })?;
         if let Some(result) = &self.result {
             validate_descriptor(&result.descriptor)?;
             require(
@@ -731,12 +741,38 @@ impl QueryEnvelope<ArtifactResult> {
     }
 }
 
+/// Whether a field key is present at all — an explicit `null` counts as
+/// present. Used by `validate_omitted_snapshot_fields`, which must see
+/// key presence before `Option` deserialization erases it.
+fn field_present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(de).map(|_| true)
+}
+
+/// The frozen protocol requires artifact receipts and error envelopes to
+/// omit `sources` and `as_of` entirely. An ordinary `Option` field cannot
+/// distinguish an omitted key from an explicit `null`, so this checks raw
+/// key presence without deserializing the whole payload again.
+fn validate_omitted_snapshot_fields(raw: &[u8]) -> Result<(), ValidationError> {
+    #[derive(Deserialize)]
+    struct Presence {
+        #[serde(default, deserialize_with = "field_present")]
+        sources: bool,
+        #[serde(default, deserialize_with = "field_present")]
+        as_of: bool,
+    }
+    let presence: Presence = serde_json::from_slice(raw).map_err(|_| InvalidJson)?;
+    require(!presence.sources && !presence.as_of, InvalidField)
+}
+
 /// Envelope-level decode: checks the raw `result` bytes and envelope shape
 /// only. Page semantics need the request, so callers at the CLI boundary
 /// should prefer `decode_and_validate_export`.
 pub fn decode_export_envelope(raw: &[u8]) -> Result<QueryEnvelope<ExportPage>, ValidationError> {
     let wire: QueryEnvelope<&serde_json::value::RawValue> =
         serde_json::from_slice(raw).map_err(|_| InvalidJson)?;
+    if wire.status == QueryStatus::Error {
+        validate_omitted_snapshot_fields(raw)?;
+    }
     let envelope = QueryEnvelope {
         schema_version: wire.schema_version,
         status: wire.status,
@@ -784,6 +820,7 @@ pub fn decode_artifact_result(raw: &[u8]) -> Result<ArtifactResult, ValidationEr
 pub fn decode_artifact_envelope(
     raw: &[u8],
 ) -> Result<QueryEnvelope<ArtifactResult>, ValidationError> {
+    validate_omitted_snapshot_fields(raw)?;
     let wire: QueryEnvelope<&serde_json::value::RawValue> =
         serde_json::from_slice(raw).map_err(|_| InvalidJson)?;
     let envelope = QueryEnvelope {
