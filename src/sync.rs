@@ -526,28 +526,17 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
         }
     }
 
-    // Descriptor-declared absences commit as Artifact coverage even when
-    // the page carries no matching Artifact gap (source-contract.md:105,
-    // RM-9): the descriptor names an artifact the source will not supply.
-    // Only a declaration becomes coverage — an `available` descriptor's
-    // fetch failure stays a Class A error in P3, and an artifact with
-    // neither descriptor nor gap stays unknown. A declared Artifact gap
-    // for the same `(artifact_id, sha256)` already carries the fact, so no
-    // second competing row is synthesized. Wire validation requires
+    // Every non-`available` descriptor commits a state-carrying Artifact
+    // coverage row (#48, source-contract artifact contract, RM-9): an
+    // absent artifact is an explicit record, never an implied gap that
+    // depends on a separate declaration, so the row commits whether or
+    // not the page also declares an Artifact gap for the same identity —
+    // a declared gap is a second fact, not a substitute. Only a
+    // declaration becomes coverage — an `available` descriptor's fetch
+    // failure stays a Class A error in P3, and an artifact with neither
+    // descriptor nor gap stays unknown. Wire validation requires
     // repeated descriptors to be identical, so the identity pair is the
     // dedupe key.
-    let declared_artifacts: BTreeSet<(&str, &str)> = batch
-        .pages
-        .iter()
-        .flat_map(|page| page.gaps.iter())
-        .filter_map(|gap| match &gap.scope {
-            protocol::GapScope::Artifact {
-                artifact_id,
-                sha256,
-            } => Some((artifact_id.as_str(), sha256.as_str())),
-            _ => None,
-        })
-        .collect();
     let mut seen_descriptors: BTreeSet<(&str, &str)> = BTreeSet::new();
     for page in batch.pages {
         for descriptor in &page.artifacts {
@@ -561,7 +550,7 @@ pub fn normalize(batch: &WireBatch) -> Result<EvidenceBatch, NormalizeError> {
                 }
             };
             let identity = (descriptor.artifact_id.as_str(), descriptor.sha256.as_str());
-            if !seen_descriptors.insert(identity) || declared_artifacts.contains(&identity) {
+            if !seen_descriptors.insert(identity) {
                 continue;
             }
             coverage.push(Coverage {

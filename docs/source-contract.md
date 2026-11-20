@@ -136,7 +136,7 @@ an *artifact*. They are not interchangeable.
 | `not_yet_observed` | as declared | Pending observation, e.g. an unretrieved review. |
 | `retention_expired` | as declared | Purged history or artifact. A retention-boundary gap carries a `before_seq` scope rather than a record identity; a gap for a specific retained endpoint names the exact missing ID/revision. |
 | `source_unavailable` | as declared | A declared scope of evidence the producer could not supply — distinct from a failed call (Class A). |
-| descriptor `unavailable` / `retention_expired` | `Artifact` | The artifact is named but not fetched (RM-9). |
+| descriptor `unavailable` / `retention_expired` | `Artifact` | The artifact is named but not fetched (RM-9). The descriptor itself is the declaration: its state-carrying coverage row commits whether or not a matching `Artifact` gap was also declared — see the artifact contract below. |
 
 A gap may also be scoped to an emitted record's exact revision: a null
 finding `body` carries a gap naming that revision with evidence class
@@ -183,10 +183,17 @@ committed in the sync transaction.
 - Descriptors carry ID, SHA-256, byte length, media type, availability, and
   revision identity. Repeated descriptors for the same artifact must be
   identical.
-- `available` descriptors are fetched and SHA-256-verified before commit;
-  `unavailable`/`retention_expired` descriptors are coverage, not fetch
-  targets. A descriptor declaring `byte_length` over the 8 MiB contract
-  cap is a contract violation, not coverage (RM-10).
+- `available` descriptors are fetched and SHA-256-verified before commit.
+  Every non-`available` descriptor — `unavailable`, `retention_expired`,
+  or any other state the vocabulary adds — commits an `Artifact`-class
+  coverage row carrying the descriptor's declared state: exactly one row
+  per descriptor identity, emitted whether or not a matching gap was
+  also declared. An absent artifact is always an explicit record, never
+  an implied gap that depends on a separate declaration. Declared
+  `Artifact`-scope gaps remain for source-level omissions a descriptor
+  cannot express and still commit as declared. A descriptor declaring
+  `byte_length` over the 8 MiB contract cap is a contract violation, not
+  coverage (RM-10).
 - rui writes to a temp file, verifies the digest, then renames into
   `objects/sha256/`. An object already present under the same digest is not
   re-fetched — content addressing makes the write idempotent.
