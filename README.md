@@ -44,4 +44,4 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 ## License
 
-Undecided. `publish = false` until the owner chooses one.
+MIT. See `LICENSE`. `publish = false` stays — the license covers the repository, not a crates.io release.

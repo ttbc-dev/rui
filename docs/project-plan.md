@@ -261,7 +261,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 Deliverables include the CLI, synthetic fixtures, example sync/search runs, the API version, verification results, and remaining source gaps. Do not commit private execution history, local configuration, credentials, or a real store. Also confirm there is no automatic patch application and no mutation of taisan.
 
-The new repository starts with an independent history. Dependencies resolve from public sources; do not place path dependencies on a developer's local checkout or environment-specific required paths. Record the owner's license choice before publishing; while undecided, keep `publish = false`.
+The new repository starts with an independent history. Dependencies resolve from public sources; do not place path dependencies on a developer's local checkout or environment-specific required paths. Record the owner's license choice before publishing; the choice is MIT, recorded in `LICENSE`. Keep `publish = false` — the license covers the repository, not a crates.io release.
 
 ## 12. Definition of success for the initial version
 
