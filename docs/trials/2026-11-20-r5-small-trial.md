@@ -166,11 +166,13 @@ no new scenario suite was written.
 
 The `retrieve` cells elide the shared `--home`, `--rui-bin`, and
 `--log` arguments; the leg cells take `--home` from the Home column. A
-`retrieve` invocation always attempts `rui sync` and `rui status`
-before its legs unless the wrapper's `--no-sync` is given. The `rui`
-leg cells list the flags after the subcommand, and `—` means that leg
-was not executed. Each anchored run logs two retrievals under one
-`run_id`.
+`retrieve` invocation always runs `rui status` to build the record's
+index block, and attempts `rui sync` before its legs only when the
+wrapper's `--no-sync` is absent. `--no-sync` skips only sync, so the
+index fields of the `--no-sync` runs (F7, F8b, F9) are status-derived
+with `sync.outcome: "skipped"`. The `rui` leg cells list the flags
+after the subcommand, and `—` means that leg was not executed. Each
+anchored run logs two retrievals under one `run_id`.
 
 | Run | Home | Scenario | Wrapper `retrieve` | `rui history` leg | `rui recall` leg | Validity |
 | --- | --- | --- | --- | --- | --- | --- |

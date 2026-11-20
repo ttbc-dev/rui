@@ -14,22 +14,16 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+const RECORD_REL_PATH: &str = "docs/trials/2026-11-20-r5-small-trial.md";
+
 fn record_path() -> PathBuf {
-    let dir = repo().join("docs/trials");
-    let mut found = Vec::new();
-    for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
-        let path = entry.unwrap().path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.ends_with("-r5-small-trial.md") {
-            found.push(path);
-        }
-    }
-    assert_eq!(
-        found.len(),
-        1,
-        "expected exactly one dated R5 trial record under docs/trials, found {found:?}"
+    let path = repo().join(RECORD_REL_PATH);
+    assert!(
+        path.is_file(),
+        "expected the R5 trial record at {}, but no file exists there",
+        path.display()
     );
-    found.pop().unwrap()
+    path
 }
 
 fn record_text() -> String {
@@ -143,8 +137,8 @@ fn referenced_cases_link_logged_bundles() {
         let id = record["retrieval_id"].as_str().expect("retrieval_id");
         assert!(text.contains(id), "retrieval_id {id} is not cited");
         assert!(
-            text.contains(&format!("{bundle_name}#L{line}")),
-            "line {line} for retrieval_id {id} is not linked"
+            text.contains(&format!("]({bundle_name}#L{line})")),
+            "line {line} for retrieval_id {id} is not linked as an exact physical-line anchor"
         );
     }
 
