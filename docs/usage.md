@@ -166,6 +166,10 @@ one record's citations and incident edges. Search failures are honest:
 answers that ran on a stale or partial index say so (see below), so a
 repair policy is never built on silently incomplete evidence.
 
+The measured small trial — including the full call-site example, the
+failure-class handling, and the fixture/live evidence split — is
+recorded separately in `docs/trials/2026-11-20-r5-small-trial.md`.
+
 ## Output and failure contract
 
 Every answering command writes exactly one `rui-output/1` JSON document
