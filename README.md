@@ -40,6 +40,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 - `docs/source-contract.md` — the taisan evidence boundary from the consumer side
 - `docs/project-plan.md` — rui project plan and initial implementation spec
 - `docs/taisan-evidence-export-proposal.md` — proposal for the taisan-side evidence export API (proposed, not implemented)
+- `docs/trials/2026-11-20-r5-small-trial.md` — measured small trial: converge call site, failure classes, timings, and cited fixture evidence
 
 ## License
 
