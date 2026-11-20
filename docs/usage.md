@@ -185,8 +185,9 @@ to stdout. `answer.status` is one of:
 `last_sync` appears in **every** answer — this is the stale-index rule:
 an answer always carries the committed checkpoint string it was
 computed from (`null` only when no sync has ever committed). `coverage`
-names the declared gaps in the committed evidence so partial history
-stays partial — its shape is per-scope: envelopes that do not answer
+names the declared gaps and descriptor-declared artifact absences in the
+committed evidence so partial history stays partial — its shape is
+per-scope: envelopes that do not answer
 from the committed index (`init`, `source add`, `sync`) emit
 `"coverage": {}`, while answers that read the committed index
 (`history`, `recall`, `explain`, `status`) carry

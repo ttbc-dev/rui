@@ -289,17 +289,28 @@ fn no_artifacts_and_no_gaps_yields_zero_artifact_coverage() {
 }
 
 #[test]
-fn descriptor_with_a_matching_gap_yields_one_artifact_row() {
-    // Duplicate publisher form: the descriptor and the Artifact gap name
-    // the same artifact. Committed coverage keeps the declared gap (its
-    // reason), not a second synthesized row.
+fn descriptor_with_a_matching_gap_still_emits_its_own_row() {
+    // #48: the descriptor's state-carrying row commits unconditionally —
+    // the declared Artifact gap is a second fact (its own code and
+    // reason), not a substitute for the descriptor's record.
     let pages = populated_pages();
     let batch = normalize(&WireBatch::new(&pages)).unwrap();
     let rows = artifact_coverage(&batch, "raw-log");
-    assert_eq!(rows.len(), 1, "coverage: {:?}", batch.coverage);
-    assert_eq!(
-        rows[0].reason, "Raw log artifact is unavailable from the source.",
-        "the declared gap reason is preserved"
+    assert_eq!(rows.len(), 2, "coverage: {:?}", batch.coverage);
+    assert!(
+        rows.iter()
+            .any(|c| c.reason == "Raw log artifact is unavailable from the source."),
+        "the declared gap row is preserved: {:?}",
+        batch.coverage
+    );
+    assert!(
+        rows.iter()
+            .any(|c| c.code == CoverageCode::SourceUnavailable
+                && c.reason.contains("raw-log")
+                && c.reason.contains("unavailable")
+                && c.reason != "Raw log artifact is unavailable from the source."),
+        "the descriptor's own state-carrying row commits: {:?}",
+        batch.coverage
     );
 }
 
