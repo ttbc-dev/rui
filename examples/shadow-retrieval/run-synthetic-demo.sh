@@ -73,7 +73,73 @@ tape = sys.argv[1]
 seq = int(os.environ["SEQ"])
 with_link = os.environ.get("EXTRA") == "link"
 links = []
+artifacts = []
 if with_link:
+    # The link cites its own observation row at /binding-shadow-c-a/r1 —
+    # the corpus convention (each link's source_refs resolve to a row in
+    # a declared artifact). The shared `observations` fixture has no such
+    # row and its digest is pinned corpus-wide, so the demo ships a small
+    # artifact of its own in this delta page and serves it from the tape.
+    artifact_id = "shadow-observations"
+    payload = (
+        json.dumps(
+            {
+                "binding-shadow-c-a": {
+                    "r1": "Synthetic retained observation for binding-shadow-c-a r1."
+                }
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode()
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    descriptor = {
+        "artifact_id": artifact_id,
+        "availability": "available",
+        "byte_length": len(payload),
+        "identity": {
+            "installation_id": "install-fixture",
+            "revision": "r1",
+            "revision_seq": 1,
+            "source_id": "shadow-observation-bundle",
+            "store_epoch": "epoch-fixture",
+        },
+        "media_type": "application/json",
+        "sha256": payload_sha,
+    }
+    with open(f"{tape}/artifact-{artifact_id}.bin", "wb") as fh:
+        fh.write(payload)
+    with open(f"{tape}/artifact-{artifact_id}.json", "w") as fh:
+        json.dump(
+            {
+                "envelope": {
+                    "command": {
+                        "actor": "rui-fixture",
+                        "id": None,
+                        "idempotency_key": None,
+                        "kind": "evidence_artifact",
+                    },
+                    "evidence_refs": [],
+                    "execution_id": None,
+                    "reason": None,
+                    "result": {
+                        "bytes_written": len(payload),
+                        "descriptor": descriptor,
+                        "protocol_version": "rui-evidence/1",
+                    },
+                    "schema_version": "1",
+                    "status": "accepted",
+                    "work_id": None,
+                },
+                "request": {
+                    "artifact_id": artifact_id,
+                    "protocol_version": "rui-evidence/1",
+                    "sha256": payload_sha,
+                },
+            },
+            fh,
+        )
+    artifacts = [descriptor]
     body = {
         "record_kind": "link",
         "source_id": "binding-shadow-c-a",
@@ -83,8 +149,8 @@ if with_link:
         "assertion": {"kind": "observed"},
         "source_refs": [
             {
-                "artifact_id": "observations",
-                "sha256": "f9f5d4445ca6451eee0a0d1e684bcc4859811bac4668e7a04c596434c7d331f4",
+                "artifact_id": artifact_id,
+                "sha256": payload_sha,
                 "locator": {"kind": "json_pointer", "pointer": "/binding-shadow-c-a/r1"},
             }
         ],
@@ -135,7 +201,7 @@ doc = {
         "work_id": None,
         "result": {
             "after_seq": 40,
-            "artifacts": [],
+            "artifacts": artifacts,
             "checkpoint": f"checkpoint-shadow-delta-{seq}",
             "entities": [],
             "gaps": [],

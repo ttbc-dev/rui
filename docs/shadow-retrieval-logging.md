@@ -101,7 +101,7 @@ One JSON object per line. `schema_version` is the string
 | `retrieval.exit_code` / `retrieval.duration_ms` | rui's exit code and wall time. |
 | `retrieval.answer_status` | The envelope's `answer.status` verbatim (`answered`, `incomplete`, `abstained`, `unanswerable`), `null` on error. |
 | `retrieval.bundle_count` | Number of evidence bundles returned. |
-| `retrieval.evidence_ids` | Every evidence identity reachable from the bundles: `{source_id, revision, node_id, roles}` — deduplicated, sorted. `node_id` is rui's deterministic content-derived id; `null` for link-record endpoints that carry no node. |
+| `retrieval.evidence_ids` | Every evidence identity reachable from the bundles: `{source_id, revision, node_id, roles}` — deduplicated, sorted. `node_id` is rui's deterministic content-derived id. Link endpoints are `{source_id, revision}` refs with no node id of their own; when the referenced revision is present as a bundle node the endpoint's roles merge into it. `null` only when no bundle node carries the identity — always the case for the unbound link row itself (a ledger row, not a graph node). |
 | `retrieval.missing_conditions` / `retrieval.warnings` | The envelope's diagnostic strings verbatim (see Privacy). |
 | `retrieval.truncated` / `retrieval.dropped_bundles` / `retrieval.rows_inspected` | The envelope's completeness counters. |
 | `retrieval.error` | `{kind, exit_code}` with kind one of `spawn_failed`, `timeout`, `nonzero_exit`, `unparseable_output`; `null` on a clean answer. |

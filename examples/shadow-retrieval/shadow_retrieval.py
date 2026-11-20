@@ -205,6 +205,14 @@ def evidence_ids(bundles: list) -> list:
     `node_id` is rui's deterministic content-derived id for the node/edge
     revision — the immutable evidence id defined in
     docs/shadow-retrieval-logging.md.
+
+    Unbound-verification links arrive as `RevisionRef`s — the protocol's
+    `{source_id, revision}` pair carries no node id. When the referenced
+    revision is present in the same answer as a node, the endpoint's
+    evidence identity is that node, so the role merges into it instead of
+    a separate `node_id: None` row. An endpoint whose node is absent from
+    the answer keeps `node_id: None`, as does the unbound link row itself
+    (a ledger row, not a graph node).
     """
     seen = {}
 
@@ -259,7 +267,30 @@ def evidence_ids(bundles: list) -> list:
                 for endpoint, role in (("from", "link_from"), ("to", "link_to")):
                     ref = link.get(endpoint) or {}
                     add(ref.get("source_id"), ref.get("revision"), None, role)
-    out = list(seen.values())
+    node_ids = {}
+    for source_id, revision, node_id in seen:
+        if node_id is not None:
+            node_ids.setdefault((source_id, revision), set()).add(node_id)
+    resolved = {}
+    for (source_id, revision, node_id), entry in seen.items():
+        if node_id is None:
+            candidates = node_ids.get((source_id, revision))
+            if candidates is not None and len(candidates) == 1:
+                node_id = next(iter(candidates))
+        key = (source_id, revision, node_id)
+        target = resolved.setdefault(
+            key,
+            {
+                "source_id": source_id,
+                "revision": revision,
+                "node_id": node_id,
+                "roles": [],
+            },
+        )
+        for role in entry["roles"]:
+            if role not in target["roles"]:
+                target["roles"].append(role)
+    out = list(resolved.values())
     out.sort(key=lambda e: (e["source_id"], e["revision"] or ""))
     return out
 
