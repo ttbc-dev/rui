@@ -6,8 +6,8 @@ wrapper writes nothing but its own log — the `rui sync` it performs is
 rui's normal refresh of its own committed index, not a write to the
 source. It is fail-open: every `rui` invocation is bounded by a timeout,
 every failure is classified into a log record, and this wrapper always
-exits 0 so a caller (e.g. a Converge run) is never blocked by shadow
-collection. The full schema, outcome classes, and immutable-ID rules are
+exits 0 so shadow collection can never fail a caller (e.g. a Converge
+run). The full schema, outcome classes, and immutable-ID rules are
 documented in `docs/shadow-retrieval-logging.md`.
 
 Subcommands:
@@ -217,8 +217,16 @@ def evidence_ids(bundles: list) -> list:
     seen = {}
 
     def add(source_id, revision, node_id, role):
-        if not source_id:
+        # Malformed bundle fields must not crash the record build: a
+        # non-str source_id or revision cannot form an identity, and a
+        # non-str node_id degrades to "no node id" so dedup and the
+        # source_id sort never see mixed types.
+        if not isinstance(source_id, str) or not source_id:
             return
+        if revision is not None and not isinstance(revision, str):
+            return
+        if node_id is not None and not isinstance(node_id, str):
+            node_id = None
         key = (source_id, revision, node_id)
         entry = seen.setdefault(
             key,
@@ -233,7 +241,12 @@ def evidence_ids(bundles: list) -> list:
             entry["roles"].append(role)
 
     def add_node(obj, role):
-        identity = (obj.get("provenance") or {}).get("identity") or {}
+        provenance = obj.get("provenance")
+        identity = (
+            provenance.get("identity") if isinstance(provenance, dict) else None
+        )
+        if not isinstance(identity, dict):
+            identity = {}
         add(identity.get("source_id"), identity.get("revision"), obj.get("id"), role)
 
     for bundle in bundles:
@@ -265,8 +278,9 @@ def evidence_ids(bundles: list) -> list:
                     "link",
                 )
                 for endpoint, role in (("from", "link_from"), ("to", "link_to")):
-                    ref = link.get(endpoint) or {}
-                    add(ref.get("source_id"), ref.get("revision"), None, role)
+                    ref = link.get(endpoint)
+                    if isinstance(ref, dict):
+                        add(ref.get("source_id"), ref.get("revision"), None, role)
     node_ids = {}
     for source_id, revision, node_id in seen:
         if node_id is not None:
@@ -383,7 +397,6 @@ def retrieval_record(
 
 def cmd_retrieve(args) -> int:
     run_id = new_id()
-    records = []
     if args.no_sync:
         sync = {
             "attempted": False,
@@ -413,22 +426,24 @@ def cmd_retrieve(args) -> int:
         args.home,
     ]
     history_desc = {"command": "history", "finding": args.finding, "limit": args.limit}
-    records.append(
-        retrieval_record(
-            rui_bin=args.rui_bin,
-            run_id=run_id,
-            home=args.home,
-            source=args.source,
-            finding_id=args.finding_id,
-            query_args=history_args,
-            query_desc=history_desc,
-            sync=sync,
-            index=index,
-            timeout=args.timeout,
-            max_age=args.max_index_age_sec,
-        )
+    # Emit each record as soon as it is built: an internal error in a
+    # later record must not take an already-completed record down with
+    # it — each executed query emits exactly one retrieval record.
+    history_record = retrieval_record(
+        rui_bin=args.rui_bin,
+        run_id=run_id,
+        home=args.home,
+        source=args.source,
+        finding_id=args.finding_id,
+        query_args=history_args,
+        query_desc=history_desc,
+        sync=sync,
+        index=index,
+        timeout=args.timeout,
+        max_age=args.max_index_age_sec,
     )
-    records[0]["rui"] = {"version": rui_version(args.rui_bin, args.timeout)}
+    history_record["rui"] = {"version": rui_version(args.rui_bin, args.timeout)}
+    emit(args.log, history_record)
 
     if args.invariant is not None or args.category is not None:
         recall_args = ["recall", "--source", args.source, "--limit", str(args.limit)]
@@ -440,25 +455,21 @@ def cmd_retrieve(args) -> int:
             recall_args += ["--category", args.category]
             recall_desc["category"] = args.category
         recall_args += ["--home", args.home]
-        records.append(
-            retrieval_record(
-                rui_bin=args.rui_bin,
-                run_id=run_id,
-                home=args.home,
-                source=args.source,
-                finding_id=args.finding_id,
-                query_args=recall_args,
-                query_desc=recall_desc,
-                sync=sync,
-                index=index,
-                timeout=args.timeout,
-                max_age=args.max_index_age_sec,
-            )
+        recall_record = retrieval_record(
+            rui_bin=args.rui_bin,
+            run_id=run_id,
+            home=args.home,
+            source=args.source,
+            finding_id=args.finding_id,
+            query_args=recall_args,
+            query_desc=recall_desc,
+            sync=sync,
+            index=index,
+            timeout=args.timeout,
+            max_age=args.max_index_age_sec,
         )
-        records[1]["rui"] = records[0]["rui"]
-
-    for record in records:
-        emit(args.log, record)
+        recall_record["rui"] = history_record["rui"]
+        emit(args.log, recall_record)
     return 0
 
 

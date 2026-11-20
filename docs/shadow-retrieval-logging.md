@@ -69,6 +69,11 @@ The wrapper always exits 0. Every rui call is bounded by `--timeout`
 stdout each map to a classified `error` in the emitted record — never to
 a propagated failure. Even a wrapper-internal exception prints to stderr
 and exits 0. A Converge caller can therefore invoke it unconditionally.
+The guarantee is failure isolation, not non-blocking execution: one
+`retrieve` run issues up to five sequential rui calls (sync, status,
+history, `--version`, optional recall), so the worst-case added latency
+is about 5 × `--timeout`, and a timed-out call — including an in-flight
+`rui sync` — is killed before the run continues.
 
 ## Schema `rui-shadow/1`
 
@@ -166,11 +171,15 @@ never updated, and never reused for a different record. In this schema:
 - `caller.finding_id` is assigned once by the caller (Converge) when the
   finding is created; the wrapper carries it verbatim and never invents
   one.
-- `evidence_ids[*].node_id` is rui's own immutable record ID — a
-  content-derived digest of the identity tuple
-  `(installation, epoch, source_id, revision)`, assigned when the
-  revision enters the index — together with the source-side
-  `(source_id, revision)` pair it was derived from.
+- `evidence_ids[*].node_id` is rui's own immutable record ID, carried
+  verbatim from the bundle object's `id`. For a graph node it is a
+  content-derived digest of `(installation, epoch, source_id,
+  revision)`, assigned when the revision enters the index; for an edge
+  record (`binding_edge`, `match_edge`, or a verification edge) rui
+  additionally mixes the edge kind and endpoints into the digest, so
+  one source revision can legitimately yield several distinct
+  `node_id`s. The accompanying `(source_id, revision)` pair is the
+  source-side identity the record was derived from.
 
 Because every join key is immutable, a finding, a retrieval, and an
 evidence bundle keep the same IDs across records written at different
@@ -194,7 +203,7 @@ Two caveats for operators publishing logs:
 ## Adopting it from a Converge run
 
 ```sh
-# before the repair decision — never blocks, always exits 0
+# before the repair decision — fail-open, always exits 0
 # (add --category "$FINDING_CATEGORY" or --invariant "$INVARIANT_ID"
 # only when the finding has an explicit anchor)
 shadow_retrieval.py retrieve --home "$RUI_HOME" --source taisan-local \
