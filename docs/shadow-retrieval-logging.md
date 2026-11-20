@@ -21,8 +21,8 @@ Deliverables:
 
 ## Non-goals
 
-- No change to Converge decisions, hermes-setup code, or rui's CLI
-  contract. The wrapper never feeds anything back into a decision.
+- No change to Converge decisions, the adopting caller's code, or rui's
+  CLI contract. The wrapper never feeds anything back into a decision.
 - No causal claim that retrieval helped. Records carry enough identity
   to correlate a finding, a retrieval, and a later outcome; whether the
   retrieval was useful is an analysis question, not a log claim.
@@ -219,8 +219,7 @@ generated delta pages — no real installation, no private data) and
 produces `sample-log.jsonl`, which is committed verbatim. It
 demonstrates:
 
-- `answered` (useful) retrievals for `history` and `recall`, with
-  evidence IDs;
+- `answered` retrievals for `history` and `recall`, with evidence IDs;
 - `empty`, `incomplete`, `stale`, and `error` retrievals as distinct
   classes;
 - an `outcome` record correlating a later verification result to the

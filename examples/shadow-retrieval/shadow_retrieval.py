@@ -33,8 +33,6 @@ OUTCOME_INCOMPLETE = "incomplete"
 OUTCOME_STALE = "stale"
 OUTCOME_ERROR = "error"
 
-ERROR_KINDS = ("spawn_failed", "timeout", "nonzero_exit", "unparseable_output")
-
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
@@ -95,7 +93,9 @@ def parse_envelope(raw: bytes):
     if not isinstance(doc, dict) or doc.get("schema_version") != "rui-output/1":
         return None
     answer = doc.get("answer")
-    if not isinstance(answer, dict) or not isinstance(answer.get("status"), str):
+    if not isinstance(answer, dict) or answer.get("status") not in (
+        "answered", "incomplete", "abstained", "unanswerable"
+    ):
         return None
     if not isinstance(doc.get("bundles"), list) or not isinstance(
         doc.get("coverage"), dict
@@ -305,9 +305,8 @@ def classify_retrieval(result: dict, envelope, sync: dict, index: dict, max_age)
         return OUTCOME_ERROR, None, None
     if envelope is None:
         return OUTCOME_ERROR, None, None
-    status = (envelope.get("answer") or {}).get("status")
-    if status not in ("answered", "incomplete", "abstained", "unanswerable"):
-        return OUTCOME_ERROR, status, None
+    # parse_envelope guarantees an in-enum answer.status.
+    status = envelope["answer"]["status"]
     committed_checkpoint = envelope.get("last_sync") or index.get("checkpoint")
     if sync.get("attempted") and not index.get("refreshed") and committed_checkpoint:
         return OUTCOME_STALE, status, "sync_failed"
@@ -385,15 +384,6 @@ def retrieval_record(
 def cmd_retrieve(args) -> int:
     run_id = new_id()
     records = []
-    shared = {
-        "run_id": run_id,
-        "rui_bin": args.rui_bin,
-        "home": args.home,
-        "source": args.source,
-        "finding_id": args.finding_id,
-        "timeout": args.timeout,
-        "max_age": args.max_index_age_sec,
-    }
     if args.no_sync:
         sync = {
             "attempted": False,

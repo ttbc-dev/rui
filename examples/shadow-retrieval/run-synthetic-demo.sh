@@ -224,7 +224,7 @@ PY
 : > "$OUT"
 SHADOW="$REPO/examples/shadow-retrieval/shadow_retrieval.py"
 
-# 1. useful retrievals: `answered` history + `answered` recall.
+# 1. `answered` retrievals: history + recall both return grounded bundles.
 python3 "$SHADOW" retrieve --home "$HOME_DIR" --source "$SOURCE_ID" \
     --rui-bin "$RUI_BIN" --log "$OUT" \
     --finding rule-ledger-dup --category ledger \
