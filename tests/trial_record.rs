@@ -16,6 +16,10 @@ fn repo() -> PathBuf {
 
 const RECORD_REL_PATH: &str = "docs/trials/2026-11-20-r5-small-trial.md";
 
+// The `git rev-parse HEAD` the trial ran under: the merge of PR #52,
+// which the commits carrying this record descend from.
+const RECORDED_REVISION: &str = "f0190a3abe4c39ce0aa7ec6a61f1868c413add2b";
+
 fn record_path() -> PathBuf {
     let path = repo().join(RECORD_REL_PATH);
     assert!(
@@ -80,11 +84,6 @@ fn table_rows<'a>(section: &'a str, prefix: &str) -> Vec<Vec<&'a str>> {
         .collect()
 }
 
-fn has_full_revision(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_hexdigit())
-        .any(|token| token.len() == 40 && token.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
 #[test]
 fn record_names_revision_home_and_scenarios() {
     let text = record_text();
@@ -97,7 +96,15 @@ fn record_names_revision_home_and_scenarios() {
         text.contains("## Scenarios actually run"),
         "missing scenarios section"
     );
-    assert!(has_full_revision(&text), "no full 40-hex revision recorded");
+    let env = section(&text, "## Run environment", "## Home layout");
+    let revision_row = env
+        .lines()
+        .find(|line| line.starts_with("| Revision"))
+        .expect("run environment table lacks a Revision row");
+    assert!(
+        revision_row.contains(&format!("`{RECORDED_REVISION}`")),
+        "Revision row does not record the trial commit {RECORDED_REVISION}: {revision_row}"
+    );
     for needed in [
         "config.toml",
         "graph/",
@@ -133,20 +140,34 @@ fn referenced_cases_link_logged_bundles() {
         .to_string();
     let records = retrieval_records();
     assert!(!records.is_empty());
-    for (line, record) in &records {
-        let id = record["retrieval_id"].as_str().expect("retrieval_id");
-        assert!(text.contains(id), "retrieval_id {id} is not cited");
-        assert!(
-            text.contains(&format!("]({bundle_name}#L{line})")),
-            "line {line} for retrieval_id {id} is not linked as an exact physical-line anchor"
-        );
-    }
 
     let cases = section(&text, "### Referenced cases", "### Outcome correlation");
     assert!(
         cases.contains("Reason not helpful or caveat"),
         "referenced-cases table lacks a reason column"
     );
+    let case_rows: Vec<&str> = cases
+        .lines()
+        .filter(|line| line.starts_with("| F"))
+        .collect();
+    assert_eq!(
+        case_rows.len(),
+        records.len(),
+        "referenced-cases row count does not match the logged retrievals"
+    );
+    for (line, record) in &records {
+        let id = record["retrieval_id"].as_str().expect("retrieval_id");
+        let link = format!("]({bundle_name}#L{line})");
+        let matching = case_rows
+            .iter()
+            .filter(|row| row.contains(&format!("`{id}`")) && row.contains(&link))
+            .count();
+        assert_eq!(
+            matching, 1,
+            "retrieval_id {id} and {link} must appear together on exactly one referenced-cases row"
+        );
+    }
+
     let rows = table_rows(cases, "| F");
     assert!(!rows.is_empty(), "referenced-cases table has no rows");
     for row in &rows {
