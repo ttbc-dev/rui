@@ -253,7 +253,7 @@ python3 "$SHADOW" retrieve --home "$HOME_DIR" --source "$SOURCE_ID" \
     --finding rule-ledger-dup \
     --finding-id converge-finding-004
 
-# 5. `error`: rui itself is unreachable — every call classified, exit 0.
+# 5. `error`: rui exits 3 on every call — every call classified, exit 0.
 python3 "$SHADOW" retrieve --home "$HOME_DIR" --source "$SOURCE_ID" \
     --rui-bin "$WORK/broken-rui" --log "$OUT" \
     --finding rule-ledger-dup --category ledger \

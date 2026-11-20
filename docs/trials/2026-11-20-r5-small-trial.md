@@ -164,26 +164,34 @@ staging/
 The scenarios were selected from existing fixture and test coverage;
 no new scenario suite was written.
 
-| Run | Home | Scenario | Executed invocation | Validity |
-| --- | --- | --- | --- | --- |
-| F1 | `h1-populated` | populated two-page export | `history rule-ledger-dup --category ledger` | valid |
-| F2 | `h1-populated` | unknown finding | `history rule-never-seen` | valid |
-| F4 | `h1-populated` | producer sync failure with a prior index | `history rule-ledger-dup` after `sync` exit 3 | valid |
-| F10 | `h1-populated` | sync conflict (`checkpoint_expired`) with a prior index | `history rule-ledger-dup` after `sync` exit 5 | valid |
-| F5 | `h1-populated` | consumer binary unreachable | `history rule-ledger-dup --category ledger` with a binary that exits 3 | valid |
-| F6 | `h6-retrieval` | retrieval snapshot with two ordered attempts | `history rule-ledger-flaky` | valid |
-| F3 | `h6-retrieval` | post-retraction index, limit 1 | `history rule-ledger-flaky --limit 1` | valid |
-| F7 | `h6-retrieval` | post-retraction committed index | `history rule-ledger-flaky --no-sync` | valid |
-| F8a | `h8-recall` | recall invariant with bound evidence | `--invariant inv-2` | valid |
-| F8b | `h8-recall` | recall unviolated invariant | `--invariant inv-3 --no-sync` | valid |
-| F9 | `h9-never-synced` | registered but never synced home | `history rule-ledger-flaky --no-sync` | valid |
+The `retrieve` cells elide the shared `--home`, `--rui-bin`, and
+`--log` arguments; the leg cells take `--home` from the Home column. A
+`retrieve` invocation always attempts `rui sync` and `rui status`
+before its legs unless the wrapper's `--no-sync` is given. The `rui`
+leg cells list the flags after the subcommand, and `—` means that leg
+was not executed. Each anchored run logs two retrievals under one
+`run_id`.
 
-All executed runs produced valid evidence. No executed run produced an
-absent or invalid result in the sense of a missing or unparseable
-record: every wrapper invocation exited 0 and appended complete
-`rui-shadow/1` lines. Absence of evidence is a *result* of several
-runs (F2, F5, F8b, F9) and is recorded as such, not treated as a
-capture failure.
+| Run | Home | Scenario | Wrapper `retrieve` | `rui history` leg | `rui recall` leg | Validity |
+| --- | --- | --- | --- | --- | --- | --- |
+| F1 | `h1-populated` | populated two-page export | `--source taisan-tape --finding rule-ledger-dup --category ledger` | `--source taisan-tape --finding rule-ledger-dup --limit 5` (L1) | `--source taisan-tape --category ledger --limit 5` (L2) | valid |
+| F2 | `h1-populated` | unknown finding | `--source taisan-tape --finding rule-never-seen` | `--source taisan-tape --finding rule-never-seen --limit 5` (L4) | — | valid |
+| F4 | `h1-populated` | producer sync failure with a prior index | `--source taisan-tape --finding rule-ledger-dup` | `--source taisan-tape --finding rule-ledger-dup --limit 5` (L5) after `sync` exit 3 | — | valid |
+| F10 | `h1-populated` | sync conflict (`checkpoint_expired`) with a prior index | `--source taisan-tape --finding rule-ledger-dup` | `--source taisan-tape --finding rule-ledger-dup --limit 5` (L6) after `sync` exit 5 | — | valid |
+| F5 | `h1-populated` | consumer binary that fails every invocation with exit 3 | `--source taisan-tape --finding rule-ledger-dup --category ledger` with the exit-3 binary | `--source taisan-tape --finding rule-ledger-dup --limit 5` (L7), fails with `nonzero_exit` 3 | `--source taisan-tape --category ledger --limit 5` (L8), fails with `nonzero_exit` 3 | valid |
+| F6 | `h6-retrieval` | retrieval snapshot with two ordered attempts | `--source taisan-tape --finding rule-ledger-flaky` | `--source taisan-tape --finding rule-ledger-flaky --limit 5` (L9) | — | valid |
+| F3 | `h6-retrieval` | post-retraction index, limit 1 | `--source taisan-tape --finding rule-ledger-flaky --limit 1` | `--source taisan-tape --finding rule-ledger-flaky --limit 1` (L10) | — | valid |
+| F7 | `h6-retrieval` | post-retraction committed index | `--source taisan-tape --finding rule-ledger-flaky --no-sync` | `--source taisan-tape --finding rule-ledger-flaky --limit 5` (L11) | — | valid |
+| F8a | `h8-recall` | recall invariant with bound evidence | `--source taisan-tape --finding rule-inv-order --invariant inv-2` | `--source taisan-tape --finding rule-inv-order --limit 5` (L12) | `--source taisan-tape --invariant inv-2 --limit 5` (L13) | valid |
+| F8b | `h8-recall` | recall unviolated invariant | `--source taisan-tape --finding rule-inv-alpha --invariant inv-3 --no-sync` | `--source taisan-tape --finding rule-inv-alpha --limit 5` (L14) | `--source taisan-tape --invariant inv-3 --limit 5` (L15) | valid |
+| F9 | `h9-never-synced` | registered but never synced home | `--source taisan-tape --finding rule-ledger-flaky --no-sync` | `--source taisan-tape --finding rule-ledger-flaky --limit 5` (L16) | — | valid |
+
+Every wrapper invocation exited 0 and appended complete `rui-shadow/1`
+records, including the runs whose `rui` legs failed. Absence of
+evidence is a *result* of several runs (F2, F8b, F9) and is recorded
+as such, not treated as a capture failure. F5 is different: both its
+legs failed with `nonzero_exit` 3 and it is a failed observation, so
+nothing is claimed about whether matching cases exist.
 
 ## Measurement method
 
@@ -194,8 +202,8 @@ capture failure.
   correction/delta input until it is in place for the next sync. A run
   with no correction phase records `not taken (no correction phase)`.
 - **Sync** — the wrapper record's `sync.duration_ms` for the `rui sync`
-  it performed. A run with `--no-sync` records
-  `not taken (skipped)`.
+  it performed. A run whose wrapper `retrieve` used `--no-sync`
+  records `not taken (skipped)`.
 - **Converge wall** — total wall time of the wrapper invocation,
   supplemental to the phase measurements.
 
@@ -231,13 +239,13 @@ section.
 | F2 | unknown finding | `empty` | `abstained` | valid | coverage names `finding-c@r1` never emitted and `finding-b@r1` body not retained |
 | F4 | sync failure, prior index | `stale` (`sync_failed`) | `answered` | valid | sync exit 3 committed nothing; answer from `checkpoint-delta-1` |
 | F10 | sync conflict, prior index | `stale` (`sync_failed`) | `answered` | valid | sync exit 5 (`checkpoint_expired`); answer from `checkpoint-delta-1` |
-| F5 | consumer binary unreachable | `error` (both legs) | `null` | valid | `nonzero_exit` 3; no evidence claimed |
+| F5 | consumer binary fails every invocation with exit 3 | `error` (both legs) | `null` | valid | `nonzero_exit` 3 on sync, status, and both legs; `rui.version: null`; no evidence claimed |
 | F6 | retrieval snapshot | `answered` | `answered` | valid | two ordered attempts; observations artifact expired from retention |
 | F3 | post-retraction, limit 1 | `incomplete` | `incomplete` | valid | `truncated: true`, one bundle dropped |
 | F7 | post-retraction, no sync | `incomplete` | `incomplete` | valid | retracted `binding-check-x1`; partial grounds |
 | F8a | recall `inv-2` | `answered` (both legs) | `answered` | valid | bound `repair-i2` / `check-i2` |
 | F8b | recall `inv-3` | history `answered`, recall `empty` | `abstained` (recall) | valid | declared but unviolated anchor |
-| F9 | never-synced home | `empty` | `unanswerable` | valid | no sync committed; `--no-sync` |
+| F9 | never-synced home | `empty` | `unanswerable` | valid | no sync committed; wrapper `retrieve --no-sync` |
 
 ### Referenced cases and unhelpful reasons
 
@@ -253,8 +261,8 @@ from the record's own `missing_conditions`, `warnings`, `stale_reason`,
 | F2 | `history rule-never-seen` · `baa949ada6c64e708f2de6493edb98a5` | `empty` | `abstained` | [L4](2026-11-20-r5-small-trial.jsonl#L4) | none | `abstained`: no `rule-never-seen` case in the known scope; coverage names `finding-c@r1` reported-but-never-emitted and `finding-b@r1` body not retained |
 | F4 | `history rule-ledger-dup` · `8ced18c051f94a28bc8ae73e105dac2a` | `stale` | `answered` | [L5](2026-11-20-r5-small-trial.jsonl#L5) | `repair-b`, `check-b`, `binding-repair-b`, `binding-check-b` | `stale_reason: sync_failed`; sync exited 3 with `nonzero_exit`, committed nothing; answer computed from prior `checkpoint-delta-1`, not refreshed |
 | F10 | `history rule-ledger-dup` · `7daecf3a010944f899b812e1c25ae6eb` | `stale` | `answered` | [L6](2026-11-20-r5-small-trial.jsonl#L6) | `repair-b`, `check-b`, `binding-repair-b`, `binding-check-b` | `stale_reason: sync_failed`; sync exited 5 for `checkpoint_expired`, committed nothing; answer computed from prior `checkpoint-delta-1` |
-| F5 | `history rule-ledger-dup` · `b7425976c2604882bf56b4b4ffb05900` | `error` | `null` | [L7](2026-11-20-r5-small-trial.jsonl#L7) | none | `nonzero_exit` 3 — consumer binary unreachable; no evidence and no answer status |
-| F5 | `recall --category ledger` · `4a4b9c38ca96480d9a91adbe41c917f9` | `error` | `null` | [L8](2026-11-20-r5-small-trial.jsonl#L8) | none | `nonzero_exit` 3 — same unreachable binary; second leg failed independently |
+| F5 | `history rule-ledger-dup` · `b7425976c2604882bf56b4b4ffb05900` | `error` | `null` | [L7](2026-11-20-r5-small-trial.jsonl#L7) | none | `nonzero_exit` 3 — consumer binary fails every invocation with exit 3; `rui.version: null`; not `spawn_failed` and not an unreachable binary; no evidence claimed and no answer status |
+| F5 | `recall --category ledger` · `4a4b9c38ca96480d9a91adbe41c917f9` | `error` | `null` | [L8](2026-11-20-r5-small-trial.jsonl#L8) | none | `nonzero_exit` 3 — same exit-3 binary; second leg failed independently, `rui.version: null` |
 | F6 | `history rule-ledger-flaky` · `cd84df580198424c81c26acfd68ef3e8` | `answered` | `answered` | [L9](2026-11-20-r5-small-trial.jsonl#L9) | `repair-x1`, `repair-x2`, `check-x1`, `check-x2`, `binding-repair-x1`, `binding-repair-x2`, `binding-check-x1`, `binding-check-x2` | n/a — grounded; caveat: `observations` artifact expired from source retention, so body text was not retrievable |
 | F3 | `history rule-ledger-flaky --limit 1` · `1137bf8e9d214b83be7564350f48cc31` | `incomplete` | `incomplete` | [L10](2026-11-20-r5-small-trial.jsonl#L10) | `repair-x1`, `binding-repair-x1` | `truncated: true` and `dropped_bundles: 1` — one of two bundles returned; `repair-x1` has no recorded verification after `binding-check-x1` was retracted at r2 |
 | F7 | `history rule-ledger-flaky` · `ec217b97f86f461787c3a6d629e26459` | `incomplete` | `incomplete` | [L11](2026-11-20-r5-small-trial.jsonl#L11) | `repair-x1`, `repair-x2`, `check-x2`, `binding-repair-x1`, `binding-repair-x2`, `binding-check-x2` | `missing_conditions`: `attempt repair-x1 has no recorded verification evidence`; warning: `binding-check-x1` retracted at r2; partial grounds |
@@ -262,7 +270,7 @@ from the record's own `missing_conditions`, `warnings`, `stale_reason`,
 | F8a | `recall --invariant inv-2` · `2853b735c267461da264a04cb8b7ac67` | `answered` | `answered` | [L13](2026-11-20-r5-small-trial.jsonl#L13) | `f-i2@r1`, `repair-i2`, `check-i2`, `binding-repair-i2`, `binding-check-i2`, `binding-inv-i2` | n/a — grounded |
 | F8b | `history rule-inv-alpha` · `8320ce7743e9431d8d7760140b8699d7` | `answered` | `answered` | [L14](2026-11-20-r5-small-trial.jsonl#L14) | `repair-i1`, `check-i1`, `binding-repair-i1`, `binding-check-i1` | n/a — history leg grounded; the run's recall leg is the unhelpful one |
 | F8b | `recall --invariant inv-3` · `70e0471ef3564e41a68e74889cbf059a` | `empty` | `abstained` | [L15](2026-11-20-r5-small-trial.jsonl#L15) | none | `abstained`: `inv-3` is declared but no asserted violates edge reaches it; nothing matched in the known scope |
-| F9 | `history rule-ledger-flaky` · `fe339afcc7b247e3acf7903065303751` | `empty` | `unanswerable` | [L16](2026-11-20-r5-small-trial.jsonl#L16) | none | `missing_conditions`: `no sync has committed to this home`; query used `--no-sync`; this is an absent answer, not proof the finding never existed |
+| F9 | `history rule-ledger-flaky` · `fe339afcc7b247e3acf7903065303751` | `empty` | `unanswerable` | [L16](2026-11-20-r5-small-trial.jsonl#L16) | none | `missing_conditions`: `no sync has committed to this home`; the wrapper `retrieve` used `--no-sync`, and the history leg read a home with no committed checkpoint; this is an absent answer, not proof the finding never existed |
 
 ### Outcome correlation
 
@@ -325,7 +333,7 @@ taxonomy.
 | Sync failure | `sync.outcome: "error"`, `sync.error: {kind, exit_code}`, `index.refreshed: false`; a prior `index.checkpoint` may still be present | Continue to retrieval (fail-open). If a prior checkpoint exists, consume the answer as `stale` (`stale_reason: sync_failed`). If none exists, treat the result as `empty`/`unanswerable`. A failed sync committed nothing. | Do not treat a failed sync as an empty history; do not pretend the index was refreshed. |
 | Recall/history invocation failure | `retrieval.error.kind` is `spawn_failed`, `timeout`, `nonzero_exit`, or `unparseable_output`; `answer_status: null` | Record `outcome: error`; claim no evidence for that leg. If the other leg in the same `run_id` succeeded, use it and note the missing leg. | Do not convert an error into `empty` or `abstained`; do not cite partial stdout. |
 | Usage / schema (exit 2) | `nonzero_exit` code 2; malformed, oversized, or bound-violating output | Treat as a caller, configuration, or producer-contract problem and fix the flags/config/producer. | Do not retry blindly or claim absence. |
-| Source unavailable / timeout (exit 3) | code 3; `spawn_failed`, `timeout`, or an unreachable producer | Surface to the operator; use only a prior committed index and mark it `stale` if used. | Do not claim the producer has no matching cases. |
+| Source unavailable / timeout (exit 3) | `nonzero_exit` code 3, or `timeout`; a binary that cannot be spawned is `spawn_failed` with `exit_code: null`, not exit 3 | Surface to the operator; use only a prior committed index and mark it `stale` if used. | Do not claim the producer has no matching cases. |
 | Busy (exit 4) | code 4; incompatible home lock | Skip or retry later; do not read or write the home concurrently. | Do not treat busy as an empty index. |
 | Conflict (exit 5) | `checkpoint_expired`, `installation_mismatch`, `epoch_mismatch`, `digest_mismatch`, duplicate revision identities | Do not auto-reset. Use a separate home for a new history generation; the prior index remains readable but is a different generation. | Do not silently adopt the new identity or discard the checkpoint. |
 | Answer absent or invalid | `answer_status` is `unanswerable`, `abstained`, `incomplete`, or `null`; `truncated` / `dropped_bundles`; `missing_conditions` / coverage rows | Read coverage before treating absence as proof. `unanswerable` means the queried record is absent or no sync committed; `abstained` means nothing matched in known scope; `incomplete` means partial grounds or a cut result; `null` means invalid output. | Do not turn `incomplete` or `abstained` into `answered`; do not treat an unproven absence as “does not exist”. |
