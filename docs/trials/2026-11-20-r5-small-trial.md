@@ -252,9 +252,16 @@ section.
 ### Referenced cases and unhelpful reasons
 
 Each row links the physical log line and carries the record's
-`retrieval_id`. The "Reason not helpful or caveat" column is filled
-from the record's own `missing_conditions`, `warnings`, `stale_reason`,
-`error`, `truncated`, and `dropped_bundles` fields.
+`retrieval_id`. The "Reason not helpful or caveat" column summarizes
+the record's own fields — `missing_conditions`, `warnings`,
+`stale_reason`, `error`, `truncated`, `dropped_bundles`, the `sync`
+block, and `answer_status`. Two rows go beyond a field quote and
+record the operator's reading of the record: F10's `sync.error`
+carries only `nonzero_exit` exit 5, which the failure-class table
+below maps to the `checkpoint_expired` conflict class, and F8b's
+`abstained` recall carries empty `missing_conditions` and `warnings`,
+so its reason describes the tape's declared-but-unviolated `inv-3`
+anchor rather than quoting a field.
 
 | Run | Query / retrieval_id | Outcome | `answer.status` | Evidence bundle | Cases referenced | Reason not helpful or caveat |
 | --- | --- | --- | --- | --- | --- | --- |
