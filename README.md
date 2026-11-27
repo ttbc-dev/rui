@@ -1,5 +1,7 @@
 # rui
 
+![rui hero illustration](assets/rui-hero.webp)
+
 **Status: fixture-verified.** This repository implements the R0–R4 surface — home resolution, `init`, single-source registration, the `sync` pipeline over a process-backed evidence source, `status` reporting, the committed evidence index, `history` retrieval, `recall` matching, and `explain` record detail — plus the versioned output contract. Live interop with a real taisan CLI is separately gated (see `docs/usage.md`).
 
 rui is a local CLI that pulls execution history from taisan and lets you search past findings, repair attempts, and verification results with provenance. See `docs/` for the design.
@@ -44,4 +46,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 ## License
 
-MIT. See `LICENSE`. `publish = false` stays — the license covers the repository, not a crates.io release.
+Except where otherwise noted, this project is licensed under the MIT License.
+See [LICENSE](LICENSE). `publish = false` stays — the license covers the repository,
+not a crates.io release.
+
+The hero illustration at `assets/rui-hero.webp` is excluded from this license.
+See [assets/LICENSE.md](assets/LICENSE.md) for its usage terms.
