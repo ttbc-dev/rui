@@ -14,6 +14,6 @@ Cargo.lock and record dependency licenses"). Versions are pinned by
 | `toml` | 1.2.1 | MIT OR Apache-2.0 | |
 | `tempfile` (dev) | 3.27.0 | MIT OR Apache-2.0 | Test-only. |
 
-The project itself is licensed under MIT (see `LICENSE`); `publish = false`
-stays — the license covers the repository, not a crates.io release (project
-plan §11).
+The project itself is licensed under MIT OR Apache-2.0 (see `LICENSE-MIT`
+and `LICENSE-APACHE`); `publish = false` stays — the license covers the
+repository, not a crates.io release (project plan §11).

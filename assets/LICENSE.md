@@ -2,7 +2,8 @@
 
 These terms apply only to `rui-hero.webp`.
 
-The illustration is not covered by the project's MIT license.
+The illustration is not covered by the project's dual MIT OR Apache-2.0
+license (see `LICENSE-MIT` and `LICENSE-APACHE` in the repository root).
 
 Permission is granted to:
 

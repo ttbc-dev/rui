@@ -46,9 +46,19 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 ## License
 
-Except where otherwise noted, this project is licensed under the MIT License.
-See [LICENSE](LICENSE). `publish = false` stays — the license covers the repository,
+Except where otherwise noted, this project is licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. `publish = false` stays — the license covers the repository,
 not a crates.io release.
 
 The hero illustration at `assets/rui-hero.webp` is excluded from this license.
 See [assets/LICENSE.md](assets/LICENSE.md) for its usage terms.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
