@@ -47,8 +47,8 @@ in `round:round-a1` against `head-a1`, judged `Fix` (`j-a1`), repaired by
 | --- | --- | --- | --- |
 | Finding identity | `occurrence_id` + `source_finding_key` exported; every judgment mints a new immutable revision (`r1` unjudged → `r2` open) | `history --finding key-occ-flaky` resolves the finding and its revisions | retained |
 | Finding body text | Exported `body: null` + `not_recorded`/`body` gap **even though `FindingOccurrence.summary` is retained in `event_log`** | surfaced as coverage rows; `history` reports the gap in `missing_conditions` | **retained in store, not exported** |
-| Severity / position / thread_id / content_digest | Retained on the store occurrence; dropped at export (no wire field carries them) | invisible to the consumer | retained, not exported |
-| Category / invariant binding | `category: null`, `invariants: []` always; no `finding_violates_invariant` links are ever emitted | `recall --category` and `recall --invariant` always abstain | absent in store |
+| Severity / position / thread_id / content_digest | Retained on the store occurrence; dropped at export (no wire field carries them). `severity` is an adjacent field, not the contract `category` | invisible to the consumer | retained, not exported |
+| Category / invariant binding | `category: null`, `invariants: []` always; no `finding_violates_invariant` links are ever emitted (`emit_finding_body`, evidence.rs) — no category or invariant binding exists in the store model | `recall --category` and `recall --invariant` always abstain | absent in store |
 | Round membership | `round_has_finding` links with explicit endpoint revisions | `HasFinding`/`Violates` mapping | retained |
 | Disposition judgments | New finding revision per decision (`open`/`accepted`/`dismissed`) | folded; current revision selected by `revision_seq` | retained |
 | Repair attempt | Exported with `round`, `target_head` (base), `result_head`, `sequence`; binding assertion is `ModelInterpretation` derived from the recorded judgment | `history` bundle returns the attempt with provenance naming the derivation | retained (derived, labelled) |
@@ -60,10 +60,12 @@ in `round:round-a1` against `head-a1`, judged `Fix` (`j-a1`), repaired by
 
 ## Isolated smoke results (synthetic state)
 
-Commands run from the seeded store directory (`/tmp/rui-audit-58`,
-sanitized):
+Commands run from a throwaway directory outside the tree holding the
+seeded `workloop.db` (`$D` below); the rui home (`$H`) and the producer
+config path (`$C`) were likewise throwaway:
 
 ```sh
+cd $D   # contains the seeded workloop.db
 rui --home $H init
 rui --home $H source add taisan --id t1 --bin /opt/homebrew/bin/taisan --config $C
 rui --home $H sync --source t1        # 30 entities, 25 links, 20 artifact descriptors, 6 body gaps
@@ -75,6 +77,10 @@ rui --home $H recall --source t1 --invariant inv-x          # abstained (body ga
 rui --home $H explain --source t1 --record verification:v-b1 # typed view + artifact citations
 # append correction judgment + second verification, then:
 rui --home $H sync --source t1        # delta committed; binding edge retargeted to occ-stale@r2
+# negative case — a second throwaway cwd with no workloop.db:
+cd $D2 && rui --home $H2 init && rui --home $H2 source add taisan --id t1 --bin /opt/homebrew/bin/taisan --config $C
+rui --home $H2 sync --source t1       # silent empty sync: producer auto-created workloop.db, empty index committed
+rui --home $H sync --source t1        # same cwd, committed home: installation_mismatch, exit 5
 ```
 
 Direct producer checks: `evidence artifact` with a wrong digest →
@@ -93,8 +99,11 @@ apply at v0.3.0**, and each is sharper than recorded:
    `not_recorded`/`body` gap whose reason reads "finding body text is
    not retained". The store does retain the text
    (`FindingOccurrence.summary`, `severity`, `position`, `thread_id`);
-   the exporter chooses not to emit it. `recall` abstains on 100% of
-   real evidence: no body, no category, no invariant binding.
+   the exporter chooses not to emit it. By static inspection the
+   exporter emits `body: null`, `category: null` and no invariant
+   binding for every finding revision, so `recall` can only abstain on
+   v0.3.0 evidence — observed on the synthetic run, inferred (not
+   measured) for production stores.
 2. **Working-directory limitation — still applies, with a new sharp
    edge.** The consumer never passes `--db` and never sets the child's
    working directory; the producer resolves its default `workloop.db`
@@ -111,7 +120,7 @@ apply at v0.3.0**, and each is sharper than recorded:
 | Gap | Class | Blocks |
 | --- | --- | --- |
 | Finding body text not exported (retained as `summary`) | retained, withheld | **useful recall** — no way to judge what a finding was about |
-| No category on findings (`severity` retained but dropped) | retained, withheld | **useful recall** — `--category` can never match |
+| No category on findings | absent in store (the adjacent `severity` field is retained but is not a category and is not exported either) | **useful recall** — `--category` can never match |
 | No `finding_violates_invariant` links / `invariants: []` | absent | **useful recall** — `--invariant` can never match findings |
 | No external review ingestion path | absent | **coverage of external findings** — collection is complete for sealed rounds only |
 | `VerificationResult.output` not exported | retained, withheld | reduced explainability of a check |
@@ -123,7 +132,8 @@ apply at v0.3.0**, and each is sharper than recorded:
 incremental export are contract-correct and idempotent on the exercised
 synthetic state. Useful **recall is not**: every `recall` query abstains
 because no exported finding carries body text, a category or an
-invariant binding, even though two of the three exist in the store.
+invariant binding — and of the three only the body text exists in the
+store at all (as `summary`).
 `history` is partially useful (identities, dispositions, repair and
 verification chains with exact heads and provenance) but cannot tell the
 user what the finding said.
