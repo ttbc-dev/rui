@@ -51,8 +51,10 @@ pub enum SourceError {
     Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
-    /// A local filesystem fault in the adapter's own scratch/capture
-    /// handling — never a source fault (exit 4, not 3).
+    /// A local filesystem fault or precondition violation on rui's
+    /// side — the adapter's scratch/capture handling, or the declared
+    /// store path failing its pre-spawn check — never a source fault
+    /// (exit 4, not 3).
     Local(String),
     /// Captured output exceeded the configured bound — a bound
     /// violation (class 2), reported before any parse attempt.
@@ -351,11 +353,14 @@ impl EvidenceSource for FixtureSource {
 /// An `EvidenceSource` over the proposed taisan CLI (proposal §Operations):
 ///
 /// ```sh
-/// taisan --config CONFIG evidence export [--after A | --cursor C] --limit N
-/// taisan --config CONFIG evidence artifact --id I --sha256 D --output P
+/// taisan --config CONFIG --db DB evidence export [--after A | --cursor C] --limit N
+/// taisan --config CONFIG --db DB evidence artifact --id I --sha256 D --output P
 /// ```
 ///
-/// One spawned process per call, bounded by the call's `timeout`. stdout
+/// `DB` is the producer store path declared at `source add`; a declared
+/// path missing or not a regular file at call time fails the call before
+/// spawn, so store resolution never falls back to the child's working
+/// directory. One spawned process per call, bounded by the call's `timeout`. stdout
 /// and stderr are pipes drained by threads so a verbose producer can
 /// never stall on a full buffer; the captured stdout keeps only the
 /// first `max_stdout_bytes + 1` bytes and stderr only a bounded tail.

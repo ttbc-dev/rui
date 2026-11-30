@@ -115,6 +115,7 @@ reproduces them.
 | Undeclared dangling endpoint (`DanglingEndpoint`), `NonNodeEndpoint`, `WrongKindEndpoint` | 2 `schema` — a malformed export, never auto-converted to a gap | RM-8 |
 | Same `(source_id, revision_seq)` with two revisions; same identity with two digests | 5 `conflict` | RM-7 |
 | Store/write/rename/commit failure inside the home | 4 `store` | RM-14, RM-15 |
+| Declared store path missing or not a regular file at call time, or a registration carrying no store path (predates `--db`) | 4 `store` — a local precondition fault detected before spawn, distinct from a store failure inside the home | RM-24 |
 | Incompatible lock held | 4 `busy` | RM-1 |
 
 An undeclared reference miss is never auto-converted into a gap (plan §7).
