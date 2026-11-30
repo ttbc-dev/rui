@@ -798,17 +798,21 @@ fn sync_command(
     source: &str,
 ) -> Result<OutputEnvelope, RuiError> {
     home.validate()?;
-    let config = Config::load(&home.config_path())?;
+    let config_path = home.config_path();
+    let config = Config::load(&config_path)?;
     let registered = resolve_registered_source(&config, source)?;
 
     query.insert("command".to_string(), "sync".into());
 
     // A registration without a declared store predates `--db` — fail
     // explicitly rather than letting the producer resolve its default
-    // store relative to this process's working directory.
+    // store relative to this process's working directory. `source add`
+    // never registers a second source, so the recovery removes the
+    // registration before re-adding it with `--db`.
     let db = registered.db.clone().ok_or_else(|| {
         RuiError::store(format!(
-            "registered source `{source}` declares no store path; re-register with `rui source add ... --db PATH`"
+            "registered source `{source}` declares no store path; remove the `[source]` table from {} and re-register with the original --id/--bin/--config values plus `--db PATH`",
+            config_path.display()
         ))
     })?;
     let mut process = source::ProcessSource::new(

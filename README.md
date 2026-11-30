@@ -12,7 +12,7 @@ rui is a local CLI that pulls execution history from taisan and lets you search 
 rui --help
 rui --version
 rui init [--home PATH]
-rui source add taisan --id ID --bin PATH --config PATH [--home PATH]
+rui source add taisan --id ID --bin PATH --config PATH --db PATH [--home PATH]
 rui sync --source ID [--home PATH]
 rui status --source ID [--home PATH]
 rui history --source ID --finding KEY [--limit N] [--home PATH]

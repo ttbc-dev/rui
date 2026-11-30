@@ -1114,9 +1114,12 @@ fn cli_missing_declared_store_fails_sync() {
 fn cli_legacy_source_without_db_fails_sync() {
     // INV-005: a source registered before `--db` existed has no store
     // path — sync refuses explicitly rather than falling back to a
-    // cwd-resolved default store.
+    // cwd-resolved default store. The refusal must advise a recovery
+    // that actually works: `source add` refuses a second registration,
+    // so the advice can only be "remove [source], then re-register".
+    // This test runs that documented recovery to a successful sync.
     let dir = tempfile::tempdir().unwrap();
-    let (home, _cfg) = registered_home(&dir);
+    let (home, source_cfg) = registered_home(&dir);
     let config_path = home.join("config.toml");
     let text = fs::read_to_string(&config_path).unwrap();
     let stripped: String = text
@@ -1140,7 +1143,56 @@ fn cli_legacy_source_without_db_fails_sync() {
     assert_eq!(out.status.code(), Some(4), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no store path"), "{stderr}");
+    // The recovery advice must be executable: `source add` refuses a
+    // second registration, so the message directs the operator at the
+    // [source] table in this home's config.toml first.
+    assert!(stderr.contains("[source]"), "{stderr}");
+    assert!(stderr.contains("config.toml"), "{stderr}");
     assert!(out.stdout.is_empty(), "no partial document on failure");
+
+    // Execute the recovery the message describes: remove the [source]
+    // table (it is the last table rui writes) and re-register with the
+    // original arguments plus --db.
+    let text = fs::read_to_string(&config_path).unwrap();
+    let unregistered: String = text
+        .lines()
+        .take_while(|l| l.trim() != "[source]")
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config_path, unregistered).unwrap();
+    let envs = vec![("PATH", std::env::var("PATH").unwrap_or_default())];
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "source",
+            "add",
+            "taisan",
+            "--id",
+            "taisan-fixture",
+            "--bin",
+            dir.path().join("fake_taisan.py").to_str().unwrap(),
+            "--config",
+            source_cfg.to_str().unwrap(),
+            "--db",
+            dir.path().join("workloop.db").to_str().unwrap(),
+        ],
+        &envs,
+    );
+    assert!(out.status.success(), "re-register with --db: {out:?}");
+
+    // The recovered registration syncs normally.
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape, None),
+    );
+    assert!(out.status.success(), "sync after recovery: {out:?}");
 }
 
 #[test]

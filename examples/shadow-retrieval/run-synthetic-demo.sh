@@ -44,6 +44,10 @@ cp "$FIXTURES/artifacts/observations.json" "$TAPE/artifact-observations.bin"
 cp "$REPO/tests/fake_taisan.py" "$WORK/taisan"
 chmod +x "$WORK/taisan"
 : > "$WORK/taisan.toml"
+# The declared producer store: the fake ignores `--db` (it replays the
+# tape), but rui requires a real regular file at registration and again
+# before every spawn.
+: > "$WORK/workloop.db"
 
 # A rui binary that always fails — drives the `error` outcome records.
 printf '#!/bin/sh\nexit 3\n' > "$WORK/broken-rui"
@@ -53,7 +57,7 @@ export RUI_FAKE_TAISAN_TAPE="$TAPE"
 
 "$RUI_BIN" init --home "$HOME_DIR" >/dev/null
 "$RUI_BIN" source add taisan --id "$SOURCE_ID" --bin "$WORK/taisan" \
-    --config "$WORK/taisan.toml" --home "$HOME_DIR" >/dev/null
+    --config "$WORK/taisan.toml" --db "$WORK/workloop.db" --home "$HOME_DIR" >/dev/null
 
 # Extend the tape with a delta page continuing the committed checkpoint,
 # so the next wrapper run's `rui sync` succeeds (`unchanged`) instead of
