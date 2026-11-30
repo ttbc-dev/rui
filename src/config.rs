@@ -26,6 +26,13 @@ pub struct SourceConfig {
     pub bin: String,
     /// Path of the taisan config file (`--config`).
     pub config: String,
+    /// Declared producer store path (`--db`), passed to the source on
+    /// every call. Optional for load compatibility: registrations made
+    /// before this field existed parse as `None` and `sync` refuses
+    /// them explicitly rather than falling back to a cwd-resolved
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<String>,
 }
 
 /// Contents of `config.toml`. `doc` retains the full parsed document so
@@ -204,6 +211,7 @@ mod tests {
                 id: "local".into(),
                 bin: "taisan".into(),
                 config: "/abs/taisan.toml".into(),
+                db: Some("/abs/workloop.db".into()),
             })
             .unwrap();
         config.store(&path).unwrap();
@@ -309,6 +317,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_source_without_db_loads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "schema_version = \"rui-config/1\"\n\n[source]\nkind = \"taisan\"\nid = \"a\"\nbin = \"b\"\nconfig = \"/c\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.source.as_ref().unwrap().db, None);
+    }
+
+    #[test]
     fn second_source_is_a_usage_error() {
         let mut config = Config::initial();
         let source = SourceConfig {
@@ -316,6 +337,7 @@ mod tests {
             id: "a".into(),
             bin: "b".into(),
             config: "/c".into(),
+            db: Some("/d".into()),
         };
         config.register_source(source.clone()).unwrap();
         let err = config.register_source(source).unwrap_err();

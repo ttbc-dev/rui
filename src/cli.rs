@@ -35,6 +35,7 @@ Options:
       --id ID              Source identifier (source add)
       --bin PATH           Source executable (source add)
       --config PATH        Source config file (source add)
+      --db PATH            Producer store path (source add)
       --source ID          Registered source id (history, recall, explain, sync, status)
       --finding KEY        Finding's source finding key (history)
       --invariant ID       Invariant id to match findings by (recall; exclusive with --category)
@@ -57,6 +58,7 @@ enum Command {
         id: String,
         bin: String,
         config: PathBuf,
+        db: PathBuf,
     },
     History {
         home: Option<PathBuf>,
@@ -124,8 +126,9 @@ where
             id,
             bin,
             config,
+            db,
         } => run_command(home, stdout, stderr, |home, query| {
-            source_add_command(home, query, &kind, &id, &bin, &config)
+            source_add_command(home, query, &kind, &id, &bin, &config, &db)
         }),
         Command::History {
             home,
@@ -176,6 +179,7 @@ where
     let mut id: Option<String> = None;
     let mut bin: Option<String> = None;
     let mut config: Option<PathBuf> = None;
+    let mut db: Option<PathBuf> = None;
     let mut source: Option<String> = None;
     let mut finding: Option<String> = None;
     let mut invariant: Option<String> = None;
@@ -203,6 +207,10 @@ where
             Some(flag @ "--config") => {
                 reject_duplicate(&config, flag)?;
                 config = Some(PathBuf::from(flag_value(&mut iter, flag)?));
+            }
+            Some(flag @ "--db") => {
+                reject_duplicate(&db, flag)?;
+                db = Some(PathBuf::from(flag_value(&mut iter, flag)?));
             }
             Some(flag @ "--source") => {
                 reject_duplicate(&source, flag)?;
@@ -247,6 +255,7 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--db", db.is_some()),
                     ("--source", source.is_some()),
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
@@ -264,6 +273,7 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--db", db.is_some()),
                     ("--source", source.is_some()),
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
@@ -281,6 +291,7 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--db", db.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
                     ("--record", record.is_some()),
@@ -315,6 +326,7 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--db", db.is_some()),
                     ("--finding", finding.is_some()),
                     ("--record", record.is_some()),
                 ],
@@ -353,6 +365,7 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--db", db.is_some()),
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
@@ -386,6 +399,7 @@ where
                     ("--id", id.is_some()),
                     ("--bin", bin.is_some()),
                     ("--config", config.is_some()),
+                    ("--db", db.is_some()),
                     ("--finding", finding.is_some()),
                     ("--invariant", invariant.is_some()),
                     ("--category", category.is_some()),
@@ -444,6 +458,7 @@ where
                 ("--id", id.is_none()),
                 ("--bin", bin.is_none()),
                 ("--config", config.is_none()),
+                ("--db", db.is_none()),
             ]
             .into_iter()
             .filter(|(_, absent)| *absent)
@@ -461,6 +476,7 @@ where
                 id: id.unwrap(),
                 bin: bin.unwrap(),
                 config: config.unwrap(),
+                db: db.unwrap(),
             })
         }
         [cmd, sub, _, extra, ..] if cmd == "source" && sub == "add" => {
@@ -610,6 +626,44 @@ fn init_command(
     Ok(OutputEnvelope::new(query, None, AnswerStatus::Answered))
 }
 
+/// Check that a registration-time path flag names an accessible,
+/// regular file and return its canonical UTF-8 form. Storing the
+/// canonical path keeps later source calls independent of the
+/// caller's working directory.
+fn canonical_file_arg(path: &std::path::Path, flag: &str, noun: &str) -> Result<String, RuiError> {
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(RuiError::usage(format!(
+                "{noun} not found: {}",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(RuiError::usage(format!(
+                "cannot access {flag} path {}: {e}",
+                path.display()
+            )));
+        }
+    }
+    let is_file = path.metadata().map(|m| m.is_file()).map_err(|e| {
+        RuiError::usage(format!("cannot access {flag} path {}: {e}", path.display()))
+    })?;
+    if !is_file {
+        return Err(RuiError::usage(format!(
+            "{flag} is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let canonical = path.canonicalize().map_err(|e| {
+        RuiError::store(format!("failed to resolve {noun} {}: {e}", path.display()))
+    })?;
+    canonical
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| RuiError::usage(format!("{flag} path is not UTF-8: {}", path.display())))
+}
+
 fn source_add_command(
     home: &Home,
     mut query: serde_json::Map<String, serde_json::Value>,
@@ -617,46 +671,13 @@ fn source_add_command(
     id: &str,
     bin: &str,
     config_path: &std::path::Path,
+    db_path: &std::path::Path,
 ) -> Result<OutputEnvelope, RuiError> {
-    match config_path.try_exists() {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(RuiError::usage(format!(
-                "config file not found: {}",
-                config_path.display()
-            )));
-        }
-        Err(e) => {
-            return Err(RuiError::usage(format!(
-                "cannot access --config path {}: {e}",
-                config_path.display()
-            )));
-        }
-    }
-    let is_file = config_path.metadata().map(|m| m.is_file()).map_err(|e| {
-        RuiError::usage(format!(
-            "cannot access --config path {}: {e}",
-            config_path.display()
-        ))
-    })?;
-    if !is_file {
-        return Err(RuiError::usage(format!(
-            "--config is not a regular file: {}",
-            config_path.display()
-        )));
-    }
-    let canonical = config_path.canonicalize().map_err(|e| {
-        RuiError::store(format!(
-            "failed to resolve config file {}: {e}",
-            config_path.display()
-        ))
-    })?;
-    let canonical_text = canonical.to_str().ok_or_else(|| {
-        RuiError::usage(format!(
-            "--config path is not UTF-8: {}",
-            config_path.display()
-        ))
-    })?;
+    let canonical_text = canonical_file_arg(config_path, "--config", "config file")?;
+    // The store path is declared at registration: it must already be a
+    // real file — the producer auto-creates an empty store for a
+    // missing path (taisan#546), which must never be reachable.
+    let canonical_db = canonical_file_arg(db_path, "--db", "store file")?;
 
     home.validate()?;
     let config_file = home.config_path();
@@ -666,6 +687,7 @@ fn source_add_command(
         id: id.to_string(),
         bin: bin.to_string(),
         config: canonical_text.to_string(),
+        db: Some(canonical_db),
     })?;
     config.store(&config_file)?;
 
@@ -781,9 +803,18 @@ fn sync_command(
 
     query.insert("command".to_string(), "sync".into());
 
+    // A registration without a declared store predates `--db` — fail
+    // explicitly rather than letting the producer resolve its default
+    // store relative to this process's working directory.
+    let db = registered.db.clone().ok_or_else(|| {
+        RuiError::store(format!(
+            "registered source `{source}` declares no store path; re-register with `rui source add ... --db PATH`"
+        ))
+    })?;
     let mut process = source::ProcessSource::new(
         registered.bin.clone(),
         registered.config.clone(),
+        db,
         config.limits.export_json_bytes,
     );
     let report = sync::sync(home, &mut process, &config.limits)?;
@@ -833,6 +864,7 @@ fn status_command(
             "kind": registered.kind,
             "bin": registered.bin,
             "config": registered.config,
+            "db": registered.db,
         },
         "synced": false,
         "checkpoint": null,

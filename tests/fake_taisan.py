@@ -101,7 +101,7 @@ def main():
         raise SystemExit(f"unknown RUI_FAKE_TAISAN_MODE {mode!r}")
 
     tape = Path(os.environ["RUI_FAKE_TAISAN_TAPE"])
-    while args and args[0] == "--config":
+    while args and args[0] in ("--config", "--db"):
         args = args[2:]
 
     version = os.environ.get("RUI_FAKE_TAISAN_VERSION")

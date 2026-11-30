@@ -61,6 +61,8 @@ fn registered_home() -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
     }
     let source_cfg = dir.path().join("source.toml");
     fs::write(&source_cfg, "[source]\n").unwrap();
+    let store = dir.path().join("workloop.db");
+    fs::write(&store, "store\n").unwrap();
 
     let envs = vec![
         ("PATH", std::env::var("PATH").unwrap_or_default()),
@@ -81,6 +83,8 @@ fn registered_home() -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
             fake.to_str().unwrap(),
             "--config",
             source_cfg.to_str().unwrap(),
+            "--db",
+            store.to_str().unwrap(),
         ],
         &envs,
     );
@@ -353,6 +357,8 @@ fn cli_sync_unspawnable_source_is_source_unavailable() {
             "--bin",
             "/nonexistent/taisan",
             "--config",
+            cfg.to_str().unwrap(),
+            "--db",
             cfg.to_str().unwrap(),
         ],
         &envs,

@@ -26,7 +26,7 @@ The initial version excludes general workflow control, automatic triage of findi
 
 ```sh
 rui init --home ./rui-state
-rui source add taisan --id local --bin taisan --config /absolute/path/config.toml
+rui source add taisan --id local --bin taisan --config /absolute/path/config.toml --db /absolute/path/workloop.db
 rui sync --source local
 rui recall --source local --category contract-mismatch --limit 5
 rui history --source local --finding f-example --limit 5
@@ -71,8 +71,8 @@ External record bodies and locators are untrusted input. Agents must not treat q
 The proposed taisan addition is specified by the companion document "Read-only evidence history export for rui". Below are the key points of the initial contract both implementations fix.
 
 ```sh
-taisan --config CONFIG evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
-taisan --config CONFIG evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
+taisan --config CONFIG --db DB evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
+taisan --config CONFIG --db DB evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
 ```
 
 Both began as proposed additions. A compatible producer implementation now exists and passed the isolated synthetic live acceptance recorded in `docs/taisan-live-interop-acceptance.md` (issue #26). That run covers one tested local execution and makes no claim about production deployment or general availability. Do not substitute the existing `work-list`/`work-detail` for a full-history export.

@@ -52,8 +52,20 @@ fn tape(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
     tape
 }
 
+/// A guaranteed-existing regular file standing in for the declared
+/// producer store — the fake never reads it, but `ProcessSource`
+/// requires it to exist before spawning.
+fn store_db() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
+}
+
 fn process(bin: &Path, cap: u64) -> ProcessSource {
-    ProcessSource::new(bin.as_os_str(), "source-config", cap)
+    ProcessSource::new(
+        bin.as_os_str(),
+        "source-config",
+        store_db().as_os_str(),
+        cap,
+    )
 }
 
 fn export_req(after: Option<&str>, cursor: Option<&str>) -> ExportRequest {
@@ -139,6 +151,46 @@ fn export_replays_tape_and_forwards_tokens_verbatim() {
     assert_eq!(flag_value(&argv[1], "--cursor"), Some("cursor-page-2"));
     assert_eq!(flag_value(&argv[2], "--after"), Some(weird));
     assert_eq!(&argv[0][..2], &["--config", "source-config"]);
+    // The declared store path reaches the producer as `--db` on every
+    // call, so resolution never depends on the child's cwd.
+    assert_eq!(
+        flag_value(&argv[0], "--db"),
+        Some(store_db().to_str().unwrap())
+    );
+}
+
+#[test]
+fn a_missing_declared_store_fails_before_spawn() {
+    // INV-004: the producer auto-creates an empty store at a missing
+    // --db path; rui refuses instead — a local fault (4), and the
+    // child is never spawned.
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("workloop.db"); // never created
+    let bin = wrapper(
+        dir.path(),
+        "fake",
+        &[("RUI_FAKE_TAISAN_MODE", "garbage".to_string())],
+    );
+    let mut src = ProcessSource::new(bin.as_os_str(), "source-config", gone.as_os_str(), 1 << 20);
+    let err = src
+        .export_page(&export_req(None, None), TEST_TIMEOUT)
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Local(_)), "{err:?}");
+    assert_eq!(exit_code(&err), 4);
+
+    // A directory at the declared path fails the same way — not a
+    // regular file is never a store.
+    let mut src = ProcessSource::new(
+        bin.as_os_str(),
+        "source-config",
+        dir.path().as_os_str(),
+        1 << 20,
+    );
+    let err = src
+        .fetch_artifact(&artifact_req(OBS_SHA), TEST_TIMEOUT)
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Local(_)), "{err:?}");
+    assert_eq!(exit_code(&err), 4);
 }
 
 #[test]
@@ -586,6 +638,8 @@ fn registered_home(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
     assert!(out.status.success(), "init: {out:?}");
     let source_cfg = dir.path().join("source.toml");
     fs::write(&source_cfg, "[source]\n").unwrap();
+    let store = dir.path().join("workloop.db");
+    fs::write(&store, "store bytes\n").unwrap();
     let out = rui(
         &[
             "--home",
@@ -599,6 +653,8 @@ fn registered_home(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
             fake.to_str().unwrap(),
             "--config",
             source_cfg.to_str().unwrap(),
+            "--db",
+            store.to_str().unwrap(),
         ],
         &envs,
     );
@@ -1014,6 +1070,77 @@ fn failed_sync_commits_nothing() {
         !v["bundles"].as_array().unwrap().is_empty(),
         "delta-addresses missing after a successful resume: {v}"
     );
+}
+
+#[test]
+fn cli_missing_declared_store_fails_sync() {
+    // INV-004: the declared store vanished between registration and
+    // sync — the sync fails explicitly (4), the producer is never
+    // spawned, and no empty index is committed.
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _cfg) = registered_home(&dir);
+    fs::remove_file(dir.path().join("workloop.db")).unwrap();
+    let tape = populated_tape(&dir.path().join("t1"));
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape, None),
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("workloop.db"), "{stderr}");
+    assert!(out.stdout.is_empty(), "no partial document on failure");
+
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "status",
+            "--source",
+            "taisan-fixture",
+        ],
+        &[],
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["bundles"][0]["synced"], false, "nothing committed: {v}");
+}
+
+#[test]
+fn cli_legacy_source_without_db_fails_sync() {
+    // INV-005: a source registered before `--db` existed has no store
+    // path — sync refuses explicitly rather than falling back to a
+    // cwd-resolved default store.
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _cfg) = registered_home(&dir);
+    let config_path = home.join("config.toml");
+    let text = fs::read_to_string(&config_path).unwrap();
+    let stripped: String = text
+        .lines()
+        .filter(|l| !l.starts_with("db = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config_path, stripped).unwrap();
+
+    let tape = populated_tape(&dir.path().join("t1"));
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "sync",
+            "--source",
+            "taisan-fixture",
+        ],
+        &sync_envs(&tape, None),
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no store path"), "{stderr}");
+    assert!(out.stdout.is_empty(), "no partial document on failure");
 }
 
 #[test]

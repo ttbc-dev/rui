@@ -367,6 +367,10 @@ impl EvidenceSource for FixtureSource {
 pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
+    /// The declared producer store path (`--db`), forwarded on every
+    /// call so store resolution never depends on the child's working
+    /// directory.
+    db: std::ffi::OsString,
     /// Cap on captured stdout bytes, checked before any parse — the
     /// `export_json_bytes` bound applied per call.
     max_stdout_bytes: u64,
@@ -494,19 +498,21 @@ fn collect_drain(drain: Option<Drain>) -> Vec<u8> {
 }
 
 impl ProcessSource {
-    /// `bin` and `config` come from the registered [`SourceConfig`];
-    /// each call's deadline is the `timeout` the trait passes
-    /// (`source_call_timeout`, RM-2) and `max_stdout_bytes` the
-    /// `export_json_bytes` bound applied to each captured response
-    /// before it is parsed.
+    /// `bin`, `config` and `db` come from the registered
+    /// [`SourceConfig`]; each call's deadline is the `timeout` the
+    /// trait passes (`source_call_timeout`, RM-2) and
+    /// `max_stdout_bytes` the `export_json_bytes` bound applied to
+    /// each captured response before it is parsed.
     pub fn new(
         bin: impl Into<std::ffi::OsString>,
         config: impl Into<std::ffi::OsString>,
+        db: impl Into<std::ffi::OsString>,
         max_stdout_bytes: u64,
     ) -> Self {
         Self {
             bin: bin.into(),
             config: config.into(),
+            db: db.into(),
             max_stdout_bytes,
             temp_counter: 0,
         }
@@ -535,9 +541,32 @@ impl ProcessSource {
         watch: &[(&std::path::Path, u64, &'static str)],
         timeout: Duration,
     ) -> Result<CallOutput, SourceError> {
+        // The declared store must exist before the child is spawned:
+        // the producer auto-creates an empty store at a missing `--db`
+        // path (taisan#546), which a fresh home would then commit as a
+        // silent empty sync. Refusing here fails the call explicitly —
+        // a local precondition fault (class 4), never a source fault.
+        let db_path = std::path::Path::new(&self.db);
+        match db_path.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(SourceError::Local(format!(
+                    "declared store path is not a regular file: {}",
+                    db_path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(SourceError::Local(format!(
+                    "declared store path not found: {}: {e}",
+                    db_path.display()
+                )));
+            }
+        }
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
             .arg(&self.config)
+            .arg("--db")
+            .arg(&self.db)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

@@ -829,6 +829,8 @@ fn registered_and_synced() -> (tempfile::TempDir, Home) {
             "/bin/true",
             "--config",
             source_cfg.to_str().unwrap(),
+            "--db",
+            source_cfg.to_str().unwrap(),
         ],
     );
     assert!(
@@ -887,6 +889,8 @@ fn cli_history_never_synced_is_unanswerable() {
             "--bin",
             "/bin/true",
             "--config",
+            source_cfg.to_str().unwrap(),
+            "--db",
             source_cfg.to_str().unwrap(),
         ],
     );
@@ -1297,6 +1301,8 @@ fn registered_and_recall_synced() -> (tempfile::TempDir, Home) {
             "/bin/true",
             "--config",
             source_cfg.to_str().unwrap(),
+            "--db",
+            source_cfg.to_str().unwrap(),
         ],
     );
     assert!(out.status.success());
@@ -1348,6 +1354,8 @@ fn cli_recall_never_synced_is_unanswerable() {
             "--bin",
             "/bin/true",
             "--config",
+            source_cfg.to_str().unwrap(),
+            "--db",
             source_cfg.to_str().unwrap(),
         ],
     );
@@ -1732,6 +1740,8 @@ fn registered_and_explain_synced() -> (tempfile::TempDir, Home) {
             "/bin/true",
             "--config",
             source_cfg.to_str().unwrap(),
+            "--db",
+            source_cfg.to_str().unwrap(),
         ],
     );
     assert!(out.status.success());
@@ -1787,6 +1797,8 @@ fn cli_explain_never_synced_is_unanswerable() {
             "--bin",
             "/bin/true",
             "--config",
+            source_cfg.to_str().unwrap(),
+            "--db",
             source_cfg.to_str().unwrap(),
         ],
     );
