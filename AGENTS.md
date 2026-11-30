@@ -23,7 +23,7 @@ cargo clippy --locked --all-targets -- -D warnings
 - Treat `docs/taisan-evidence-export-proposal.md` as the agreed v1 requirements record. A compatible producer implementation exists and passed an isolated synthetic acceptance (#26), but the historical proposal is not proof that any given taisan installation deploys that API; check compatibility of the installed producer before relying on it.
 - Resolve dependencies from public sources only. Do not leave path dependencies on local checkouts, environment-specific required paths, or references to non-public repositories/internal documents in code, docs, fixtures, or commit messages.
 - Do not commit private execution history, local configuration, credentials, or a real store.
-- License is MIT (see `LICENSE`). Keep `publish = false`; the LICENSE file records the repository license, not a crates.io release.
+- License is MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`). Keep `publish = false`; the license files record the repository license, not a crates.io release.
 
 ## Project workflow
 
