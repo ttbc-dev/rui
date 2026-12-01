@@ -61,6 +61,8 @@ fn registered_home() -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
     }
     let source_cfg = dir.path().join("source.toml");
     fs::write(&source_cfg, "[source]\n").unwrap();
+    let store = dir.path().join("workloop.db");
+    fs::write(&store, "store\n").unwrap();
 
     let envs = vec![
         ("PATH", std::env::var("PATH").unwrap_or_default()),
@@ -81,6 +83,8 @@ fn registered_home() -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
             fake.to_str().unwrap(),
             "--config",
             source_cfg.to_str().unwrap(),
+            "--db",
+            store.to_str().unwrap(),
         ],
         &envs,
     );
@@ -178,6 +182,59 @@ fn cli_status_never_synced_answers_empty() {
     assert_eq!(status["checkpoint"], Value::Null);
     assert_eq!(env["last_sync"], Value::Null);
     assert!(env["coverage"]["rows"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_status_exposes_declared_db() {
+    // INV-002: the status bundle surfaces the store path declared at
+    // registration — the canonicalized `--db` value, verbatim.
+    let (dir, home, tape) = registered_home();
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "status",
+            "--source",
+            "taisan-fixture",
+        ],
+        &envs_for(tape.path()),
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    let declared = dir.path().join("workloop.db").canonicalize().unwrap();
+    assert_eq!(
+        env["bundles"][0]["source"]["db"],
+        serde_json::Value::from(declared.to_str().unwrap()),
+    );
+}
+
+#[test]
+fn cli_status_reports_null_db_for_legacy_registration() {
+    // INV-005: a source registered before `--db` existed reports
+    // `source.db` as null rather than omitting the field.
+    let (_dir, home, tape) = registered_home();
+    let config_path = home.join("config.toml");
+    let text = fs::read_to_string(&config_path).unwrap();
+    let stripped: String = text
+        .lines()
+        .filter(|l| !l.starts_with("db = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config_path, stripped).unwrap();
+
+    let out = rui(
+        &[
+            "--home",
+            home.to_str().unwrap(),
+            "status",
+            "--source",
+            "taisan-fixture",
+        ],
+        &envs_for(tape.path()),
+    );
+    assert!(out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["bundles"][0]["source"]["db"], Value::Null);
 }
 
 #[test]
@@ -353,6 +410,8 @@ fn cli_sync_unspawnable_source_is_source_unavailable() {
             "--bin",
             "/nonexistent/taisan",
             "--config",
+            cfg.to_str().unwrap(),
+            "--db",
             cfg.to_str().unwrap(),
         ],
         &envs,

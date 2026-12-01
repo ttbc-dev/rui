@@ -51,8 +51,10 @@ pub enum SourceError {
     Invalid(ValidationError),
     /// The source could not be reached at all (spawn/IO failure).
     Unavailable(String),
-    /// A local filesystem fault in the adapter's own scratch/capture
-    /// handling — never a source fault (exit 4, not 3).
+    /// A local filesystem fault or precondition violation on rui's
+    /// side — the adapter's scratch/capture handling, or the declared
+    /// store path failing its pre-spawn check — never a source fault
+    /// (exit 4, not 3).
     Local(String),
     /// Captured output exceeded the configured bound — a bound
     /// violation (class 2), reported before any parse attempt.
@@ -351,11 +353,14 @@ impl EvidenceSource for FixtureSource {
 /// An `EvidenceSource` over the proposed taisan CLI (proposal §Operations):
 ///
 /// ```sh
-/// taisan --config CONFIG evidence export [--after A | --cursor C] --limit N
-/// taisan --config CONFIG evidence artifact --id I --sha256 D --output P
+/// taisan --config CONFIG --db DB evidence export [--after A | --cursor C] --limit N
+/// taisan --config CONFIG --db DB evidence artifact --id I --sha256 D --output P
 /// ```
 ///
-/// One spawned process per call, bounded by the call's `timeout`. stdout
+/// `DB` is the producer store path declared at `source add`; a declared
+/// path missing or not a regular file at call time fails the call before
+/// spawn, so store resolution never falls back to the child's working
+/// directory. One spawned process per call, bounded by the call's `timeout`. stdout
 /// and stderr are pipes drained by threads so a verbose producer can
 /// never stall on a full buffer; the captured stdout keeps only the
 /// first `max_stdout_bytes + 1` bytes and stderr only a bounded tail.
@@ -367,6 +372,10 @@ impl EvidenceSource for FixtureSource {
 pub struct ProcessSource {
     bin: std::ffi::OsString,
     config: std::ffi::OsString,
+    /// The declared producer store path (`--db`), forwarded on every
+    /// call so store resolution never depends on the child's working
+    /// directory.
+    db: std::ffi::OsString,
     /// Cap on captured stdout bytes, checked before any parse — the
     /// `export_json_bytes` bound applied per call.
     max_stdout_bytes: u64,
@@ -494,19 +503,21 @@ fn collect_drain(drain: Option<Drain>) -> Vec<u8> {
 }
 
 impl ProcessSource {
-    /// `bin` and `config` come from the registered [`SourceConfig`];
-    /// each call's deadline is the `timeout` the trait passes
-    /// (`source_call_timeout`, RM-2) and `max_stdout_bytes` the
-    /// `export_json_bytes` bound applied to each captured response
-    /// before it is parsed.
+    /// `bin`, `config` and `db` come from the registered
+    /// [`SourceConfig`]; each call's deadline is the `timeout` the
+    /// trait passes (`source_call_timeout`, RM-2) and
+    /// `max_stdout_bytes` the `export_json_bytes` bound applied to
+    /// each captured response before it is parsed.
     pub fn new(
         bin: impl Into<std::ffi::OsString>,
         config: impl Into<std::ffi::OsString>,
+        db: impl Into<std::ffi::OsString>,
         max_stdout_bytes: u64,
     ) -> Self {
         Self {
             bin: bin.into(),
             config: config.into(),
+            db: db.into(),
             max_stdout_bytes,
             temp_counter: 0,
         }
@@ -535,9 +546,32 @@ impl ProcessSource {
         watch: &[(&std::path::Path, u64, &'static str)],
         timeout: Duration,
     ) -> Result<CallOutput, SourceError> {
+        // The declared store must exist before the child is spawned:
+        // the producer auto-creates an empty store at a missing `--db`
+        // path (taisan#546), which a fresh home would then commit as a
+        // silent empty sync. Refusing here fails the call explicitly —
+        // a local precondition fault (class 4), never a source fault.
+        let db_path = std::path::Path::new(&self.db);
+        match db_path.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(SourceError::Local(format!(
+                    "declared store path is not a regular file: {}",
+                    db_path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(SourceError::Local(format!(
+                    "declared store path not found: {}: {e}",
+                    db_path.display()
+                )));
+            }
+        }
         let mut child = std::process::Command::new(&self.bin)
             .arg("--config")
             .arg(&self.config)
+            .arg("--db")
+            .arg(&self.db)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

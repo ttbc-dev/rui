@@ -238,6 +238,8 @@ fn source_add_persists_source_into_config() {
     let (dir, home) = initialized_home();
     let taisan_config = dir.path().join("taisan.toml");
     std::fs::write(&taisan_config, "kind = \"taisan\"\n").unwrap();
+    let store = dir.path().join("workloop.db");
+    std::fs::write(&store, "store\n").unwrap();
 
     let output = rui_home(
         &home,
@@ -251,6 +253,8 @@ fn source_add_persists_source_into_config() {
             "taisan",
             "--config",
             taisan_config.to_str().expect("UTF-8 path"),
+            "--db",
+            store.to_str().expect("UTF-8 path"),
         ],
     );
     assert_eq!(output.status.code(), Some(0));
@@ -278,6 +282,17 @@ fn source_add_persists_source_into_config() {
             .expect("canonical path is UTF-8"),
         "config path is stored canonicalized"
     );
+    assert_eq!(
+        source.db.as_deref(),
+        Some(
+            store
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .expect("canonical path is UTF-8")
+        ),
+        "store path is stored canonicalized"
+    );
 }
 
 #[test]
@@ -298,6 +313,8 @@ fn init_and_source_add_emit_the_output_envelope() {
             "--bin",
             "b",
             "--config",
+            taisan_config.to_str().expect("UTF-8 path"),
+            "--db",
             taisan_config.to_str().expect("UTF-8 path"),
         ],
     );
@@ -324,7 +341,7 @@ fn second_source_add_is_a_usage_error() {
     let first = rui_home(
         &home,
         &[
-            "source", "add", "taisan", "--id", "a", "--bin", "b", "--config", cfg,
+            "source", "add", "taisan", "--id", "a", "--bin", "b", "--config", cfg, "--db", cfg,
         ],
     );
     assert_eq!(first.status.code(), Some(0));
@@ -333,7 +350,7 @@ fn second_source_add_is_a_usage_error() {
     let second = rui_home(
         &home,
         &[
-            "source", "add", "taisan", "--id", "c", "--bin", "d", "--config", cfg,
+            "source", "add", "taisan", "--id", "c", "--bin", "d", "--config", cfg, "--db", cfg,
         ],
     );
     assert_eq!(second.status.code(), Some(2));
@@ -368,12 +385,30 @@ fn source_add_rejects_bad_input_as_usage_error() {
                 "b",
                 "--config",
                 missing.as_str(),
+                "--db",
+                cfg,
             ],
             "config file not found",
         ),
         (
             vec![
-                "source", "add", "bogus", "--id", "a", "--bin", "b", "--config", cfg,
+                "source",
+                "add",
+                "taisan",
+                "--id",
+                "a",
+                "--bin",
+                "b",
+                "--config",
+                cfg,
+                "--db",
+                missing.as_str(),
+            ],
+            "store file not found",
+        ),
+        (
+            vec![
+                "source", "add", "bogus", "--id", "a", "--bin", "b", "--config", cfg, "--db", cfg,
             ],
             "unknown source kind",
         ),
@@ -388,18 +423,44 @@ fn source_add_rejects_bad_input_as_usage_error() {
                 "b",
                 "--config",
                 dir.path().to_str().expect("UTF-8 path"),
+                "--db",
+                cfg,
             ],
             "--config is not a regular file",
         ),
         (
             vec![
-                "source", "add", "taisan", "--id", "", "--bin", "b", "--config", cfg,
+                "source",
+                "add",
+                "taisan",
+                "--id",
+                "a",
+                "--bin",
+                "b",
+                "--config",
+                cfg,
+                "--db",
+                dir.path().to_str().expect("UTF-8 path"),
+            ],
+            "--db is not a regular file",
+        ),
+        (
+            vec![
+                "source", "add", "taisan", "--id", "", "--bin", "b", "--config", cfg, "--db", cfg,
             ],
             "expected a non-empty value for `--id`",
         ),
         (
-            vec!["source", "add", "taisan", "--id", "a", "--config", cfg],
+            vec![
+                "source", "add", "taisan", "--id", "a", "--config", cfg, "--db", cfg,
+            ],
             "missing required flag(s) --bin",
+        ),
+        (
+            vec![
+                "source", "add", "taisan", "--id", "a", "--bin", "b", "--config", cfg,
+            ],
+            "missing required flag(s) --db",
         ),
         (vec!["source", "add", "taisan"], "missing required flag"),
         (vec!["init", "--id", "a"], "unexpected flag"),
@@ -431,6 +492,8 @@ fn source_add_on_uninitialized_home_reports_resolved_path() {
             "b",
             "--config",
             taisan_config.to_str().expect("UTF-8 path"),
+            "--db",
+            taisan_config.to_str().expect("UTF-8 path"),
         ],
     );
     assert_eq!(output.status.code(), Some(4));
@@ -460,6 +523,8 @@ fn source_add_on_malformed_home_fails_without_writes() {
             "b",
             "--config",
             taisan_config.to_str().expect("UTF-8 path"),
+            "--db",
+            taisan_config.to_str().expect("UTF-8 path"),
         ],
     );
     assert_eq!(output.status.code(), Some(4));
@@ -486,6 +551,8 @@ fn source_add_args(cfg: &Path) -> Vec<&str> {
         "--bin",
         "taisan",
         "--config",
+        cfg.to_str().expect("UTF-8 path"),
+        "--db",
         cfg.to_str().expect("UTF-8 path"),
     ]
 }
@@ -586,6 +653,10 @@ fn stray_command_flags_and_duplicates_are_usage_errors() {
             "unexpected flag(s) --config without a command",
         ),
         (
+            vec!["--db", "x"],
+            "unexpected flag(s) --db without a command",
+        ),
+        (
             vec!["init", "--home", flag, "--home", flag],
             "duplicate flag `--home`",
         ),
@@ -612,6 +683,8 @@ fn inaccessible_config_path_reports_access_error() {
     std::fs::create_dir_all(&locked).unwrap();
     let taisan_config = locked.join("taisan.toml");
     std::fs::write(&taisan_config, "kind = \"taisan\"\n").unwrap();
+    let store = dir.path().join("workloop.db");
+    std::fs::write(&store, "store\n").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
 
     let output = rui_home(
@@ -626,6 +699,8 @@ fn inaccessible_config_path_reports_access_error() {
             "b",
             "--config",
             taisan_config.to_str().expect("UTF-8 path"),
+            "--db",
+            store.to_str().expect("UTF-8 path"),
         ],
     );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -650,6 +725,8 @@ fn non_utf8_config_path_is_a_usage_error() {
     // APFS rejects non-UTF-8 names; where it can be created (Linux ext4),
     // the command must still reject it as non-UTF-8 after canonicalize.
     let _ = std::fs::write(&bad_file, "kind = \"taisan\"\n");
+    let store = dir.path().join("workloop.db");
+    std::fs::write(&store, "store\n").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_rui"))
         .args([
@@ -664,6 +741,8 @@ fn non_utf8_config_path_is_a_usage_error() {
             OsStr::new("b"),
             OsStr::new("--config"),
             bad_file.as_os_str(),
+            OsStr::new("--db"),
+            store.as_os_str(),
         ])
         .env_clear()
         .output()

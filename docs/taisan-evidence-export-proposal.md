@@ -21,9 +21,14 @@ The CLI is the first transport. Reuse the existing outer JSON result envelope an
 The following commands are proposed additions:
 
 ```sh
-taisan --config CONFIG evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
-taisan --config CONFIG evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
+taisan --config CONFIG --db DB evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
+taisan --config CONFIG --db DB evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
 ```
+
+`--config` and `--db` are existing global flags the consumer passes on
+every invocation; `DB` is the store path declared at consumer-side
+registration, so store resolution never depends on the caller's working
+directory.
 
 Both commands read recorded data only. They must not refresh host observations, invoke a worker, change a review judgment, advance execution, or contact a remote host to manufacture missing evidence. Artifact writes are confined to the caller-selected new output file. Export may use a bounded query snapshot cache, but must not mutate authoritative Work/Execution state.
 

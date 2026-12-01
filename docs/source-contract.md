@@ -23,13 +23,16 @@ change in the same commit (plan §5).
 rui consumes exactly two operations:
 
 ```sh
-taisan --config CONFIG evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
-taisan --config CONFIG evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
+taisan --config CONFIG --db DB evidence export [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100
+taisan --config CONFIG --db DB evidence artifact --id ARTIFACT_ID --sha256 DIGEST --output NEW_PATH
 ```
 
 Both are read-only. rui never writes to taisan, never reads taisan's
 internal store, and never substitutes `work-list`/`work-detail` for the
-export.
+export. `DB` is the store path declared at `source add` (canonicalized
+to an absolute path), so store resolution never depends on the caller's
+working directory; a declared path missing at call time fails the call
+explicitly — the producer's empty-store auto-create is never reached.
 
 Record identity is the tuple `(installation_id, store_epoch, source_id,
 revision)`. The current revision of a logical source ID is selected by
@@ -112,6 +115,7 @@ reproduces them.
 | Undeclared dangling endpoint (`DanglingEndpoint`), `NonNodeEndpoint`, `WrongKindEndpoint` | 2 `schema` — a malformed export, never auto-converted to a gap | RM-8 |
 | Same `(source_id, revision_seq)` with two revisions; same identity with two digests | 5 `conflict` | RM-7 |
 | Store/write/rename/commit failure inside the home | 4 `store` | RM-14, RM-15 |
+| Declared store path missing or not a regular file at call time, or a registration carrying no store path (predates `--db`) | 4 `store` — a local precondition fault detected before spawn, distinct from a store failure inside the home | RM-24 |
 | Incompatible lock held | 4 `busy` | RM-1 |
 
 An undeclared reference miss is never auto-converted into a gap (plan §7).

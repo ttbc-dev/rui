@@ -41,26 +41,31 @@ a partially provisioned home. Home resolution order is `--home`, then
 
 ## 2. Register the evidence source
 
-Only `--config` is checked at registration time — it must name an
-existing regular file. `--bin` is recorded verbatim and resolved when
-the source is spawned, so a missing binary fails at `sync` as a source
-error, not here. Create the stub and config in the same shell since the
-next command reuses `$DEMO`:
+`--config` and `--db` are checked at registration time — each must
+name an existing regular file. `--config` is the taisan installation
+config; `--db` is the producer store the source reads (taisan's
+`--db`, default `workloop.db`). Both are canonicalized to absolute
+paths, so later source calls never depend on the caller's working
+directory. `--bin` is recorded verbatim and resolved when the source
+is spawned, so a missing binary fails at `sync` as a source error,
+not here. Create the stub, config and store in the same shell since
+the next command reuses `$DEMO`:
 
 ```sh
 DEMO=/tmp/rui-demo-taisan && mkdir -p "$DEMO"
 printf '#!/bin/sh\necho "not-json"\n' > "$DEMO/taisan" && chmod +x "$DEMO/taisan"
 : > "$DEMO/taisan.toml"
-rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --home /tmp/rui-demo
+: > "$DEMO/workloop.db"
+rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --db "$DEMO/workloop.db" --home /tmp/rui-demo
 ```
 
 ```json
 {"schema_version":"rui-output/1","query":{"command":"source add","home":"/tmp/rui-demo","id":"taisan-local","kind":"taisan"},"source":"taisan-local","last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":261}
 ```
 
-A missing or non-regular `--config` is a usage error (exit 2); `--bin`
-is not checked at registration. Exactly one source is registered per
-home. `source add` writes `config.toml`
+A missing or non-regular `--config` or `--db` is a usage error
+(exit 2); `--bin` is not checked at registration. Exactly one source
+is registered per home. `source add` writes `config.toml`
 only — it never invokes the source.
 
 ## 3. Sync
@@ -70,10 +75,14 @@ rui sync --source taisan-local --home /tmp/rui-demo
 ```
 
 `sync` spawns the registered executable via argv — never through a
-shell — as `taisan --config CONFIG evidence export
+shell — as `taisan --config CONFIG --db DB evidence export
 [--after CHECKPOINT | --cursor PAGE_CURSOR] --limit 100` and `taisan
---config CONFIG evidence artifact --id ID --sha256 DIGEST --output
-PATH`. Stored checkpoints and cursors are forwarded verbatim. On
+--config CONFIG --db DB evidence artifact --id ID --sha256 DIGEST
+--output PATH`. `DB` is the store path declared at registration, so
+`sync` reads the installation's real store no matter where it is
+invoked from — and if that path is missing at sync time the run fails
+explicitly (exit 4) instead of letting the producer create and sync an
+empty store. Stored checkpoints and cursors are forwarded verbatim. On
 success it prints one sync-report JSON document and commits one atomic
 graph transaction (see `docs/architecture.md`).
 
@@ -150,7 +159,7 @@ rui status --source taisan-local --home /tmp/rui-demo
 ```
 
 ```json
-{"schema_version":"rui-output/1","query":{"command":"status","home":"/tmp/rui-demo"},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"answered"},"bundles":[{"checkpoint":null,"committed_at":null,"home":"/tmp/rui-demo","installation_id":null,"snapshot_seq":null,"source":{"bin":"/tmp/rui-demo-taisan/taisan","config":"/tmp/rui-demo-taisan/taisan.toml","id":"taisan-local","kind":"taisan"},"store_epoch":null,"synced":false}],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":8}
+{"schema_version":"rui-output/1","query":{"command":"status","home":"/tmp/rui-demo"},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"answered"},"bundles":[{"checkpoint":null,"committed_at":null,"home":"/tmp/rui-demo","installation_id":null,"snapshot_seq":null,"source":{"bin":"/tmp/rui-demo-taisan/taisan","config":"/tmp/rui-demo-taisan/taisan.toml","db":"/tmp/rui-demo-taisan/workloop.db","id":"taisan-local","kind":"taisan"},"store_epoch":null,"synced":false}],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":8}
 ```
 
 On a home that has synced, `status` reports the committed checkpoint,
