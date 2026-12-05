@@ -1,11 +1,18 @@
 # rui usage — a reproducible walkthrough on a new home
 
 This document walks every implemented command on a clean home. Every
-command exists in `rui --help`; every shown output was emitted verbatim
-by the current binary. A successful `sync` requires a real taisan CLI
-implementing the proposal API — live interop is separately gated (see
-`docs/source-contract.md` and issue #26), so the walkthrough shows the
-verbatim commands and the classified failure a stub produces.
+command exists in `rui --help`; every shown output was emitted by the
+current binary — short envelopes verbatim, long ones excerpted with `…`
+marking the elisions.
+
+The walkthrough runs a real, successful `sync` end to end. The source is
+`tests/fake_taisan.py` — a tape-replay double of the proposed taisan
+evidence CLI — serving the committed synthetic fixture corpus. No real
+installation is read or written. Live interop with a real taisan CLI is
+separately gated (see `docs/source-contract.md` and
+`docs/taisan-live-interop-acceptance.md`, issue #26), and a producer
+that does not speak `rui-evidence/1` fails as a classified error —
+section 8 shows one.
 
 ```sh
 rui --help
@@ -24,14 +31,41 @@ Commands:
   status                   Show the committed index state and coverage
 ```
 
-## 1. Create a home
+## 1. Stage a synthetic evidence tape
+
+The fake CLI replays one directory of recorded request/response
+documents, selected by `RUI_FAKE_TAISAN_TAPE`. It only serves documents
+named `export-*.json` and `artifact-<id>.json`/`artifact-<id>.bin`, so
+the delta fixture is copied under an `export-` name. Build the tape from
+the committed fixtures (`tests/fixtures/taisan-evidence-v1/`): the
+populated two-page export, the delta document that resumes after its
+checkpoint, and the one artifact the export references. The double needs
+Python 3; the config and store files only have to exist — the double
+ignores both.
 
 ```sh
-rui init --home /tmp/rui-demo
+DEMO=/tmp/rui-demo && mkdir -p "$DEMO/tape"
+cp tests/fixtures/taisan-evidence-v1/populated/export-page-*.json "$DEMO/tape/"
+cp tests/fixtures/taisan-evidence-v1/retry/delta-after-checkpoint.json \
+   "$DEMO/tape/export-page-03.json"
+cp tests/fixtures/taisan-evidence-v1/artifacts/fetch-observations.json \
+   "$DEMO/tape/artifact-observations.json"
+cp tests/fixtures/taisan-evidence-v1/artifacts/observations.json \
+   "$DEMO/tape/artifact-observations.bin"
+cp tests/fake_taisan.py "$DEMO/fake_taisan.py" && chmod +x "$DEMO/fake_taisan.py"
+printf '[source]\n' > "$DEMO/source.toml"
+: > "$DEMO/workloop.db"
+export RUI_FAKE_TAISAN_TAPE="$DEMO/tape"
+```
+
+## 2. Create a home
+
+```sh
+rui init --home "$DEMO/home"
 ```
 
 ```json
-{"schema_version":"rui-output/1","query":{"command":"init","home":"/tmp/rui-demo"},"source":null,"last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":320}
+{"schema_version":"rui-output/1","query":{"command":"init","home":"/tmp/rui-demo/home"},"source":null,"last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":54}
 ```
 
 `init` creates `config.toml`, `graph/`, `objects/sha256/`, `receipts/`,
@@ -39,39 +73,31 @@ rui init --home /tmp/rui-demo
 a partially provisioned home. Home resolution order is `--home`, then
 `$RUI_HOME`, then `rui/` under the XDG data directory.
 
-## 2. Register the evidence source
-
-`--config` and `--db` are checked at registration time — each must
-name an existing regular file. `--config` is the taisan installation
-config; `--db` is the producer store the source reads (taisan's
-`--db`, default `workloop.db`). Both are canonicalized to absolute
-paths, so later source calls never depend on the caller's working
-directory. `--bin` is recorded verbatim and resolved when the source
-is spawned, so a missing binary fails at `sync` as a source error,
-not here. Create the stub, config and store in the same shell since
-the next command reuses `$DEMO`:
+## 3. Register the evidence source
 
 ```sh
-DEMO=/tmp/rui-demo-taisan && mkdir -p "$DEMO"
-printf '#!/bin/sh\necho "not-json"\n' > "$DEMO/taisan" && chmod +x "$DEMO/taisan"
-: > "$DEMO/taisan.toml"
-: > "$DEMO/workloop.db"
-rui source add taisan --id taisan-local --bin "$DEMO/taisan" --config "$DEMO/taisan.toml" --db "$DEMO/workloop.db" --home /tmp/rui-demo
+rui source add taisan --id demo --bin "$DEMO/fake_taisan.py" \
+   --config "$DEMO/source.toml" --db "$DEMO/workloop.db" --home "$DEMO/home"
 ```
 
 ```json
-{"schema_version":"rui-output/1","query":{"command":"source add","home":"/tmp/rui-demo","id":"taisan-local","kind":"taisan"},"source":"taisan-local","last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":261}
+{"schema_version":"rui-output/1","query":{"command":"source add","home":"/tmp/rui-demo/home","id":"demo","kind":"taisan"},"source":"demo","last_sync":null,"coverage":{},"warnings":[],"answer":{"status":"answered"},"bundles":[],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":20}
 ```
 
-A missing or non-regular `--config` or `--db` is a usage error
-(exit 2); `--bin` is not checked at registration. Exactly one source
-is registered per home. `source add` writes `config.toml`
-only — it never invokes the source.
+`--config` and `--db` are checked at registration time — each must name
+an existing regular file. `--config` is the taisan installation config;
+`--db` is the producer store the source reads (taisan's `--db`, default
+`workloop.db`). Both are canonicalized to absolute paths, so later
+source calls never depend on the caller's working directory. `--bin` is
+recorded verbatim and resolved when the source is spawned, so a missing
+binary fails at `sync` as a source error, not here. Exactly one source
+registers per home, and `source add` writes `config.toml` only — it
+never invokes the source.
 
-## 3. Sync
+## 4. Sync
 
 ```sh
-rui sync --source taisan-local --home /tmp/rui-demo
+rui sync --source demo --home "$DEMO/home"
 ```
 
 `sync` spawns the registered executable via argv — never through a
@@ -84,20 +110,126 @@ invoked from — and if that path is missing at sync time the run fails
 explicitly (exit 4) instead of letting the producer create and sync an
 empty store. Stored checkpoints and cursors are forwarded verbatim. On
 success it prints one sync-report JSON document and commits one atomic
-graph transaction (see `docs/architecture.md`).
+graph transaction (see `docs/architecture.md`):
+
+```json
+{"schema_version":"rui-output/1",…,"answer":{"status":"answered"},"bundles":[{"artifacts":1,"checkpoint":"checkpoint-populated","edges":22,"installation_id":"install-fixture","nodes":15,"pages":2,"records":45,"snapshot_seq":40,"store_epoch":"epoch-fixture","unchanged":false,…}],…}
+```
+
+Two pages, 45 wire records normalized to 15 nodes and 22 edges, one
+digest-verified artifact, committed under `checkpoint-populated`. The
+report's `coverage` list carries five rows: the populated tape's four
+declared gaps — a purged history boundary, a finding body the source
+never retained, a finding revision the source reported but never
+emitted, and an unavailable artifact — plus a descriptor-derived row
+for that unavailable artifact (one row per declared gap, one per
+descriptor).
 
 The export contract originated as a proposal
-(`docs/taisan-evidence-export-proposal.md`) and is now implemented by
-a compatible producer: an isolated, fully synthetic live run through
-the real CLI is recorded in
-`docs/taisan-live-interop-acceptance.md` (issue #26). That is separate
-manual evidence from the automated fixture suites below, and not a
-guarantee about any particular installed producer. Whether
-the taisan CLI on a given machine speaks `rui-evidence/1` remains a
-per-installation question. When it does not, `sync` fails as a
-*classified* error, never a crash
-and never a fabricated success. Pointing it at the step-2 stub — a
-script that exits 0 while writing undecodable output — yields:
+(`docs/taisan-evidence-export-proposal.md`) and is implemented by a
+compatible producer: an isolated, fully synthetic live run through the
+real CLI is recorded in `docs/taisan-live-interop-acceptance.md` (issue
+#26). That is separate manual evidence from the automated fixture
+suites, and not a guarantee about any particular installed producer —
+whether the taisan CLI on a given machine speaks `rui-evidence/1`
+remains a per-installation question.
+
+## 5. Inspect the committed index
+
+```sh
+rui status --source demo --home "$DEMO/home"
+```
+
+```json
+{"schema_version":"rui-output/1",…,"last_sync":"checkpoint-populated","coverage":{"rows":[…]},…,"answer":{"status":"answered"},"bundles":[{"checkpoint":"checkpoint-populated","committed_at":…,"home":"/tmp/rui-demo/home","installation_id":"install-fixture","snapshot_seq":40,"source":{"bin":"/tmp/rui-demo/fake_taisan.py","config":"/private/tmp/rui-demo/source.toml","db":"/private/tmp/rui-demo/workloop.db","id":"demo","kind":"taisan"},"store_epoch":"epoch-fixture","synced":true}],…}
+```
+
+`status` reports the committed checkpoint, `installation_id`,
+`store_epoch`, `snapshot_seq`, commit time and the committed coverage
+rows — read-only, under the shared lock. On a never-synced home it
+answers `synced: false` with empty coverage and `last_sync: null`.
+
+## 6. Search the committed index
+
+`history`, `recall`, `explain` and `status` answer strictly from the
+last committed index, under the shared home lock, in read-only mode.
+They never touch the source.
+
+```sh
+rui history --source demo --finding rule-ledger-dup --home "$DEMO/home"
+```
+
+```json
+{…,"answer":{"status":"incomplete"},"bundles":[{"attempt":{…"attempt_id":"repair-b","status":"Passed",…},"binding_edge":{"kind":"Addresses",…},"verifications":[{"binding":"bound",…"check_id":"check-b","status":"Passed",…}]}],"missing_conditions":["retained history starts at change_seq 3; earlier attempts may exist"],…}
+```
+
+`history` answers the repair attempts recorded for a finding — bound and
+declared-unbound verifications, ordered by attempt sequence — strictly
+from the committed index. Here the answer is `incomplete` rather than
+`answered`: the purged history boundary means earlier attempts may exist,
+and the answer says so instead of claiming completeness.
+
+```sh
+rui recall --source demo --category ledger --home "$DEMO/home"
+```
+
+`recall` requires exactly one of `--invariant ID` or `--category
+CATEGORY` — supplying both or neither is a usage error (exit 2).
+`--category ledger` matches the finding's declared category and returns
+the same attempt/verification evidence (status `incomplete`, one bundle,
+`match: "category"`). `model_interpretation` records never ground a
+match, `human_inference` matches are rendered as inference, and findings
+without a declared category can never be excluded. Note the subtlety
+this tape demonstrates: the `VIOLATES` edge into `inv-1` binds the
+finding's superseded revision, so `--invariant inv-1` abstains — edges
+bind exact endpoint revisions, never a corrected head.
+
+```sh
+rui explain --source demo --record repair-b --home "$DEMO/home"
+```
+
+`explain` expands one record into its typed view — assertion and
+revision for node records, the ledger role for folded and binding
+records — resolvable artifact locators (distinguishing resolvable,
+absent, tampered and unresolvable citations), and its currently-asserted
+incident edges. `repair-b` answers `answered` with its `observations`
+artifact citation resolved and its incident edges — `HasRemediation`
+from its run, `Addresses` onto the finding, `Validates` from the check.
+
+`--limit N` (history, recall) bounds answer bundles to 1–20, default 5;
+truncated answers set `truncated: true` and report `dropped_bundles`.
+
+## 7. Sync again — the committed checkpoint resumes the export
+
+```sh
+rui sync --source demo --home "$DEMO/home"
+rui history --source demo --finding rule-ledger-dup --home "$DEMO/home"
+```
+
+The stored `checkpoint-populated` is forwarded as `--after`, and the
+tape's delta document commits as the next transaction:
+`"records":1, "edges":1, "checkpoint":"checkpoint-delta"`. `history` now
+returns two bundles — the newly addressing `repair-c` (running,
+unconverged) next to `repair-b`. Re-syncs are idempotent: an already
+synced range produces no duplicates.
+
+The tape is finite — once its recorded exports are consumed, another
+`sync` gets no matching document and fails as a source error (exit 3).
+Recreate the home to replay.
+
+## 8. When the source does not speak the contract
+
+A producer whose output fails decode or wire validation fails `sync` as
+a *classified* error — never a crash, never a fabricated success. Point
+the home at a stub that exits 0 while writing undecodable output:
+
+```sh
+printf '#!/bin/sh\necho "not-json"\n' > "$DEMO/not-taisan" && chmod +x "$DEMO/not-taisan"
+rui init --home "$DEMO/home2"
+rui source add taisan --id demo2 --bin "$DEMO/not-taisan" \
+   --config "$DEMO/source.toml" --db "$DEMO/workloop.db" --home "$DEMO/home2"
+rui sync --source demo2 --home "$DEMO/home2"
+```
 
 ```text
 error: source response failed wire validation: InvalidJson
@@ -109,62 +241,6 @@ Failure modes are distinguishable: contract and bound violations are
 exit 2, an unreachable or hanging source is exit 3, a local store fault
 or busy lock is exit 4, and an identity/epoch/digest conflict is exit 5
 (see the exit table below).
-
-A successful `sync` needs an installed taisan CLI implementing
-`rui-evidence/1`. The automated tests exercise that path through the
-source-process boundary in `tests/sync_status.rs` and
-`tests/source_process.rs` against fixture-serving fakes; the isolated
-live acceptance in `docs/taisan-live-interop-acceptance.md` is separate
-manual evidence. Neither proves that an arbitrary installed binary is
-compatible.
-
-## 4. Search the committed index
-
-`history`, `recall`, `explain` and `status` answer strictly from the
-last committed index, under the shared home lock, in read-only mode.
-They never touch the source.
-
-```sh
-rui history --source taisan-local --finding finding-a --home /tmp/rui-demo
-```
-
-```json
-{"schema_version":"rui-output/1","query":{"command":"history","finding":"finding-a","home":"/tmp/rui-demo","limit":5},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"unanswerable"},"bundles":[],"missing_conditions":["no sync has committed to this home"],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":0}
-```
-
-```sh
-rui recall --source taisan-local --category crash --home /tmp/rui-demo
-```
-
-```json
-{"schema_version":"rui-output/1","query":{"category":"crash","command":"recall","home":"/tmp/rui-demo","limit":5},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"unanswerable"},"bundles":[],"missing_conditions":["no sync has committed to this home"],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":0}
-```
-
-`recall` requires exactly one of `--invariant ID` or `--category
-CATEGORY` — supplying both or neither is a usage error (exit 2).
-
-```sh
-rui explain --source taisan-local --record finding-a --home /tmp/rui-demo
-```
-
-```json
-{"schema_version":"rui-output/1","query":{"command":"explain","home":"/tmp/rui-demo","record":"finding-a"},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"unanswerable"},"bundles":[],"missing_conditions":["no sync has committed to this home"],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":0}
-```
-
-`--limit N` (history, recall) bounds answer bundles to 1–20, default 5;
-truncated answers set `truncated: true` and report `dropped_bundles`.
-
-```sh
-rui status --source taisan-local --home /tmp/rui-demo
-```
-
-```json
-{"schema_version":"rui-output/1","query":{"command":"status","home":"/tmp/rui-demo"},"source":"taisan-local","last_sync":null,"coverage":{"rows":[]},"warnings":[],"answer":{"status":"answered"},"bundles":[{"checkpoint":null,"committed_at":null,"home":"/tmp/rui-demo","installation_id":null,"snapshot_seq":null,"source":{"bin":"/tmp/rui-demo-taisan/taisan","config":"/tmp/rui-demo-taisan/taisan.toml","db":"/tmp/rui-demo-taisan/workloop.db","id":"taisan-local","kind":"taisan"},"store_epoch":null,"synced":false}],"missing_conditions":[],"truncated":false,"dropped_bundles":0,"rows_inspected":0,"latency":8}
-```
-
-On a home that has synced, `status` reports the committed checkpoint,
-`installation_id`, `store_epoch`, `snapshot_seq`, commit time and the
-committed coverage rows.
 
 ## The converge pattern
 
