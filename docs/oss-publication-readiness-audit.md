@@ -93,8 +93,8 @@ identifiers and model names.
 | B14 | `repository: shimpeiws/rui` echoes | all 122 retained Actions logs (pre-transfer repo name) | No — logs are immutable; expire by retention or delete runs |
 
 `shimpeiws` itself is the owner's public GitHub handle and appears in
-commit authorship (`shin <shimpeiws@gmail.com>`) regardless of any of
-the above; that is normal for OSS authorship. `taisan` is public at
+commit authorship metadata regardless of any of the above; that is
+normal for OSS authorship. `taisan` is public at
 `ttbc-dev/taisan`, so `shimpeiws/taisan` references resolve to a public
 repository. `coding-worker` resolves to a **private** repository
 (`shimpeiws/coding-worker`); its name appears only in prose/markers,
