@@ -5,6 +5,22 @@ become public. This is an audit, not a publication action — no
 visibility change, history rewrite, or production deployment is
 authorized or performed.
 
+Private systems referenced below are named by role, not by identifier:
+current publication-facing documents must not depend on or reference
+private repositories (see `AGENTS.md`; the same role-name convention is
+used in taisan's source-workflow audit). The literal identifiers this
+record generalizes remain in the accepted historical surfaces — git
+history, tracker metadata and Actions logs — where the owner has
+accepted their exposure (see [Owner decision](#owner-decision-recorded)).
+
+| Role name used here | What it is |
+| --- | --- |
+| **the worker system** | the owner's private autonomous worker repository and its commit bot account; produced most implementation commits and the worker trailers in history |
+| **the orchestration system** | the owner's private issue-selection and pipeline tooling; drove issue plans, proposals and converge rounds, and left HTML-comment markers across the tracker |
+| **the review system** | the owner's automated code-review automation and its review bot account; left verdict markers on PR review comments |
+| **the messaging system** | an internal messaging-integration component; one setup-command name leaked into an old doc revision and two PR bodies |
+| **internal host/tooling names** | the owner's agent-hosting utilities and related skill/tool names, included in scan patterns |
+
 ## Audited revision
 
 | Component | Value |
@@ -20,15 +36,17 @@ authorized or performed.
 
 - **Tree and history, content level.** Every unique blob reachable from
   every ref (including `refs/pull/*` heads, fetched explicitly) was
-  scanned for: personal paths (`/Users/*`, `/home/*`, `.herdr`,
-  `src-jj`), private-system names (`shimpeiws`, `coding-worker`,
-  `hermes`, `herdr`, `devflow`, `Worker-*`, `poteto`, `pstack`),
-  credential shapes (`-----BEGIN * PRIVATE KEY`, `ghp_`, `github_pat_`,
-  `gho_`, `sk-`, `AKIA`, JWT), email addresses, URLs, IP literals, and
-  SSH/git remotes. All commit messages and author/committer identities
-  were scanned the same way. File inventories across all history were
-  enumerated (`git log --name-only`) to catch deleted-but-retained
-  artifacts.
+  scanned for: personal paths (`/Users/*`, `/home/*`, and per-user
+  tool/check-out directory names), private-system names (every system
+  in the legend above, its bot accounts, and internal skill/tool
+  names), the owner's public handle `shimpeiws` (to locate
+  pre-transfer coordinates and repository echoes), worker run/job
+  trailer keys, credential shapes (`-----BEGIN * PRIVATE KEY`, `ghp_`,
+  `github_pat_`, `gho_`, `sk-`, `AKIA`, JWT), email addresses, URLs, IP
+  literals, and SSH/git remotes. All commit messages and
+  author/committer identities were scanned the same way. File
+  inventories across all history were enumerated
+  (`git log --name-only`) to catch deleted-but-retained artifacts.
 - **Secret scan.** `gitleaks 8.30.1` in `dir` mode on the working tree
   and in `git` mode across the default history (122 non-merge commits —
   merge commits introduce no new blobs) plus the two commits reachable
@@ -67,28 +85,28 @@ committed anywhere — fixtures and trial logs carry only invented
 identifiers (`install-fixture`, `epoch-fixture`, `finding-a`,
 `work-ledger-check`, …).
 
-### B. Private-system references — pervasive at history and tracker level (owner decision)
+### B. Private-system references — pervasive at history and tracker level (owner decision recorded)
 
-The repository was built by the owner's private automation
-(`coding-worker`/`devflow`/`shadow-review`), and that provenance is
-recorded in places that publication would expose. None of it is a
-credential; the exposure is internal tooling names, run/episode
-identifiers and model names.
+The repository was built by the owner's private automation (the
+worker, orchestration and review systems in the legend above), and
+that provenance is recorded in places that publication would expose.
+None of it is a credential; the exposure is internal tooling names,
+run/episode identifiers and model names.
 
 | # | Class | Where | Removable by ordinary edit? |
 | --- | --- | --- | --- |
-| B1 | `Produced-By: coding-worker devflow converge` trailer | 12 commit messages | No — history |
-| B2 | `Converge-PR: shimpeiws/rui#N`, `Converge-Round: N` trailers | several commit messages | No — history |
-| B3 | `Worker-Run`, `Worker-Job` (`devflow-shimpeiws+rui-issue-27`), `Worker-Adapter: dsh`, `Worker-Model: opencode-go/deepseek-v4.1-flash`, `Patch-Sha256` trailers | 1 commit message | No — history |
-| B4 | Author/committer `coding-worker-fresh-coder[bot]` | 13 commits | No — history |
+| B1 | `Produced-By:` trailers naming the worker and orchestration systems | 12 commit messages | No — history |
+| B2 | `Converge-PR:` trailers naming the pre-transfer repository coordinate; `Converge-Round:` counters | several commit messages | No — history |
+| B3 | `Worker-Run`, `Worker-Job`, `Worker-Adapter`, `Worker-Model`, `Patch-Sha256` trailers carrying a run ID in the orchestration system's scheme plus adapter and model identifiers | 1 commit message | No — history |
+| B4 | The worker system's commit bot as author/committer | 13 commits | No — history |
 | B5 | Merge subjects `Merge pull request #N from shimpeiws/issue-*` | 14 merge commits | No — history |
 | B6 | `shimpeiws/taisan@2fb5c9b` producer coordinate | 1 commit message | No — history (but resolves: taisan is now public at `ttbc-dev/taisan`) |
-| B7 | `hermes-setup` named in an old revision of `docs/shadow-retrieval-logging.md` | historical blobs only; scrubbed at HEAD by `d77b063` | No — history |
-| B8 | `<!-- devflow:plan=... item=... -->` markers | 19 issue bodies (#9–#27) | Yes — issue body edit |
-| B9 | `<!-- devflow-converge {...} -->` / `<!-- devflow-propose {...} -->` markers, `check:coding-worker-review-quality@<hash>` names | issue comments on #2–#7, #26, #29; PR comments on #38–#41, #50, #52, #53, #65 | Yes — comment edit/delete |
-| B10 | `<!-- shadow-review {...} -->` JSON markers | ~250 inline review comments across ~23 PRs, posted by `coding-worker-shadow-review[bot]` | Yes — comment edit/delete (mass) |
-| B11 | "coding-worker lane" prose + `shimpeiws/rui` URL + internal cross-ref `(#590)` | issue #54 body | Yes — issue body edit |
-| B12 | `hermes-setup`, `MODEL: opencode-go/deepseek-v4.1-flash`, run/job IDs | PR #52 body, PR #53 body | Yes — PR body edit |
+| B7 | A messaging-system component name in an old revision of `docs/shadow-retrieval-logging.md` | historical blobs only; scrubbed at HEAD by `d77b063` | No — history |
+| B8 | Orchestration-system plan markers embedded as HTML comments | 19 issue bodies (#9–#27) | Yes — issue body edit |
+| B9 | Orchestration-system converge/propose markers as HTML comments; a CI check name carrying the worker system's review-quality label | issue comments on #2–#7, #26, #29; PR comments on #38–#41, #50, #52, #53, #65 | Yes — comment edit/delete |
+| B10 | Review-system verdict markers as HTML comments carrying JSON | ~250 inline review comments across ~23 PRs, posted by the review system's bot account | Yes — comment edit/delete (mass) |
+| B11 | "worker lane" prose + `shimpeiws/rui` URL + internal cross-ref `(#590)` | issue #54 body | Yes — issue body edit |
+| B12 | A messaging-system command name, the worker's recorded model identifier, run/job IDs | PR #52 body, PR #53 body | Yes — PR body edit |
 | B13 | `shimpeiws/rui` PR URLs | PR #55 body, assorted comments (~40 occurrences) | Yes — comment/body edits (also harmless: redirects to `ttbc-dev/rui` post-transfer) |
 | B14 | `repository: shimpeiws/rui` echoes | all 122 retained Actions logs (pre-transfer repo name) | No — logs are immutable; expire by retention or delete runs |
 
@@ -96,9 +114,36 @@ identifiers and model names.
 commit authorship metadata regardless of any of the above; that is
 normal for OSS authorship. `taisan` is public at
 `ttbc-dev/taisan`, so `shimpeiws/taisan` references resolve to a public
-repository. `coding-worker` resolves to a **private** repository
-(`shimpeiws/coding-worker`); its name appears only in prose/markers,
-never as a working URL.
+repository. The worker system resolves to a **private** repository
+(the owner's private automation repo); its name appears only in
+prose/markers, never as a working URL.
+
+### Owner decision (recorded)
+
+The owner has **accepted publication of the historical
+development-process traces** enumerated in B1–B14 (owner decision
+recorded 2026-12-06; resolves escalation items 1–3 and 5 below). The
+accepted categories, verbatim:
+
+- past commit messages/authors
+- automation bot names/authors
+- auto-generated metadata in old Issues/PRs/reviews
+- internal system names
+- run IDs
+- model names in HISTORY
+
+Boundaries of that acceptance:
+
+- No history rewrite, mass deletion of old comments, or repository
+  recreation is authorized or performed.
+- The acceptance covers historical process traces only — not
+  credentials, secrets, or private production data (§A found none in
+  any case).
+- The standing policy is unchanged: current publication-facing
+  documents must not depend on or reference private repositories. This
+  record therefore names systems by role; the literal identifiers
+  remain discoverable in the accepted historical surfaces, which is
+  what keeps the audit re-checkable without repeating them here.
 
 ### C. Dependency advisories — real findings, upstream-bound
 
@@ -183,42 +228,43 @@ handle `@shimpeiws` as the contact).
 
 ## Verdict
 
-**NO-GO for an immediate visibility flip; conditional GO after owner
-decisions.** No credentials, personal data or production evidence exist
-anywhere in the published surface — the content itself is safe to
-release. But the acceptance criterion on private repository references
-is not met as-is: private-automation references (`coding-worker`,
-`devflow`, `shadow-review`, `hermes-setup`, worker model names, run and
-episode IDs) saturate commit messages/authorship and several hundred
-issue/PR comments, and removing them is not possible through ordinary
-in-tree edits.
+**Conditional GO — one owner decision outstanding.** No credentials,
+personal data or production evidence exist anywhere in the published
+surface — the content itself is safe to release. The private-automation
+references that saturate commit messages/authorship and several hundred
+issue/PR comments cannot be removed through ordinary in-tree edits, and
+the owner has accepted them as historical process traces (§B, Owner
+decision). The acceptance criterion on private repository references is
+met for publication-facing text: the current tree carries no private
+repository or internal-system names — verified by a sweep of the tree
+at this revision; the literal names remain only in the accepted
+historical surfaces.
 
-### Escalation — owner decisions required before publication
+### Escalation — disposition of owner decisions
 
 1. **Commit-message/authorship provenance (B1–B6).** Immutable without
-   history rewrite. Options: accept as-is (recommended — it documents
-   how the code was produced and leaks nothing sensitive) or rewrite
-   history before flipping visibility. This audit does not authorize a
-   rewrite.
+   history rewrite. **Accepted as-is by the owner** — it documents how
+   the code was produced and leaks nothing sensitive. No history
+   rewrite was performed.
 2. **Tracker automation metadata (B8–B13).** ~300 editable bodies and
-   comments carry `devflow`/`shadow-review`/`coding-worker` markers.
-   Options: accept, or mass-redact — noting that redaction destroys the
-   automation's own records and cannot remove the bot identities
-   (`coding-worker-fresh-coder[bot]`, `coding-worker-shadow-review[bot]`)
-   from authorship anyway.
+   comments carry orchestration/review/worker-system markers.
+   **Accepted as-is** — no mass redaction; redaction would destroy the
+   automation's own records and could not remove the worker and review
+   bot identities from authorship anyway.
 3. **Actions log name echoes (B14).** Immutable; expires on retention
-   or by deleting runs. Recommend accept.
+   or by deleting runs. **Accepted as-is.**
 4. **heapless advisories (C).** Bump the pinned `relate` revision once
    upstream moves `rstar`/`heapless` forward, or record acceptance of
-   the documented, unproven-reachability risk.
-5. **Historical debris (E).** Accept retained `fb60136`/Japanese
-   project-plan blobs, or include in any history rewrite chosen in (1).
+   the documented, unproven-reachability risk. **Outstanding — owner
+   decision still required before publication.**
+5. **Historical debris (E).** Retained `fb60136`/Japanese
+   project-plan blobs. **Accepted as-is.**
 
-If the owner accepts items 1–3 and 5 as-is (they disclose process, not
-secrets), and records a decision on 4, this repository is **GO** for
-public release: the tree, fixtures, licenses and scan surface are
-clean, and any subsequent release change re-triggers this audit per
-issue #67's recheck clause.
+With items 1–3 and 5 accepted as-is (they disclose process, not
+secrets), this repository is **GO** for public release once the owner
+records a disposition on item 4: the tree, fixtures, licenses and scan
+surface are clean, and any subsequent release change re-triggers this
+audit per issue #67's recheck clause.
 
 ## Boundaries
 
