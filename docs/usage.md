@@ -118,10 +118,12 @@ graph transaction (see `docs/architecture.md`):
 
 Two pages, 45 wire records normalized to 15 nodes and 22 edges, one
 digest-verified artifact, committed under `checkpoint-populated`. The
-report's `coverage` list carries the populated tape's five declared
-gaps: a purged history boundary, a finding body the source never
-retained, a finding revision the source reported but never emitted, and
-an unavailable artifact (one row per declared gap, one per descriptor).
+report's `coverage` list carries five rows: the populated tape's four
+declared gaps — a purged history boundary, a finding body the source
+never retained, a finding revision the source reported but never
+emitted, and an unavailable artifact — plus a descriptor-derived row
+for that unavailable artifact (one row per declared gap, one per
+descriptor).
 
 The export contract originated as a proposal
 (`docs/taisan-evidence-export-proposal.md`) and is implemented by a

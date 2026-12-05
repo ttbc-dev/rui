@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#1a1a1a">
   <title>rui architecture: sync pipeline, store boundaries, read path</title>
-  <desc>Data flow grounded in src/: a taisan CLI answers evidence export/artifact calls; src/source.rs spawns it via argv; src/protocol.rs + src/protocol/validate.rs validate wire envelopes; src/sync.rs drives phases P0–P6; staging/src objects/src graph.rs persist under RUI_HOME; src/query.rs answers from the committed Relate store; src/output.rs emits one rui-output/1 JSON document.</desc>
+  <desc>Data flow grounded in src/: a taisan CLI answers evidence export/artifact calls; src/source.rs spawns it via argv; src/protocol.rs + src/protocol/validate.rs validate wire envelopes; src/sync.rs drives phases P0–P6; staging/, objects/sha256/, and the src/graph.rs Relate store persist under RUI_HOME; src/query.rs answers from the committed Relate store; src/output.rs emits one rui-output/1 JSON document.</desc>
 
   <defs>
     <marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
@@ -79,7 +79,7 @@
   <!-- query path -->
   <rect class="box mod" x="400" y="470" width="250" height="80"/>
   <text class="lbl" x="415" y="492">query — src/query.rs</text>
-  <text class="sub" x="415" y="510">history · recall · explain · status</text>
+  <text class="sub" x="415" y="510">history · recall · explain</text>
   <text class="sub" x="415" y="525">read-only, shared lock, committed</text>
   <text class="sub" x="415" y="540">index only — never calls the source</text>
 
