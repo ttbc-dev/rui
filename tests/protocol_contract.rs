@@ -1584,8 +1584,33 @@ fn sequence_accepts_revision_gap_on_emitted_record_with_absent_evidence() {
 }
 
 #[test]
-fn sequence_rejects_revision_gap_contradicting_emitted_record() {
-    // An intent gap on an emitted finding names no absent aspect.
+fn sequence_accepts_declared_gaps_on_emitted_records() {
+    // Producer-declared coverage on an emitted record is legal in any
+    // evidence class: the frozen contract is one-directional and does not
+    // forbid a gap naming evidence the record verifiably carries (#79).
+    // finding-1@rev-1 is emitted with a non-null body; the live taisan
+    // export declares both a body and a relation gap on such a revision.
+    let mut pages = pinned_fixture_pages();
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Body,
+        reason: "the sealed occurrence records no severity classification".into(),
+    });
+    pages[2].gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: revision_ref("finding-1", "rev-1"),
+        },
+        evidence_class: EvidenceClass::Relation,
+        reason: "no invariant binding is recorded for finding occurrences".into(),
+    });
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
+
+    // An intent gap on an emitted finding is equally legal, as is a body
+    // gap on the work record whose payload has no body field at all.
     let mut pages = pinned_fixture_pages();
     pages[2].gaps.push(Gap {
         code: GapCode::NotRecorded,
@@ -1593,52 +1618,27 @@ fn sequence_rejects_revision_gap_contradicting_emitted_record() {
             record: revision_ref("finding-1", "rev-1"),
         },
         evidence_class: EvidenceClass::Intent,
-        reason: "contradicts the emitted record".into(),
+        reason: "producer-declared coverage".into(),
     });
-    assert_eq!(
-        validate_page_sequence(&request(), &pages),
-        Err(ValidationError::InvalidField)
-    );
-
-    // A body gap on the intent-less work record is equally contradictory:
-    // the work payload carries no body field at all.
-    let mut pages = pinned_fixture_pages();
     pages[2].gaps.push(Gap {
         code: GapCode::NotRecorded,
         scope: GapScope::Revision {
             record: revision_ref("work-1", "rev-1"),
         },
         evidence_class: EvidenceClass::Body,
-        reason: "contradicts the emitted record".into(),
+        reason: "producer-declared coverage".into(),
     });
-    assert_eq!(
-        validate_page_sequence(&request(), &pages),
-        Err(ValidationError::InvalidField)
-    );
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
 }
 
 #[test]
-fn sequence_rejects_duplicate_or_contradicted_revision() {
+fn sequence_rejects_duplicate_revision() {
     let mut pages = pinned_fixture_pages();
     let duplicated = pages[0].entities[0].clone();
     pages[2].entities.push(duplicated);
     assert_eq!(
         validate_page_sequence(&request(), &pages),
         Err(ValidationError::DuplicateRevision)
-    );
-
-    let mut pages = pinned_fixture_pages();
-    pages[2].gaps.push(Gap {
-        code: GapCode::NotRecorded,
-        scope: GapScope::Revision {
-            record: revision_ref("finding-1", "rev-1"),
-        },
-        evidence_class: EvidenceClass::Body,
-        reason: "declares an emitted record missing".into(),
-    });
-    assert_eq!(
-        validate_page_sequence(&request(), &pages),
-        Err(ValidationError::InvalidField)
     );
 }
 
@@ -1735,7 +1735,10 @@ fn sequence_requires_intent_gap_for_null_work_intent() {
 }
 
 #[test]
-fn sequence_rejects_intent_gap_when_work_intent_is_present() {
+fn sequence_accepts_intent_gap_when_work_intent_is_present() {
+    // The fixture's declared intent gap on work-1@rev-1 stays legal even
+    // when the emitted revision records an intent: declared coverage on
+    // an emitted record does not contradict it (#79).
     let mut pages = pinned_fixture_pages();
     assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
     let record = pages[0]
@@ -1754,10 +1757,7 @@ fn sequence_rejects_intent_gap_when_work_intent_is_present() {
     let body_json = serde_json::to_string(&body).unwrap();
     record.body_sha256 = sha256(body_json.as_bytes());
     record.body_json = body_json;
-    assert_eq!(
-        validate_page_sequence(&request(), &pages),
-        Err(ValidationError::InvalidField)
-    );
+    assert_eq!(validate_page_sequence(&request(), &pages), Ok(()));
 }
 
 #[test]
