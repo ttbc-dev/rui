@@ -146,7 +146,11 @@ A gap may also be scoped to an emitted record's exact revision: a null
 finding `body` carries a gap naming that revision with evidence class
 `body`, and a null work `intent` one of class `intent`. The record is
 still emitted and normalized; the gap names evidence that revision
-lacks and is not a contradictory-class gap.
+lacks and is not a contradictory-class gap. The rule is one-directional:
+required evidence has a mandated gap, but the contract does not forbid a
+producer from declaring additional coverage on an emitted revision —
+extra declared gaps are legal in any evidence class and commit as
+coverage rows like any other declaration (#79).
 
 Note the boundary: a gap **declared inside a successful page** is Class B;
 a structured error returned **by a failed call** is Class A. The same word
