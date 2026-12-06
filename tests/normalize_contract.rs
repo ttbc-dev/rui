@@ -2085,6 +2085,20 @@ fn over_declared_gap_on_emitted_record_commits_coverage() {
         evidence_class: protocol::EvidenceClass::Relation,
         reason: "no invariant binding is recorded".into(),
     });
+    // Raise the watermark so the synthetic records are wire-plausible:
+    // snapshot_seq must cover change_seq 1..4 for validate_page_sequence.
+    page.snapshot_seq = 4;
+    let req = protocol::ExportRequest {
+        protocol_version: ProtocolVersion::V1,
+        after: None,
+        cursor: None,
+        limit: 100,
+    };
+    assert_eq!(
+        protocol::validate_page_sequence(&req, &[page.clone()]),
+        Ok(()),
+        "over-declared gaps on an emitted revision must pass wire validation"
+    );
     let batch = normalize(&WireBatch::new(&[page])).unwrap();
     for class in [EvidenceClass::Body, EvidenceClass::Relation] {
         assert!(
