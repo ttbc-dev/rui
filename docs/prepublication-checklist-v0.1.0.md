@@ -23,6 +23,8 @@ repositories.
 | Delta commits on `main` | `03e74e95`, `1feb3fb0`, `a6f6013`, `dcee57f1`, `af1aaea` plus merge commits `563c104a`, `c0b6ae25`, `e904db25` |
 | Audited HEAD | `e904db25621c33ff25606f7890507a0f8d2a6887` (`origin/main`, 2026-12-06) |
 | Merged PR heads (now ancestors of HEAD) | #70 `dcee57f1`, #71 `a6f6013`, #73 `af1aaea` |
+| Release PR delta (#75, this branch) | docs-only: adds `docs/release-notes-v0.1.0.md` and `docs/prepublication-checklist-v0.1.0.md`; scanned by this re-audit (below) |
+| Release (tagged) revision | the `main` revision that merges this PR onto `e904db2`; if any other change lands on `main` first, its delta must be re-audited before tagging (issue #67 recheck clause) |
 | Remote refs delta | 14 head branches (was 13; +`issue-72-gh-actions-ci`, merged), 0 tags, no new unmerged PR heads |
 | Tracker delta | issues #67, #68, #69, #72, #74 (bodies + comments); PRs #70, #71, #73 (bodies, comments, reviews) |
 | Actions delta | 8 retained `CI` runs (2026-12-05), all succeeded, all logs scanned |
@@ -57,6 +59,15 @@ repositories.
   and tracked as issue #74.
 - **Fixtures: unchanged.** No fixture or sample-data change in the
   delta.
+- **Release docs delta (this PR): clean.** The only content the tagged
+  revision adds over audited HEAD `e904db2` is this PR's two docs files
+  (`docs/release-notes-v0.1.0.md`,
+  `docs/prepublication-checklist-v0.1.0.md`). They were scanned with the
+  same zero-tolerance criteria: no credentials, personal data,
+  private-system names or non-public URLs. The delta adds no buildable
+  surface, so the quality-gate result below covers the release
+  revision's code; the tagged commit itself is still checked by
+  post-publication CI (owner action 5).
 
 ## Quality gate at audited HEAD `e904db2`
 
@@ -72,8 +83,10 @@ repositories.
 ## Acceptance criteria status (issue #69)
 
 - [x] #72 completed; standard GitHub-hosted CI active on `main`.
-- [x] Clean locked build and full gate verified at the release revision;
-  release changes re-audited (above).
+- [x] Clean locked build and full gate verified at audited HEAD
+  `e904db2`; the tagged revision's code is identical (docs-only delta),
+  and all release changes — including this PR's docs — are re-audited
+  (above).
 - [x] `version = "0.1.0"`, `publish = false`, license MIT OR Apache-2.0
   confirmed in `Cargo.toml`; release notes drafted in
   `docs/release-notes-v0.1.0.md`.
@@ -104,7 +117,9 @@ GO therefore stands, pending:
 1. Record the #74 decision (accept or update `relate` and re-run the
    gate).
 2. Change repository visibility to public.
-3. Create tag `v0.1.0` on the final approved `main` revision.
+3. Create tag `v0.1.0` on the `main` revision that merges this PR —
+   audited HEAD `e904db2` plus this re-audited docs delta. If `main`
+   advances further before tagging, re-audit that delta first.
 4. Create the GitHub Release `v0.1.0` using
    `docs/release-notes-v0.1.0.md`.
 5. Post-publication verification: confirm anonymous access to the repo

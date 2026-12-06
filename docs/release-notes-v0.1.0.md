@@ -19,24 +19,25 @@ into reusable, evidence-backed knowledge.
 
 - `rui init` — create a home directory (`config.toml`, `graph/`,
   `objects/sha256/`, `receipts/`, `staging/`, `lock`).
-- `rui source add taisan` — register a single evidence source per home:
-  producer executable, its config file, and its declared store path.
-- `rui sync` — spawn the producer's `evidence export` / `evidence
-  artifact` commands, stage and validate every page, verify artifact
-  SHA-256 digests, and commit nodes, edges, coverage rows and the
-  resumption checkpoint in one atomic Relate transaction. A failed run
-  publishes nothing; a rerun resumes from the committed checkpoint
+- `rui source add taisan --id ID --bin PATH --config PATH --db PATH` —
+  register a single evidence source per home: producer executable, its
+  config file, and its declared store path.
+- `rui sync --source ID` — spawn the producer's `evidence export` /
+  `evidence artifact` commands, stage and validate every page, verify
+  artifact SHA-256 digests, and commit nodes, edges, coverage rows and
+  the resumption checkpoint in one atomic Relate transaction. A failed
+  run publishes nothing; a rerun resumes from the committed checkpoint
   without duplicates.
-- `rui status` — report the committed checkpoint, sync state and
-  declared coverage.
-- `rui history --finding KEY` — repair attempts recorded for a finding,
-  ordered by attempt sequence, each bound to the verifications that
-  tested it.
-- `rui recall --invariant ID | --category CATEGORY` — retrieve past
-  findings sharing an invariant or category, with their attempts and
-  verifications.
-- `rui explain --record KEY` — expand one record into its typed view,
-  artifact citations and incident edges.
+- `rui status --source ID` — report the committed checkpoint, sync state
+  and declared coverage.
+- `rui history --source ID --finding KEY` — repair attempts recorded for
+  a finding, ordered by attempt sequence, each bound to the
+  verifications that tested it.
+- `rui recall --source ID (--invariant ID | --category CATEGORY)` —
+  retrieve past findings sharing an invariant or category, with their
+  attempts and verifications.
+- `rui explain --source ID --record KEY` — expand one record into its
+  typed view, artifact citations and incident edges.
 - A versioned output contract (`rui-output/1`): every answer carries
   `answer.status`, `last_sync`, `coverage`, `missing_conditions` and
   `warnings`; errors exit with a typed class code (2 usage, 3 source, 4
