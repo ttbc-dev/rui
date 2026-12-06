@@ -48,9 +48,13 @@ producer; both are fixed on this branch with regression tests.
    emitted record. The frozen protocol requires exactly that shape: a
    finding whose `body` is null must carry an exact revision gap of class
    `body`, and a work whose `intent` is null one of class `intent`. The
-   check now accepts a gap on an emitted record only when it names evidence
-   the record actually lacks; a gap contradicting present content is still
-   rejected.
+   fix recorded on this branch accepted a gap on an emitted record only
+   when it named evidence the record actually lacks. That stricter
+   contrapositive was itself later identified as a defect and removed
+   (#79): the recorded run exercised the required direction only, the
+   freeze never prohibited additional producer-declared coverage, and the
+   rule rejected a valid live export — declared gaps on emitted revisions
+   are now accepted in any evidence class.
 2. `validate_artifact_receipt` required `sources`/`as_of` on accepted
    artifact receipts. The frozen protocol states artifact receipts omit
    both fields (accepted exports carry them). Validation now requires their

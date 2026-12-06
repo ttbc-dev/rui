@@ -9,8 +9,8 @@
 
 use protocol::sha256;
 use rui::model::{
-    AssertionKind, CoverageCode, CoverageScope, Edge, EdgeKind, EdgeState, EvidenceBatch, Node,
-    NodeData, RemediationStatus,
+    AssertionKind, CoverageCode, CoverageScope, Edge, EdgeKind, EdgeState, EvidenceBatch,
+    EvidenceClass, Node, NodeData, RemediationStatus,
 };
 use rui::protocol::{
     self, Assertion, EntityPayload, EntityType, ExportPage, Gap, GapCode, GapScope,
@@ -2068,6 +2068,58 @@ fn declared_or_stored_embedded_ref_is_not_coverage() {
         "stored work ref must not be coverage: {:?}",
         batch.coverage
     );
+}
+
+#[test]
+fn over_declared_gap_on_emitted_record_commits_coverage() {
+    // A producer-declared gap naming an emitted revision passes wire
+    // validation (#79) and commits as a coverage row: the declaration is
+    // a second fact, not a contradiction of the emitted record.
+    let mut page = synthetic_batch();
+    page.gaps.push(revision_gap("check-m", "r1"));
+    page.gaps.push(Gap {
+        code: GapCode::NotRecorded,
+        scope: GapScope::Revision {
+            record: rev("check-m", "r1"),
+        },
+        evidence_class: protocol::EvidenceClass::Relation,
+        reason: "no invariant binding is recorded".into(),
+    });
+    // Raise the watermark so the synthetic records are wire-plausible:
+    // snapshot_seq must cover change_seq 1..4 for validate_page_sequence.
+    page.snapshot_seq = 4;
+    let req = protocol::ExportRequest {
+        protocol_version: ProtocolVersion::V1,
+        after: None,
+        cursor: None,
+        limit: 100,
+    };
+    assert_eq!(
+        protocol::validate_page_sequence(&req, &[page.clone()]),
+        Ok(()),
+        "over-declared gaps on an emitted revision must pass wire validation"
+    );
+    let batch = normalize(&WireBatch::new(&[page])).unwrap();
+    for class in [EvidenceClass::Body, EvidenceClass::Relation] {
+        assert!(
+            batch.coverage.iter().any(|c| {
+                c.class == class
+                    && c.code == CoverageCode::NotRecorded
+                    && matches!(
+                        &c.scope,
+                        CoverageScope::Revision {
+                            source_id,
+                            revision
+                        } if source_id.as_str() == "check-m" && revision.as_str() == "r1"
+                    )
+            }),
+            "missing {class:?} coverage row: {:?}",
+            batch.coverage
+        );
+    }
+    // The declared gap does not mask the emitted record: check-m still
+    // normalizes to its verification node.
+    assert_eq!(nodes_of(&batch, "check-m").len(), 1);
 }
 
 #[test]

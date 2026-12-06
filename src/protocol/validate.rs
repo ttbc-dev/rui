@@ -212,14 +212,14 @@ pub fn validate_page(request: &ExportRequest, page: &ExportPage) -> Result<(), V
 /// Validates a complete page sequence: every page against the shared
 /// request, identical snapshot pinning across pages, the checkpoint on the
 /// final page only, no revision repeated across pages, repeated artifact
-/// descriptors identical, no revision gap contradicting an emitted record
-/// (a gap on an emitted revision is valid only when it names evidence the
-/// record actually lacks — the frozen protocol requires a `body` gap on a
-/// finding whose `body` is null and an `intent` gap on a work whose
-/// `intent` is null), every emitted record carrying the exact revision gap
-/// its absent evidence requires, and — for a full export — every link
-/// endpoint
+/// descriptors identical, every emitted record carrying the exact revision
+/// gap its absent evidence requires (the frozen protocol requires a `body`
+/// gap on a finding whose `body` is null and an `intent` gap on a work
+/// whose `intent` is null), and — for a full export — every link endpoint
 /// resolving to a record in the sequence or to a declared revision gap.
+/// Revision-scoped gaps on emitted records are legal producer coverage
+/// declarations in any evidence class; the contract is one-directional and
+/// does not forbid a gap naming evidence the record verifiably carries.
 /// Endpoints that may resolve in the retained history preceding a delta
 /// checkpoint are unknowable from the wire; consumer sync owns that check.
 pub fn validate_page_sequence(
@@ -317,13 +317,6 @@ pub fn validate_page_sequence(
             )?;
         }
     }
-    for (gapped, classes) in &revision_gaps {
-        if let Some(body) = emitted_bodies.get(gapped) {
-            for class in classes {
-                require(absent_evidence_class(body) == Some(*class), InvalidField)?;
-            }
-        }
-    }
     // The frozen protocol mandates an exact revision gap naming each
     // evidence class an emitted record lacks; the consumer must not
     // synthesize missing producer evidence.
@@ -351,8 +344,8 @@ pub fn validate_page_sequence(
 /// The evidence class an emitted record body lacks, if any. The frozen
 /// protocol mandates an exact revision gap of class `body` for a finding
 /// whose `body` is null and of class `intent` for a work whose `intent`
-/// is null; a gap claiming any other absence on an emitted revision
-/// contradicts the record.
+/// is null. Other declared gaps on an emitted revision are legal coverage
+/// declarations, not contradictions.
 fn absent_evidence_class(body: &RecordBody) -> Option<EvidenceClass> {
     match &body.data {
         RecordData::Entity {
