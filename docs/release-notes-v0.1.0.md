@@ -103,11 +103,12 @@ in `README.md`.
 - Compatibility is per installation: confirm the producer binary offers
   `evidence export` and `evidence artifact` (protocol `rui-evidence/1`)
   before registering.
-- Transitive dependency advisories via the pinned Relate revision
-  (`heapless` soundness advisories, `chrono`/`chrono-tz` maintenance
-  status) are recorded in the OSS publication readiness audit and
-  tracked as issue #74; reachability through rui's usage is unproven
-  either direction.
+- Transitive dependency advisories via the pinned Relate revision —
+  `heapless` soundness advisories and `chrono`/`chrono-tz` maintenance
+  status — are an accepted residual risk: the static reachability
+  analysis is not a formal safety proof, `relate` stays pinned, and
+  issue #74 remains open as the upstream-update tracker. Details are in
+  the OSS publication readiness audit.
 - `publish = false`: this is a source release; there is no crates.io
   publication and no binary distribution in this release.
 
