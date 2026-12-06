@@ -228,7 +228,7 @@ handle `@shimpeiws` as the contact).
 
 ## Verdict
 
-**Conditional GO — one owner decision outstanding.** No credentials,
+**GO — all owner dispositions recorded.** No credentials,
 personal data or production evidence exist anywhere in the published
 surface — the content itself is safe to release. The private-automation
 references that saturate commit messages/authorship and several hundred
@@ -255,16 +255,20 @@ historical surfaces.
    or by deleting runs. **Accepted as-is.**
 4. **heapless advisories (C).** Bump the pinned `relate` revision once
    upstream moves `rstar`/`heapless` forward, or record acceptance of
-   the documented, unproven-reachability risk. **Outstanding — owner
-   decision still required before publication.**
+   the documented, unproven-reachability risk. **Accepted as-is by the
+   owner** — the residual advisory risk is accepted for v0.1.0, the
+   relate revision stays pinned, and issue #74 remains open as the
+   upstream-update tracker. The static reachability analysis is not
+   treated as a formal safety proof.
 5. **Historical debris (E).** Retained `fb60136`/Japanese
    project-plan blobs. **Accepted as-is.**
 
-With items 1–3 and 5 accepted as-is (they disclose process, not
-secrets), this repository is **GO** for public release once the owner
-records a disposition on item 4: the tree, fixtures, licenses and scan
-surface are clean, and any subsequent release change re-triggers this
-audit per issue #67's recheck clause.
+With all five items accepted as-is (they disclose process, not
+secrets; item 4 records the residual advisory risk as accepted rather
+than disproven), this repository is **GO** for public release: the
+tree, fixtures, licenses and scan surface are clean, and any
+subsequent release change re-triggers this audit per issue #67's
+recheck clause.
 
 ## Boundaries
 
