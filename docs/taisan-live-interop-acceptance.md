@@ -51,6 +51,10 @@ producer; both are fixed on this branch with regression tests.
    check now accepts a gap on an emitted record only when it names evidence
    the record actually lacks; a gap contradicting present content is still
    rejected.
+   *Note (#79): this stricter contrapositive was itself the defect later
+   removed — the frozen contract is one-directional and does not forbid
+   additional producer-declared coverage, so declared gaps on emitted
+   revisions are accepted in any evidence class.*
 2. `validate_artifact_receipt` required `sources`/`as_of` on accepted
    artifact receipts. The frozen protocol states artifact receipts omit
    both fields (accepted exports carry them). Validation now requires their
