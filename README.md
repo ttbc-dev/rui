@@ -6,17 +6,11 @@
 
 Turning execution history into reusable, evidence-backed knowledge.
 
-**Status: fixture-verified, plus one isolated real-CLI synthetic interop
-run.** The implemented surface — home resolution, `init`, single-source
-registration, the `sync` pipeline over a process-backed evidence source,
-`status` reporting, the committed evidence index, `history` retrieval,
-`recall` matching, `explain` record detail, and the versioned output
-contract — is gated by the fixture corpus and the fake-executable suite.
-A one-time live run against a real compatible taisan CLI on fully
-synthetic data is recorded in
-[`docs/taisan-live-interop-acceptance.md`](docs/taisan-live-interop-acceptance.md).
-Neither is certification for a particular installed producer or for
-production operation — see [What is verified](#what-is-verified--and-what-is-not).
+**Status: v0.1.0 — fixture-verified and exercised against a live taisan pilot.**
+Four successful syncs accumulated real execution evidence across a producer
+upgrade in December 2026. This is early operational evidence, not production
+certification or proof of improved agent performance. See
+[Live evidence](#live-evidence) and [What is verified](#what-is-verified--and-what-is-not).
 
 ## The problem
 
@@ -91,6 +85,54 @@ revision with default features disabled (`Cargo.toml`), wraps all store
 access in `src/graph.rs`, and passes every wire-derived value into
 Cypher as a bound parameter.
 
+## Live evidence
+
+In December 2026, rui ingested execution history from a live taisan pilot
+over four successful syncs. The cumulative index grew as follows:
+
+| Metric | Initial sync | Fourth sync |
+| --- | ---: | ---: |
+| Evidence records | 595 | 1,586 |
+| Graph nodes (including ledger and revision nodes) | 870 | 2,328 |
+| Graph edges | 29 | 825 |
+| Distinct artifact bodies | 450 | 1,030 |
+
+The observed snapshot contained 55 works and 66 executions. No duplicate
+wire records across syncs or missing referenced artifact bodies were found.
+The producer was upgraded from v0.4.0 to v0.4.1 during the observation period.
+These are cumulative snapshot counts, not per-sync output counts or a
+benchmark of retrieval quality.
+
+### What the evidence reveals
+
+In one anonymized example, four attempts at the same task across two works
+produced the following recorded check results:
+
+| Check | Attempt 1 | Attempt 2 | Attempt 3 | Attempt 4 |
+| --- | --- | --- | --- | --- |
+| `npm run lint` | Fail | Pass | Pass | Pass |
+| `npm test` | Fail | Fail | Fail | Fail |
+
+Lint began passing while tests remained unresolved. Each result refers to
+its own produced head. Individual verification records and their artifact
+citations were retrievable with `rui explain`. The comparison above was
+assembled through additional analysis of recorded evidence and producer
+records; it is not the output of a single rui query.
+
+### Current limits
+
+- Verification records are present, but explicit relations to their checked
+  attempts were absent in the observed export. See
+  [taisan#680](https://github.com/ttbc-dev/taisan/issues/680) and
+  [rui#84](https://github.com/ttbc-dev/rui/issues/84).
+- Missing finding classification and invariant bindings limit exact recall.
+  See [taisan#682](https://github.com/ttbc-dev/taisan/issues/682).
+- Incident-edge retrieval can hit its scan bound as the index grows.
+  See [rui#83](https://github.com/ttbc-dev/rui/issues/83).
+
+The live dataset is not distributed. The synthetic quickstart below creates
+a real persistent Relate store without requiring access to any live factory.
+
 ## Install
 
 rui is a single Cargo package. Build it from the public repository:
@@ -121,7 +163,7 @@ From the cloned repository:
 
 ```sh
 # 1. Stage the synthetic tape the fake CLI replays.
-DEMO=/tmp/rui-demo
+DEMO=$(mktemp -d)
 mkdir -p "$DEMO/tape"
 cp tests/fixtures/taisan-evidence-v1/populated/export-page-*.json "$DEMO/tape/"
 #    (renamed: the double only serves files named export-* / artifact-*)
@@ -214,6 +256,24 @@ is finite: once its recorded exports are consumed, another `sync` fails
 as a classified source error (exit 3), never as a fabricated success.
 Recreate the home to replay.
 
+### Inspect the persistent Relate store
+
+After the first or second successful sync, inspect the home created by the
+quickstart:
+
+```sh
+ls -la "$DEMO/home/graph"
+ls -la "$DEMO/home/receipts"
+rui status --source demo --home "$DEMO/home"
+rui explain --source demo --record repair-b --home "$DEMO/home"
+```
+
+The graph directory is the actual persistent Relate store, not a mock
+database. The fake producer supplies synthetic evidence only; rui performs
+the real validation, normalization and graph commit. Each CLI invocation
+opens the committed index again, so the queries demonstrate persistence
+across processes. Keep the home directory to inspect it later.
+
 ### Connect a compatible taisan installation
 
 Register a real producer the same way, with its own executable and
@@ -272,7 +332,7 @@ is in [`docs/source-contract.md`](docs/source-contract.md).
 
 ## What is verified — and what is not
 
-Three evidence tiers, kept separate on purpose:
+Three observed evidence tiers, kept separate on purpose:
 
 - **Fixture verification.** The automated suite — protocol, normalize,
   graph, sync-recovery and retrieval contract tests over
@@ -285,9 +345,13 @@ Three evidence tiers, kept separate on purpose:
   [`docs/taisan-live-interop-acceptance.md`](docs/taisan-live-interop-acceptance.md)
   (issue #26). It exercised real process boundaries once; it is not a
   reproducible CI gate and not certification of any installed producer.
-- **Unverified: production operation.** rui has not run against a
-  production taisan installation or production history. Whether a given
-  installation speaks `rui-evidence/1` must be checked per machine.
+- **Live pilot ingestion and exploration.** Four successful syncs against
+  a real taisan pilot accumulated execution evidence, as summarized in
+  [Live evidence](#live-evidence). This establishes observed incremental
+  ingestion and selected retrieval behavior, not general production
+  readiness. Unattended continuous sync, broad retrieval effectiveness and
+  automated reuse by agents remain unverified. Compatibility must still be
+  checked per installation.
 
 Correspondingly, rui makes no measured-improvement or
 autonomous-learning claims. Retrieval is deterministic traversal of
