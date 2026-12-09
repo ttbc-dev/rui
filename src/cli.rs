@@ -42,6 +42,7 @@ Options:
       --category CATEGORY  Finding category to match (recall; exclusive with --invariant)
       --record KEY         Record's source id (explain)
       --limit N            Maximum answer bundles 1-20 (history, recall; default 5)
+      --source-call-timeout SECONDS  Override per-call source timeout (sync; env: RUI_SOURCE_CALL_TIMEOUT)
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -80,6 +81,7 @@ enum Command {
     Sync {
         home: Option<PathBuf>,
         source: String,
+        source_call_timeout: Option<u64>,
     },
     Status {
         home: Option<PathBuf>,
@@ -157,8 +159,12 @@ where
         } => run_command(home, stdout, stderr, |home, query| {
             explain_command(home, query, &source, &record)
         }),
-        Command::Sync { home, source } => run_command(home, stdout, stderr, |home, query| {
-            sync_command(home, query, &source)
+        Command::Sync {
+            home,
+            source,
+            source_call_timeout,
+        } => run_command(home, stdout, stderr, |home, query| {
+            sync_command(home, query, &source, source_call_timeout)
         }),
         Command::Status { home, source } => run_command(home, stdout, stderr, |home, query| {
             status_command(home, query, &source)
@@ -186,6 +192,7 @@ where
     let mut category: Option<String> = None;
     let mut record: Option<String> = None;
     let mut limit: Option<String> = None;
+    let mut source_call_timeout: Option<u64> = None;
 
     while let Some(arg) = iter.next() {
         let arg: OsString = arg.into();
@@ -235,6 +242,21 @@ where
             Some(flag @ "--limit") => {
                 reject_duplicate(&limit, flag)?;
                 limit = Some(text_value(&mut iter, flag)?);
+            }
+            Some(flag @ "--source-call-timeout") => {
+                reject_duplicate(&source_call_timeout, flag)?;
+                let raw = text_value(&mut iter, flag)?;
+                let secs: u64 = raw.parse().map_err(|_| {
+                    RuiError::usage(format!(
+                        "invalid --source-call-timeout `{raw}`: expected a positive integer"
+                    ))
+                })?;
+                if secs == 0 {
+                    return Err(RuiError::usage(
+                        "--source-call-timeout must be a positive integer".to_string(),
+                    ));
+                }
+                source_call_timeout = Some(secs);
             }
             Some(other) if other.starts_with('-') => {
                 return Err(RuiError::usage(format!("unrecognized argument `{other}`")));
@@ -393,7 +415,7 @@ where
                 record: record.unwrap(),
             })
         }
-        [cmd] if cmd == "sync" || cmd == "status" => {
+        [cmd] if cmd == "sync" => {
             reject_command_flags(
                 &[
                     ("--id", id.is_some()),
@@ -406,24 +428,44 @@ where
                     ("--record", record.is_some()),
                     ("--limit", limit.is_some()),
                 ],
-                &format!("for `{cmd}`"),
+                "for `sync`",
             )?;
             if source.is_none() {
-                return Err(RuiError::usage(format!(
-                    "missing required flag --source for `{cmd}`"
-                )));
+                return Err(RuiError::usage(
+                    "missing required flag --source for `sync`".to_string(),
+                ));
             }
-            if cmd == "sync" {
-                Ok(Command::Sync {
-                    home,
-                    source: source.unwrap(),
-                })
-            } else {
-                Ok(Command::Status {
-                    home,
-                    source: source.unwrap(),
-                })
+            Ok(Command::Sync {
+                home,
+                source: source.unwrap(),
+                source_call_timeout,
+            })
+        }
+        [cmd] if cmd == "status" => {
+            reject_command_flags(
+                &[
+                    ("--id", id.is_some()),
+                    ("--bin", bin.is_some()),
+                    ("--config", config.is_some()),
+                    ("--db", db.is_some()),
+                    ("--finding", finding.is_some()),
+                    ("--invariant", invariant.is_some()),
+                    ("--category", category.is_some()),
+                    ("--record", record.is_some()),
+                    ("--limit", limit.is_some()),
+                    ("--source-call-timeout", source_call_timeout.is_some()),
+                ],
+                "for `status`",
+            )?;
+            if source.is_none() {
+                return Err(RuiError::usage(
+                    "missing required flag --source for `status`".to_string(),
+                ));
             }
+            Ok(Command::Status {
+                home,
+                source: source.unwrap(),
+            })
         }
         [cmd, extra, ..]
             if cmd == "history"
@@ -788,7 +830,7 @@ fn explain_command(
     report_envelope(query, source, report)
 }
 
-/// `rui sync --source ID`: run the evidence pipeline for the one
+/// `rui sync --source ID [--source-call-timeout SECS]`: run the evidence pipeline for the one
 /// registered source and commit the result. The engine takes the
 /// exclusive home lock itself — a conflicting lock surfaces as the busy
 /// exit class.
@@ -796,11 +838,30 @@ fn sync_command(
     home: &Home,
     mut query: serde_json::Map<String, serde_json::Value>,
     source: &str,
+    source_call_timeout: Option<u64>,
 ) -> Result<OutputEnvelope, RuiError> {
     home.validate()?;
     let config_path = home.config_path();
     let config = Config::load(&config_path)?;
     let registered = resolve_registered_source(&config, source)?;
+
+    // CLI flag and RUI_SOURCE_CALL_TIMEOUT env var override config.toml.
+    let mut limits = config.limits;
+    if let Some(secs) = source_call_timeout {
+        limits.source_call_timeout = std::time::Duration::from_secs(secs);
+    } else if let Ok(env_secs) = std::env::var("RUI_SOURCE_CALL_TIMEOUT") {
+        let secs: u64 = env_secs.parse().map_err(|_| {
+            RuiError::usage(format!(
+                "invalid RUI_SOURCE_CALL_TIMEOUT `{env_secs}`: expected a positive integer"
+            ))
+        })?;
+        if secs == 0 {
+            return Err(RuiError::usage(
+                "RUI_SOURCE_CALL_TIMEOUT must be a positive integer".to_string(),
+            ));
+        }
+        limits.source_call_timeout = std::time::Duration::from_secs(secs);
+    }
 
     query.insert("command".to_string(), "sync".into());
 
@@ -819,9 +880,9 @@ fn sync_command(
         registered.bin.clone(),
         registered.config.clone(),
         db,
-        config.limits.export_json_bytes,
+        limits.export_json_bytes,
     );
-    let report = sync::sync(home, &mut process, &config.limits)?;
+    let report = sync::sync(home, &mut process, &limits)?;
 
     let mut envelope = OutputEnvelope::new(query, Some(source.to_string()), AnswerStatus::Answered);
     envelope.last_sync = Some(report.checkpoint.clone());
