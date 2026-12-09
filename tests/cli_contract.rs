@@ -767,12 +767,14 @@ fn source_call_timeout_flag_on_status_is_rejected() {
     let _ = rui_home(
         &home,
         &[
-            "source", "add", "taisan", "--id", "x", "--bin", "b",
-            "--config", cfg, "--db", cfg,
+            "source", "add", "taisan", "--id", "x", "--bin", "b", "--config", cfg, "--db", cfg,
         ],
     );
 
-    let output = rui_home(&home, &["status", "--source", "x", "--source-call-timeout", "60"]);
+    let output = rui_home(
+        &home,
+        &["status", "--source", "x", "--source-call-timeout", "60"],
+    );
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(stdout(&output), "");
     let diag = stderr(&output);
@@ -790,12 +792,14 @@ fn source_call_timeout_zero_is_rejected() {
     let _ = rui_home(
         &home,
         &[
-            "source", "add", "taisan", "--id", "x", "--bin", "b",
-            "--config", cfg, "--db", cfg,
+            "source", "add", "taisan", "--id", "x", "--bin", "b", "--config", cfg, "--db", cfg,
         ],
     );
 
-    let output = rui_home(&home, &["sync", "--source", "x", "--source-call-timeout", "0"]);
+    let output = rui_home(
+        &home,
+        &["sync", "--source", "x", "--source-call-timeout", "0"],
+    );
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(stdout(&output), "");
     let diag = stderr(&output);
@@ -812,12 +816,14 @@ fn source_call_timeout_non_integer_is_rejected() {
     let _ = rui_home(
         &home,
         &[
-            "source", "add", "taisan", "--id", "x", "--bin", "b",
-            "--config", cfg, "--db", cfg,
+            "source", "add", "taisan", "--id", "x", "--bin", "b", "--config", cfg, "--db", cfg,
         ],
     );
 
-    let output = rui_home(&home, &["sync", "--source", "x", "--source-call-timeout", "wat"]);
+    let output = rui_home(
+        &home,
+        &["sync", "--source", "x", "--source-call-timeout", "wat"],
+    );
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(stdout(&output), "");
     let diag = stderr(&output);
@@ -834,8 +840,7 @@ fn source_call_timeout_flag_on_sync_overrides_config() {
     let _ = rui_home(
         &home,
         &[
-            "source", "add", "taisan", "--id", "x", "--bin", "b",
-            "--config", cfg, "--db", cfg,
+            "source", "add", "taisan", "--id", "x", "--bin", "b", "--config", cfg, "--db", cfg,
         ],
     );
 
@@ -858,7 +863,10 @@ fn source_call_timeout_flag_on_sync_overrides_config() {
     // --source-call-timeout 5 should override the config.toml 10s.
     // The sync will fail because `taisan` binary doesn't exist, but the
     // error should be a source error (exit 3), not a usage error.
-    let output = rui_home(&home, &["sync", "--source", "x", "--source-call-timeout", "5"]);
+    let output = rui_home(
+        &home,
+        &["sync", "--source", "x", "--source-call-timeout", "5"],
+    );
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
 }
 
@@ -879,9 +887,20 @@ fn source_call_timeout_env_var_is_accepted() {
 
     // RUI_SOURCE_CALL_TIMEOUT=5 should override config.toml 10s.
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rui"));
-    cmd.args(["--home", home.to_str().expect("UTF-8"), "sync", "--source", "x"])
-        .env_clear()
-        .env("RUI_SOURCE_CALL_TIMEOUT", "5");
+    cmd.args([
+        "--home",
+        home.to_str().expect("UTF-8"),
+        "sync",
+        "--source",
+        "x",
+    ])
+    .env_clear()
+    .env("RUI_SOURCE_CALL_TIMEOUT", "5");
     let output = cmd.output().expect("failed to run rui binary");
-    assert_eq!(output.status.code(), Some(3), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

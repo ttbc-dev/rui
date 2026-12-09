@@ -159,7 +159,11 @@ where
         } => run_command(home, stdout, stderr, |home, query| {
             explain_command(home, query, &source, &record)
         }),
-        Command::Sync { home, source, source_call_timeout } => run_command(home, stdout, stderr, |home, query| {
+        Command::Sync {
+            home,
+            source,
+            source_call_timeout,
+        } => run_command(home, stdout, stderr, |home, query| {
             sync_command(home, query, &source, source_call_timeout)
         }),
         Command::Status { home, source } => run_command(home, stdout, stderr, |home, query| {
@@ -243,7 +247,9 @@ where
                 reject_duplicate(&source_call_timeout, flag)?;
                 let raw = text_value(&mut iter, flag)?;
                 let secs: u64 = raw.parse().map_err(|_| {
-                    RuiError::usage(format!("invalid --source-call-timeout `{raw}`: expected a positive integer"))
+                    RuiError::usage(format!(
+                        "invalid --source-call-timeout `{raw}`: expected a positive integer"
+                    ))
                 })?;
                 if secs == 0 {
                     return Err(RuiError::usage(

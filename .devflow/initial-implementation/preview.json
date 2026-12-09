@@ -1,0 +1,979 @@
+{
+  "schema_version": "0.1",
+  "kind": "plan-preview",
+  "generator": {
+    "name": "devflow",
+    "version": "0.1.0"
+  },
+  "repository": "shimpeiws/rui",
+  "plan_id": "rui-initial-implementation-20261117",
+  "generated_at": "2026-11-17T03:18:10.197935Z",
+  "normalized_plan": {
+    "schema_version": "0.1",
+    "plan_id": "rui-initial-implementation-20261117",
+    "repository": "shimpeiws/rui",
+    "milestone": {
+      "number": 1
+    },
+    "issues": [
+      {
+        "id": "e1",
+        "title": "R0: Versioned JSON output envelope and exit-code classification",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Define and implement the typed JSON output envelope and the exit-code classes every rui command returns, per docs/project-plan.md section 8.",
+        "scope": [
+          "Typed JSON output envelope: schema_version, query, source, last_sync, coverage, warnings, answer.status (answered/incomplete/abstained/unanswerable), bundles, missing_conditions, truncated, dropped_bundles, rows_inspected, latency.",
+          "Typed error classification mapped to exit classes: answer statuses exit 0, usage/schema exit 2, source unavailable/timeout 3, store/busy 4, conflict/hash mismatch 5.",
+          "stdout carries at most one JSON document; diagnostics go to stderr; unknown flags are usage errors."
+        ],
+        "acceptance_criteria": [
+          "Envelope and error types exist as typed code, not stringly-typed JSON; a golden test pins the envelope shape and schema_version.",
+          "Each exit class is exercised by a test: usage errors exit 2 with empty stdout, and the operational classes are constructible and mapped without string matching.",
+          "stdout/stderr separation holds: diagnostics never appear on stdout and a successful answer never writes to stderr.",
+          "cargo fmt --all --check, cargo build --locked, cargo test --locked and cargo clippy --locked --all-targets -- -D warnings all pass."
+        ],
+        "dependencies": [],
+        "decisions_required": [],
+        "context": "Refinement of R0 replacing coarse issue #2. The scaffold landed in #1; this issue adds only the contract surface and no commands beyond the existing --help/--version. Fixture evidence and live taisan evidence are distinguished in every later item. Target modules: src/cli.rs, src/lib.rs, tests/cli_contract.rs.",
+        "out_of_scope": [
+          "No sync, recall, history, explain, init or source commands; no envelope fields beyond the section-8 contract."
+        ]
+      },
+      {
+        "id": "e2",
+        "title": "R0: Home resolution, rui init and source registration",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Create the rui home directory layout and the init/source-registration commands that every later stage relies on.",
+        "scope": [
+          "Home resolution order --home flag, RUI_HOME, XDG data directory rui/, with the resolved path recorded in errors.",
+          "rui init --home PATH creates config.toml, graph/, objects/sha256/, staging/ and lock per plan section 7 and is idempotent.",
+          "rui source add taisan --id ID --bin PATH --config PATH validates and persists the single allowed source into config.toml; a second source is rejected."
+        ],
+        "acceptance_criteria": [
+          "init on an existing home does not destroy config.toml or existing directories.",
+          "source add rejects a missing --config file, a second source and unknown source kinds as usage errors (exit 2).",
+          "Home precedence is covered by tests using temp dirs and a controlled RUI_HOME.",
+          "init and source add emit the e1 envelope on stdout."
+        ],
+        "dependencies": [
+          {
+            "plan": "e1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R0 replacing coarse issue #2. Home resolution order: --home flag, then RUI_HOME, then the XDG data directory rui/. The initial version registers exactly one taisan source; a second registration is a usage error. Target modules: src/cli.rs, src/config.rs (new), src/home.rs (new), tests/cli_contract.rs.",
+        "out_of_scope": [
+          "No sync execution, no graph writes beyond layout creation, no second source, no status command."
+        ]
+      },
+      {
+        "id": "p1",
+        "title": "R1: rui-evidence/1 wire types and envelope validation",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Define the proposed taisan evidence-export v1 protocol as serde wire types and validate envelopes, revision wrappers and pagination fields.",
+        "scope": [
+          "Wire types for the inner envelope: protocol_version, installation_id, store_epoch, snapshot_id, snapshot_seq, entities, links, artifacts, gaps, next_cursor, checkpoint.",
+          "Revision wrapper types: source_id, revision, revision_seq, change_seq, body_sha256, body_json, plus typed reason codes unsupported_protocol, invalid_cursor, snapshot_expired, checkpoint_expired, installation_mismatch, epoch_mismatch, record_too_large, artifact_unavailable, artifact_too_large, digest_mismatch.",
+          "Validation: unknown major protocol_version rejected; non-final pages carry next_cursor with null checkpoint; the final page carries checkpoint with null next_cursor; wrapper/body identity consistency; body_sha256 verified over the exact body_json bytes; unit tests cover each rejection case."
+        ],
+        "acceptance_criteria": [
+          "Every wire field from the proposal's v1 example and record/link tables has a typed representation; no leftover serde_json::Value in the protocol surface.",
+          "Malformed envelopes are invalid with distinguishable errors: unknown version, cursor and after both present, a page carrying both next_cursor and checkpoint, wrapper/body identity mismatch, body digest mismatch.",
+          "Unit tests cover each rejection above with synthetic documents.",
+          "Artifact descriptor entries are validated for required fields; absent, valid and invalid descriptors are distinguished."
+        ],
+        "dependencies": [
+          {
+            "plan": "e1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R1 replacing coarse issue #3. Contract authority is docs/taisan-evidence-export-proposal.md, which is a proposal and not an implemented API. External gate: taisan T1 schema/fixture freeze tracked in shimpeiws/taisan#228; if the wire schema shifts there, update these types and the fixtures in one change. Target modules: src/protocol.rs (new), tests/fixtures/taisan-evidence-v1/.",
+        "out_of_scope": [
+          "No domain model, no normalization, no fixture corpus, no live taisan calls."
+        ]
+      },
+      {
+        "id": "p3",
+        "title": "R1: Synthetic taisan-evidence-v1 fixture corpus",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Build the synthetic fixture corpus all later stages test against: a populated multi-page export plus the failure and retry cases from the proposal.",
+        "scope": [
+          "Populated fixture: multiple executions and review rounds, a failed repair, a separately verified repair, missing evidence, a correction and a tombstone.",
+          "Pagination fixture proving the page sequence stays pinned to one snapshot_seq while the source keeps changing.",
+          "Two-page, expired-token, unknown-version and artifact-error example documents.",
+          "A fixture manifest describing each case and its expected accept or reject outcome.; embedded digests verify against the literal fixture bytes."
+        ],
+        "acceptance_criteria": [
+          "Every fixture parses through the p1 wire types where intended; negative cases fail for the stated reason.",
+          "Digests embedded in fixtures verify against the literal bytes on disk.",
+          "The manifest enumerates every case: success, failure, unconverged, unverified, correction, source unavailable, retention gap.",
+          "The two-page, expired-token, unknown-version and artifact-error examples each parse or fail as the manifest declares.",
+          "The fixture manifest is present for every case; a missing manifest or an invalid manifest entry fails the fixture suite.",
+          "Fixtures cover present-and-valid evidence, present-but-invalid evidence (tampered digests) and declared-absent evidence (gaps)."
+        ],
+        "dependencies": [
+          {
+            "plan": "p1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R1 replacing coarse issue #3. All bodies are invented synthetic data with no real execution history, operator paths or repository names. The fixtures double as the shared versioned protocol examples for taisan T1 contract tests. Target: tests/fixtures/taisan-evidence-v1/.",
+        "out_of_scope": [
+          "No sync engine or store, no generator framework, no live taisan data."
+        ]
+      },
+      {
+        "id": "p2",
+        "title": "R1: Domain evidence model and normalize mapping",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Define rui's typed domain model (nodes, edges, assertions, identity) and the normalize step mapping verified wire batches into evidence batches.",
+        "scope": [
+          "Domain types: Run, Requirement, Invariant, Finding, Remediation, Verification, Outcome; the closed edge set from plan section 6; assertion kinds observed, source_claim, human_inference, model_interpretation.",
+          "Newtypes for IDs, revisions and digests; statuses as enums; deterministic local ID derivation.",
+          "fn normalize maps a verified wire batch to a domain batch with identity consistency, endpoint-revision resolution and gap classification; source-declared gaps are preserved as coverage, never completed into edges."
+        ],
+        "acceptance_criteria": [
+          "Normalizing the p3 populated fixture produces the expected node/edge counts and only source-asserted relations.",
+          "A link whose endpoint revision cannot resolve stays out of the graph with its declared gap; undeclared dangling references are invalid and rejected.",
+          "Corrections and tombstones in fixtures map to revision handling that retains the old revision.",
+          "model_interpretation entries keep their assertion kind and cannot mark a verification successful.",
+          "IDs, revisions and digests are newtypes and statuses are enums, so mixing them is a compile error."
+        ],
+        "dependencies": [
+          {
+            "plan": "p1"
+          },
+          {
+            "plan": "p3"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R1 replacing coarse issue #3. Identity is (installation, epoch, source_id, revision) and local IDs derive deterministically from it. Edges are created only where the source asserts them; VALIDATES binds only when tested_head equals the remediation resulting_head. Target modules: src/model.rs (new), normalize boundary in src/sync.rs.",
+        "out_of_scope": [
+          "No persistence (graph is R2), no queries, no auto-classification of uncategorized findings."
+        ]
+      },
+      {
+        "id": "s0",
+        "title": "R2: Specify sync boundaries, home layout and crash-recovery matrix",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Write the design decisions sync relies on: staging lifecycle, commit boundary, checkpoint rules, lock behavior, limits and the crash-recovery matrix.",
+        "scope": [
+          "Staging lifecycle: export pages accumulate under staging/<sync-id>/ before any graph mutation; validation runs on the staged batch.",
+          "Commit boundary: validated records, source state and the final checkpoint commit in one graph transaction; the checkpoint never advances alone.",
+          "Crash-recovery matrix: pre-commit crash refetches from the checkpoint; post-commit response loss rereads the stored checkpoint; unreferenced objects stay unsearched.",
+          "Lock and busy semantics, declared-gap versus transport-failure classification, and the limits table from plan section 7."
+        ],
+        "acceptance_criteria": [
+          "The document names the commit boundary precisely enough that s4 tests map one-to-one to recovery-matrix rows.",
+          "Each failure mode (second-page failure, wrong digest, conflict, pre-commit crash, post-commit loss, busy) has a specified user-observable outcome.",
+          "Gap handling states which declared gap codes archive-with-coverage versus fail the sync.",
+          "The spec defines the commit behavior for valid records, absent evidence and invalid records separately."
+        ],
+        "dependencies": [
+          {
+            "plan": "p2"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R2 replacing coarse issue #4. Output is a design document only, no runtime code; the later R2 items implement exactly what this specifies. Target modules: docs/architecture.md, docs/source-contract.md.",
+        "out_of_scope": [
+          "No implementation, no Relate schema detail beyond what the boundaries require."
+        ]
+      },
+      {
+        "id": "s1",
+        "title": "R2: Home layout, exclusive writer lock and typed sync limits",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement the on-disk home layout, the per-home exclusive writer lock with explicit busy error, and typed, validated sync limits.",
+        "scope": [
+          "Open RUI_HOME with config.toml, graph/, objects/sha256/, staging/, lock; refuse a missing or malformed home.",
+          "Exclusive writer lock via the lock file: a concurrent second sync fails with the store/busy exit class while reads stay unaffected.",
+          "Typed limits with positive validation and section-7 defaults: page 100/max 500, export 20,000 records/64 MiB, artifact 8 MiB/sync 128 MiB, source call 30 s/sync 180 s."
+        ],
+        "acceptance_criteria": [
+          "A concurrent second sync returns the documented busy exit class without touching staging or the graph.",
+          "Invalid limit values (zero, negative, wrong type) fail at config validation before any sync work.",
+          "Lock release on normal exit and on panic paths is covered by tests.",
+          "The artifact and record limits each accept a valid positive value, reject an invalid value and apply their documented default when absent."
+        ],
+        "dependencies": [
+          {
+            "plan": "s0"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R2 replacing coarse issue #4. Implements the s0 spec. No service is started for locking. Target modules: src/home.rs, src/lock.rs (new), src/config.rs, src/limits.rs (new).",
+        "out_of_scope": [
+          "No sync engine, no Relate integration, no reader/writer fairness beyond the specified busy error."
+        ]
+      },
+      {
+        "id": "s2",
+        "title": "R2: Fixture EvidenceSource, staging writer and artifact object store",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement the EvidenceSource trait with the fixture-backed source, the staging writer, and digest-verified artifact storage.",
+        "scope": [
+          "trait EvidenceSource (export_page, fetch_artifact) per plan section 9 plus a fixture implementation replaying taisan-evidence-v1 documents.",
+          "Staging writer: every fetched page persists under staging/<sync-id>/ before validation; staging is cleaned on success and preserved for diagnosis on failure.",
+          "Artifact fetch: temporary file, SHA-256 verification, atomic rename into objects/sha256/<digest>; a digest mismatch leaves no completed object."
+        ],
+        "acceptance_criteria": [
+          "The fixture source reproduces multi-page sequences including mid-sequence snapshot pinning from p3.",
+          "Artifact fetch distinguishes an absent descriptor, a valid artifact (digest match stored) and an invalid artifact (tampered digest rejected with no object file left).",
+          "Every staged page survives a simulated crash between fetch and validation."
+        ],
+        "dependencies": [
+          {
+            "plan": "s1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R2 replacing coarse issue #4. source.rs gains the trait and one implementation here (fixture); the real taisan process source is the t1 item. Artifacts write temp, verify SHA-256, then rename into objects/sha256/. Target modules: src/source.rs (new), src/staging.rs (new).",
+        "out_of_scope": [
+          "No sync orchestration (s4), no taisan process source (t1), no graph writes."
+        ]
+      },
+      {
+        "id": "s3",
+        "title": "R2: Relate-backed graph store and atomic commit",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Persist the validated evidence batch into the embedded Relate store and commit records, source state and checkpoint in one transaction.",
+        "scope": [
+          "Relate directory store under graph/ with schema for domain nodes/edges, source state, coverage and checkpoint.",
+          "Single-transaction commit of validated records, source state and checkpoint; any failure rolls everything back.",
+          "Reopen: a fresh process reads the committed graph and checkpoint exactly.",
+          "Revision retention: prior revisions preserved, current version selected by revision_seq, tombstones honored."
+        ],
+        "acceptance_criteria": [
+          "Committing a fixture batch is visible after reopen with identical identities.",
+          "An injected failure inside the transaction leaves the prior graph and checkpoint byte-identical.",
+          "The same identity with a different digest is rejected; the same ID and revision_seq with a different revision is a conflict.",
+          "Valid batches commit, invalid batches roll back and absent endpoints stay out of the graph with declared gaps."
+        ],
+        "dependencies": [
+          {
+            "plan": "s1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R2 replacing coarse issue #4. Adds the pinned public git dependency Relate at revision 295cf6a9441f797783e3fe88b6206b8ad4016219 with default features disabled; record its license. Target modules: src/graph.rs (new), Cargo.toml.",
+        "out_of_scope": [
+          "No query traversal (R3), no automatic GC, no sync orchestration (s4)."
+        ]
+      },
+      {
+        "id": "s4",
+        "title": "R2: Sync engine — paging, resume, conflicts and recovery",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement fn sync over EvidenceSource: page loop, limits enforcement, validation, atomic commit, checkpoint advance and idempotent resume.",
+        "scope": [
+          "Full-export then delta (--after checkpoint) page loop honoring next_cursor/checkpoint and all configured limits.",
+          "Validation of the staged batch then a single commit; the checkpoint advances only with the final page's checkpoint.",
+          "Idempotent re-sync; an epoch or installation change requires a fresh home, never silent reuse.",
+          "tests/sync_recovery.rs covering the matrix: second-page failure, wrong digest, conflict, pre-commit crash, post-commit loss, busy."
+        ],
+        "acceptance_criteria": [
+          "Re-running sync over the same fixture adds no records and reports unchanged state.",
+          "Every recovery-matrix row has a passing test producing the s0-specified observable outcome.",
+          "A declared retention or not_recorded gap stores coverage while a transport failure aborts the sync; the two are never conflated.",
+          "Published state after any failure equals the last committed checkpoint.",
+          "Validated records commit, invalid records fail the sync and records absent from a delta are never treated as deletions."
+        ],
+        "dependencies": [
+          {
+            "plan": "s2"
+          },
+          {
+            "plan": "s3"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R2 replacing coarse issue #4. Implements the s0 recovery matrix using s2 staging and s3 commit; sync is an exclusive writer per s1. Target modules: src/sync.rs, tests/sync_recovery.rs.",
+        "out_of_scope": [
+          "No query/read commands (R3), no real taisan source (t1)."
+        ]
+      },
+      {
+        "id": "s5",
+        "title": "R2: Expose sync and status commands",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Wire the sync engine into the CLI: rui sync and rui status produce the section-8 output contract.",
+        "scope": [
+          "rui sync --source ID runs the engine for the single registered source and emits the JSON report.",
+          "rui status --source ID prints home/source identity, last_sync, checkpoint presence and coverage without mutating state.",
+          "An unknown or unregistered --source is a usage error; sync while locked reports the busy exit class."
+        ],
+        "acceptance_criteria": [
+          "sync and status outputs are one JSON document on stdout matching the e1 envelope.",
+          "status on a never-synced home answers with empty coverage rather than an error.",
+          "A fixture-backed end-to-end test runs init, source add, sync, status."
+        ],
+        "dependencies": [
+          {
+            "plan": "s4"
+          },
+          {
+            "plan": "e2"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R2 replacing coarse issue #4. rui status is read-only and reports the registered source, last committed checkpoint/last_sync and coverage. Target modules: src/cli.rs, tests/cli_contract.rs.",
+        "out_of_scope": [
+          "No query commands (R3), no second source, no automatic scheduling."
+        ]
+      },
+      {
+        "id": "q1",
+        "title": "R3: history — repair attempts for a finding with bound verifications",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement rui history returning one finding's ordered repair attempts, each with its bound verifications.",
+        "scope": [
+          "rui history --source ID --finding KEY returns ordered attempts with bound verifications, heads and statuses.",
+          "Bundle output per section 8: provenance, source revision, assertion, and the tested_head versus resulting_head binding.",
+          "answer.status semantics: finding absent from records is unanswerable; insufficient coverage never claims absence; partial bundles are incomplete."
+        ],
+        "acceptance_criteria": [
+          "On the p3 fixture, the failed and later-successful repairs for one finding return as separate ordered facts.",
+          "A verification binds only when tested_head equals the remediation resulting_head; otherwise it is reported as unbound or gap, never silently attached.",
+          "Unknown finding versus insufficient coverage produce the specified distinct statuses.",
+          "Present valid records, absent records and partially evidenced records produce answered, unanswerable and incomplete statuses respectively."
+        ],
+        "dependencies": [
+          {
+            "plan": "s4"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R3 replacing coarse issue #5. history works without source classification, so it lands before recall. Failed and later-successful repairs are separate facts with no causality claim. Target modules: src/query.rs (new), tests/retrieval.rs.",
+        "out_of_scope": [
+          "No recall, no explain, no compound-condition search."
+        ]
+      },
+      {
+        "id": "q2",
+        "title": "R3: recall — invariant/category matching",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement rui recall over the stored graph: exactly one of --invariant or --category, with ID matches and category matches distinguished.",
+        "scope": [
+          "rui recall --source ID (--invariant ID | --category CATEGORY) with the two flags mutually exclusive and one required.",
+          "Match kinds distinguished (invariant ID versus category) and deterministic ordering by match kind, source sequence, stable ID.",
+          "Result limits: bundles default 5/max 20, path at most 4 hops, exploration at most 2,000 rows; truncation reported.",
+          "model_interpretation never grounds a match; human_inference surfaces as inference."
+        ],
+        "acceptance_criteria": [
+          "Findings missing a category yield the specified coverage-aware status instead of a fabricated match.",
+          "Both flags together and neither flag are usage errors (exit 2).",
+          "Truncation and deterministic ordering are covered by fixture cases including dropped_bundles counts."
+        ],
+        "dependencies": [
+          {
+            "plan": "q1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R3 replacing coarse issue #5. While the source lacks categories, recall answers abstained or incomplete honestly; no inferred classification. Target modules: src/query.rs, tests/retrieval.rs.",
+        "out_of_scope": [
+          "No auto-classification, no learned similarity, no user-supplied Cypher."
+        ]
+      },
+      {
+        "id": "q3",
+        "title": "R3: explain — record detail with provenance",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement rui explain: expand one record into its typed view plus source provenance and incident edges.",
+        "scope": [
+          "rui explain --source ID --record KEY: typed record view, assertions, source revision, artifact locators and incident edges.",
+          "Every cited provenance resolves to a stored artifact fragment consistent with the record."
+        ],
+        "acceptance_criteria": [
+          "Explaining a fixture record returns its revision, assertion and resolvable artifact locators.",
+          "An unknown record key returns unanswerable with coverage, not an error or a fabricated record.",
+          "Absent artifacts, valid resolvable artifacts and invalid or tampered artifact references are distinguished in the explained output."
+        ],
+        "dependencies": [
+          {
+            "plan": "q1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R3 replacing coarse issue #5. explain is the record-level inspection used by the R5 flow; it reuses the q1 bundle/provenance machinery. Target modules: src/query.rs, tests/retrieval.rs.",
+        "out_of_scope": [
+          "No multi-record traversal beyond incident edges, no narrative generation."
+        ]
+      },
+      {
+        "id": "t1",
+        "title": "R4: taisan process EvidenceSource — argv spawn and envelope validation",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Implement the real EvidenceSource that spawns the taisan CLI via argv and validates the outer envelope plus the inner rui-evidence/1 protocol.",
+        "scope": [
+          "Spawn taisan --config CONFIG evidence export/artifact via argv with bounded output and the s1 timeouts; pass --after/--cursor opaquely.",
+          "Validate the outer envelope then the inner protocol version; map non-zero exits and reason codes (snapshot_expired, checkpoint_expired, epoch_mismatch) to SourceError variants.",
+          "Artifact retrieval writes via the s2 temp/digest/rename path honoring the declared --sha256."
+        ],
+        "acceptance_criteria": [
+          "A fake executable matrix covers invalid JSON, unknown version, non-zero exit, timeout, oversized output and installation change, each mapped to a distinct error.",
+          "Process spawn never invokes a shell and output bounds are enforced before parsing.",
+          "snapshot_expired, checkpoint_expired and epoch_mismatch map to the specified sync handling.",
+          "Artifact retrieval honors the declared digest: a valid artifact is stored, an invalid digest is rejected and an absent artifact is an explicit error.",
+          "Absent evidence payloads, valid evidence envelopes and invalid evidence envelopes are distinguished by the adapter."
+        ],
+        "dependencies": [
+          {
+            "plan": "s4"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R4 replacing coarse issue #6. No shell interpolation; bounded stdout; the existing taisan outer envelope (schema_version, status, result, reason, sources, as_of) wraps the inner protocol. External context: the taisan evidence export is a proposal tracked in shimpeiws/taisan#228, so until it lands only the fake-executable path is exercised. Live acceptance is the t3 item. Target modules: src/source.rs, tests/source_process.rs.",
+        "out_of_scope": [
+          "No changes to taisan, no HTTP transport, no internal-DB reads, no live acceptance (t3)."
+        ]
+      },
+      {
+        "id": "t2",
+        "title": "R4: Process-adapter contract matrix against fake executables",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Prove the adapter's failure handling with a dedicated fake-executable suite covering every distinguishable reason code.",
+        "scope": [
+          "Fake executables for malformed outer JSON, valid outer with invalid inner, unknown protocol version, non-zero exits per reason code, slow or hanging output, oversized page, artifact digest mismatch, and changing installation_id/epoch mid-sequence.",
+          "Assert distinct structured failures per case and no partial commit."
+        ],
+        "acceptance_criteria": [
+          "Every proposal reason code has at least one failing fake-executable case asserting its mapped error.",
+          "No fake run leaves staged state committed or the checkpoint advanced.",
+          "Absent artifacts, valid artifacts and invalid digests each produce their specified outcome."
+        ],
+        "dependencies": [
+          {
+            "plan": "t1"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R4 replacing coarse issue #6. A dedicated verification item: the fake path is completable before taisan ships. Target modules: tests/source_process.rs, tests/fixtures/.",
+        "out_of_scope": [
+          "No real taisan invocation (t3), no sync-engine changes."
+        ]
+      },
+      {
+        "id": "t3",
+        "title": "R4: Live taisan interop acceptance",
+        "labels": [
+          "enhancement"
+        ],
+        "goal": "Run the real rui-taisan path against an isolated taisan installation and record the evidence separately from fixture results.",
+        "scope": [
+          "Initial sync, delta sync, mid-pagination update, correction and declared retention gap against a real taisan CLI, verifying finding, repair and check identities and heads resolve to evidence.",
+          "Verify zero write operations against taisan; only export and artifact retrieval run.",
+          "Record producer/consumer revisions and protocol version privately; publish only synthetic examples and aggregate outcomes."
+        ],
+        "acceptance_criteria": [
+          "Repeated live sync adds no records and the checkpoint advances only after commit.",
+          "Finding, repair and check identities and heads resolve to their evidence end to end.",
+          "Unavailable history stays visible as gaps and the acceptance record names the tested revisions.",
+          "An audit trail shows zero write operations against taisan; only export and artifact retrieval run.",
+          "Artifact retrieval honors descriptors; an absent or invalid artifact is an explicit error, never substituted.",
+          "Valid live evidence is recorded separately from fixture evidence; absent live access is reported explicitly as unavailable, not as failure or success."
+        ],
+        "dependencies": [
+          {
+            "plan": "t2"
+          },
+          {
+            "plan": "s5"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R4 replacing coarse issue #6. External gate: taisan T1-T3 complete, tracked in shimpeiws/taisan#228; if the API is unfinished when this item is picked up, report live interop as blocked and leave it open. Target modules: docs/, tests/.",
+        "out_of_scope": [
+          "No taisan changes, no production deployment; fixture success is never reported as live success."
+        ]
+      },
+      {
+        "id": "d1",
+        "title": "R5: Usage, architecture and source-contract documentation",
+        "labels": [
+          "documentation"
+        ],
+        "goal": "Write docs/usage.md and bring docs/architecture.md and docs/source-contract.md in line with the implemented system.",
+        "scope": [
+          "usage.md: reproducible path on a new home — init, source add, sync, history, recall, explain, status.",
+          "architecture.md and source-contract.md updated to the implemented boundaries, no longer proposal-only.",
+          "Search-failure handling documented: exit classes, answer statuses and the stale-index rule (last_sync in every answer)."
+        ],
+        "acceptance_criteria": [
+          "A reader following usage.md on a clean home reproduces every documented command verbatim.",
+          "Every documented command exists in --help; no document claims unimplemented behavior.",
+          "architecture.md and source-contract.md describe the implemented boundaries rather than proposal-only text."
+        ],
+        "dependencies": [
+          {
+            "plan": "q1"
+          },
+          {
+            "plan": "q2"
+          },
+          {
+            "plan": "q3"
+          },
+          {
+            "plan": "s5"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R5 replacing coarse issue #7. Docs must match the actual CLI with no aspirational commands. Include the converge call-site pattern (sync before deciding a repair policy, then recall/history) and search-failure handling. Target modules: docs/usage.md, docs/architecture.md, docs/source-contract.md, README.md.",
+        "out_of_scope": [
+          "No features, no publish decision, no metrics."
+        ]
+      },
+      {
+        "id": "d2",
+        "title": "R5: Small production trial record and converge call-site example",
+        "labels": [
+          "documentation"
+        ],
+        "goal": "Run the small trial from plan section 10 and record costs, referenced cases and unhelpful retrievals without post-hoc metrics.",
+        "scope": [
+          "Converge call-site example: the sync then recall/history invocation and how failures and answer statuses are handled.",
+          "Trial record: setup, correction and sync time; cases actually referenced; concrete reasons retrieved cases did not help.",
+          "Fixture evidence and live taisan evidence clearly separated in the record."
+        ],
+        "acceptance_criteria": [
+          "The record names the revision, home layout and scenarios actually run.",
+          "Each referenced case links its evidence bundle; unhelpful retrievals list the concrete reason.",
+          "The converge call-site example shows the sync then recall/history invocation and the handling of failure classes.",
+          "The record states which runs produced valid evidence and which produced absent or invalid results, keeping fixture and live evidence separate."
+        ],
+        "dependencies": [
+          {
+            "plan": "d1"
+          },
+          {
+            "plan": "t3"
+          }
+        ],
+        "decisions_required": [],
+        "context": "Refinement of R5 replacing coarse issue #7. Records usage facts and cost only; fixture-derived and live-taisan results stay separate. Target modules: docs/usage.md trial appendix or a separate dated record.",
+        "out_of_scope": [
+          "No numeric value thresholds, no auto-start hooks, no release decision."
+        ]
+      }
+    ],
+    "glossary": {
+      "complete": "Every declared scenario or check in the item has passing, named evidence; partial results are reported as partial, never as done.",
+      "invalid": "Fails at least one explicit schema, required-field, type, version, identity-consistency, digest or configured bound check; failures are reported with distinguishable errors and never converted into success.",
+      "valid": "Conforms to the rui-evidence/1 wire schema and the stated field, identity, digest and bound constraints: no missing required field, unknown version, wrong type, inconsistent identity or violated bound."
+    }
+  },
+  "registration_order": [
+    "e1",
+    "e2",
+    "p1",
+    "p3",
+    "p2",
+    "s0",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "q1",
+    "q2",
+    "q3",
+    "s5",
+    "d1",
+    "t1",
+    "t2",
+    "t3",
+    "d2"
+  ],
+  "confirmed": {
+    "milestone": {
+      "number": 1,
+      "title": "Initial implementation (R0-R5)",
+      "state": "open"
+    },
+    "dependency_issues": {},
+    "labels": {
+      "documentation": true,
+      "enhancement": true
+    }
+  },
+  "warnings": [
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[0].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[1].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[2].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[3].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[4].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[5].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[6].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[7].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[8].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[9].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[10].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[11].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[12].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[13].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[14].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[15].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[16].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[17].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "missing_field",
+      "severity": "warning",
+      "path": "issues[18].design_considerations",
+      "message": "missing optional field 'design_considerations' (aspects: state_transitions, failure_semantics, trust_boundaries, identity_invariants, information_preservation, resource_bounds)"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[2].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: absent, present-and-valid, present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[3].acceptance_criteria",
+      "message": "required artifact 'evidence' has no AC or explicit decision addressing: present-and-valid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[3].acceptance_criteria",
+      "message": "required artifact 'manifest' has no AC or explicit decision addressing: present-and-valid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[5].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: absent, present-and-valid, present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[8].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: absent, present-and-valid, present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[9].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: absent, present-and-valid, present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[11].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: absent, present-and-valid, present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[13].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: absent, present-and-valid, present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[15].acceptance_criteria",
+      "message": "required artifact 'artifact' has no AC or explicit decision addressing: absent"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[16].acceptance_criteria",
+      "message": "required artifact 'artifact' has no AC or explicit decision addressing: present-and-valid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[16].acceptance_criteria",
+      "message": "required artifact 'evidence' has no AC or explicit decision addressing: present-and-invalid"
+    },
+    {
+      "code": "artifact_state_uncovered",
+      "severity": "warning",
+      "path": "issues[16].acceptance_criteria",
+      "message": "required artifact 'record' has no AC or explicit decision addressing: present-and-valid, present-and-invalid"
+    }
+  ],
+  "render": {
+    "issues": [
+      {
+        "id": "e1",
+        "title": "R0: Versioned JSON output envelope and exit-code classification",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nDefine and implement the typed JSON output envelope and the exit-code classes every rui command returns, per docs/project-plan.md section 8.\n\n## Context\n\nRefinement of R0 replacing coarse issue #2. The scaffold landed in #1; this issue adds only the contract surface and no commands beyond the existing --help/--version. Fixture evidence and live taisan evidence are distinguished in every later item. Target modules: src/cli.rs, src/lib.rs, tests/cli_contract.rs.\n\n## Scope\n\n- Typed JSON output envelope: schema_version, query, source, last_sync, coverage, warnings, answer.status (answered/incomplete/abstained/unanswerable), bundles, missing_conditions, truncated, dropped_bundles, rows_inspected, latency.\n- Typed error classification mapped to exit classes: answer statuses exit 0, usage/schema exit 2, source unavailable/timeout 3, store/busy 4, conflict/hash mismatch 5.\n- stdout carries at most one JSON document; diagnostics go to stderr; unknown flags are usage errors.\n\n## Out of scope\n\n- No sync, recall, history, explain, init or source commands; no envelope fields beyond the section-8 contract.\n\n## Acceptance criteria\n\n- [ ] Envelope and error types exist as typed code, not stringly-typed JSON; a golden test pins the envelope shape and schema_version.\n- [ ] Each exit class is exercised by a test: usage errors exit 2 with empty stdout, and the operational classes are constructible and mapped without string matching.\n- [ ] stdout/stderr separation holds: diagnostics never appear on stdout and a successful answer never writes to stderr.\n- [ ] cargo fmt --all --check, cargo build --locked, cargo test --locked and cargo clippy --locked --all-targets -- -D warnings all pass.\n\n## Dependencies\n\nNone\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=e1 -->"
+      },
+      {
+        "id": "e2",
+        "title": "R0: Home resolution, rui init and source registration",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nCreate the rui home directory layout and the init/source-registration commands that every later stage relies on.\n\n## Context\n\nRefinement of R0 replacing coarse issue #2. Home resolution order: --home flag, then RUI_HOME, then the XDG data directory rui/. The initial version registers exactly one taisan source; a second registration is a usage error. Target modules: src/cli.rs, src/config.rs (new), src/home.rs (new), tests/cli_contract.rs.\n\n## Scope\n\n- Home resolution order --home flag, RUI_HOME, XDG data directory rui/, with the resolved path recorded in errors.\n- rui init --home PATH creates config.toml, graph/, objects/sha256/, staging/ and lock per plan section 7 and is idempotent.\n- rui source add taisan --id ID --bin PATH --config PATH validates and persists the single allowed source into config.toml; a second source is rejected.\n\n## Out of scope\n\n- No sync execution, no graph writes beyond layout creation, no second source, no status command.\n\n## Acceptance criteria\n\n- [ ] init on an existing home does not destroy config.toml or existing directories.\n- [ ] source add rejects a missing --config file, a second source and unknown source kinds as usage errors (exit 2).\n- [ ] Home precedence is covered by tests using temp dirs and a controlled RUI_HOME.\n- [ ] init and source add emit the e1 envelope on stdout.\n\n## Dependencies\n\n- Blocked by e1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=e2 -->"
+      },
+      {
+        "id": "p1",
+        "title": "R1: rui-evidence/1 wire types and envelope validation",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nDefine the proposed taisan evidence-export v1 protocol as serde wire types and validate envelopes, revision wrappers and pagination fields.\n\n## Context\n\nRefinement of R1 replacing coarse issue #3. Contract authority is docs/taisan-evidence-export-proposal.md, which is a proposal and not an implemented API. External gate: taisan T1 schema/fixture freeze tracked in shimpeiws/taisan#228; if the wire schema shifts there, update these types and the fixtures in one change. Target modules: src/protocol.rs (new), tests/fixtures/taisan-evidence-v1/.\n\n## Scope\n\n- Wire types for the inner envelope: protocol_version, installation_id, store_epoch, snapshot_id, snapshot_seq, entities, links, artifacts, gaps, next_cursor, checkpoint.\n- Revision wrapper types: source_id, revision, revision_seq, change_seq, body_sha256, body_json, plus typed reason codes unsupported_protocol, invalid_cursor, snapshot_expired, checkpoint_expired, installation_mismatch, epoch_mismatch, record_too_large, artifact_unavailable, artifact_too_large, digest_mismatch.\n- Validation: unknown major protocol_version rejected; non-final pages carry next_cursor with null checkpoint; the final page carries checkpoint with null next_cursor; wrapper/body identity consistency; body_sha256 verified over the exact body_json bytes; unit tests cover each rejection case.\n\n## Out of scope\n\n- No domain model, no normalization, no fixture corpus, no live taisan calls.\n\n## Acceptance criteria\n\n- [ ] Every wire field from the proposal's v1 example and record/link tables has a typed representation; no leftover serde_json::Value in the protocol surface.\n- [ ] Malformed envelopes are invalid with distinguishable errors: unknown version, cursor and after both present, a page carrying both next_cursor and checkpoint, wrapper/body identity mismatch, body digest mismatch.\n- [ ] Unit tests cover each rejection above with synthetic documents.\n- [ ] Artifact descriptor entries are validated for required fields; absent, valid and invalid descriptors are distinguished.\n\n## Dependencies\n\n- Blocked by e1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=p1 -->"
+      },
+      {
+        "id": "p3",
+        "title": "R1: Synthetic taisan-evidence-v1 fixture corpus",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nBuild the synthetic fixture corpus all later stages test against: a populated multi-page export plus the failure and retry cases from the proposal.\n\n## Context\n\nRefinement of R1 replacing coarse issue #3. All bodies are invented synthetic data with no real execution history, operator paths or repository names. The fixtures double as the shared versioned protocol examples for taisan T1 contract tests. Target: tests/fixtures/taisan-evidence-v1/.\n\n## Scope\n\n- Populated fixture: multiple executions and review rounds, a failed repair, a separately verified repair, missing evidence, a correction and a tombstone.\n- Pagination fixture proving the page sequence stays pinned to one snapshot_seq while the source keeps changing.\n- Two-page, expired-token, unknown-version and artifact-error example documents.\n- A fixture manifest describing each case and its expected accept or reject outcome.; embedded digests verify against the literal fixture bytes.\n\n## Out of scope\n\n- No sync engine or store, no generator framework, no live taisan data.\n\n## Acceptance criteria\n\n- [ ] Every fixture parses through the p1 wire types where intended; negative cases fail for the stated reason.\n- [ ] Digests embedded in fixtures verify against the literal bytes on disk.\n- [ ] The manifest enumerates every case: success, failure, unconverged, unverified, correction, source unavailable, retention gap.\n- [ ] The two-page, expired-token, unknown-version and artifact-error examples each parse or fail as the manifest declares.\n- [ ] The fixture manifest is present for every case; a missing manifest or an invalid manifest entry fails the fixture suite.\n- [ ] Fixtures cover present-and-valid evidence, present-but-invalid evidence (tampered digests) and declared-absent evidence (gaps).\n\n## Dependencies\n\n- Blocked by p1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=p3 -->"
+      },
+      {
+        "id": "p2",
+        "title": "R1: Domain evidence model and normalize mapping",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nDefine rui's typed domain model (nodes, edges, assertions, identity) and the normalize step mapping verified wire batches into evidence batches.\n\n## Context\n\nRefinement of R1 replacing coarse issue #3. Identity is (installation, epoch, source_id, revision) and local IDs derive deterministically from it. Edges are created only where the source asserts them; VALIDATES binds only when tested_head equals the remediation resulting_head. Target modules: src/model.rs (new), normalize boundary in src/sync.rs.\n\n## Scope\n\n- Domain types: Run, Requirement, Invariant, Finding, Remediation, Verification, Outcome; the closed edge set from plan section 6; assertion kinds observed, source_claim, human_inference, model_interpretation.\n- Newtypes for IDs, revisions and digests; statuses as enums; deterministic local ID derivation.\n- fn normalize maps a verified wire batch to a domain batch with identity consistency, endpoint-revision resolution and gap classification; source-declared gaps are preserved as coverage, never completed into edges.\n\n## Out of scope\n\n- No persistence (graph is R2), no queries, no auto-classification of uncategorized findings.\n\n## Acceptance criteria\n\n- [ ] Normalizing the p3 populated fixture produces the expected node/edge counts and only source-asserted relations.\n- [ ] A link whose endpoint revision cannot resolve stays out of the graph with its declared gap; undeclared dangling references are invalid and rejected.\n- [ ] Corrections and tombstones in fixtures map to revision handling that retains the old revision.\n- [ ] model_interpretation entries keep their assertion kind and cannot mark a verification successful.\n- [ ] IDs, revisions and digests are newtypes and statuses are enums, so mixing them is a compile error.\n\n## Dependencies\n\n- Blocked by p1\n- Blocked by p3\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=p2 -->"
+      },
+      {
+        "id": "s0",
+        "title": "R2: Specify sync boundaries, home layout and crash-recovery matrix",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nWrite the design decisions sync relies on: staging lifecycle, commit boundary, checkpoint rules, lock behavior, limits and the crash-recovery matrix.\n\n## Context\n\nRefinement of R2 replacing coarse issue #4. Output is a design document only, no runtime code; the later R2 items implement exactly what this specifies. Target modules: docs/architecture.md, docs/source-contract.md.\n\n## Scope\n\n- Staging lifecycle: export pages accumulate under staging/<sync-id>/ before any graph mutation; validation runs on the staged batch.\n- Commit boundary: validated records, source state and the final checkpoint commit in one graph transaction; the checkpoint never advances alone.\n- Crash-recovery matrix: pre-commit crash refetches from the checkpoint; post-commit response loss rereads the stored checkpoint; unreferenced objects stay unsearched.\n- Lock and busy semantics, declared-gap versus transport-failure classification, and the limits table from plan section 7.\n\n## Out of scope\n\n- No implementation, no Relate schema detail beyond what the boundaries require.\n\n## Acceptance criteria\n\n- [ ] The document names the commit boundary precisely enough that s4 tests map one-to-one to recovery-matrix rows.\n- [ ] Each failure mode (second-page failure, wrong digest, conflict, pre-commit crash, post-commit loss, busy) has a specified user-observable outcome.\n- [ ] Gap handling states which declared gap codes archive-with-coverage versus fail the sync.\n- [ ] The spec defines the commit behavior for valid records, absent evidence and invalid records separately.\n\n## Dependencies\n\n- Blocked by p2\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=s0 -->"
+      },
+      {
+        "id": "s1",
+        "title": "R2: Home layout, exclusive writer lock and typed sync limits",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement the on-disk home layout, the per-home exclusive writer lock with explicit busy error, and typed, validated sync limits.\n\n## Context\n\nRefinement of R2 replacing coarse issue #4. Implements the s0 spec. No service is started for locking. Target modules: src/home.rs, src/lock.rs (new), src/config.rs, src/limits.rs (new).\n\n## Scope\n\n- Open RUI_HOME with config.toml, graph/, objects/sha256/, staging/, lock; refuse a missing or malformed home.\n- Exclusive writer lock via the lock file: a concurrent second sync fails with the store/busy exit class while reads stay unaffected.\n- Typed limits with positive validation and section-7 defaults: page 100/max 500, export 20,000 records/64 MiB, artifact 8 MiB/sync 128 MiB, source call 30 s/sync 180 s.\n\n## Out of scope\n\n- No sync engine, no Relate integration, no reader/writer fairness beyond the specified busy error.\n\n## Acceptance criteria\n\n- [ ] A concurrent second sync returns the documented busy exit class without touching staging or the graph.\n- [ ] Invalid limit values (zero, negative, wrong type) fail at config validation before any sync work.\n- [ ] Lock release on normal exit and on panic paths is covered by tests.\n- [ ] The artifact and record limits each accept a valid positive value, reject an invalid value and apply their documented default when absent.\n\n## Dependencies\n\n- Blocked by s0\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=s1 -->"
+      },
+      {
+        "id": "s2",
+        "title": "R2: Fixture EvidenceSource, staging writer and artifact object store",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement the EvidenceSource trait with the fixture-backed source, the staging writer, and digest-verified artifact storage.\n\n## Context\n\nRefinement of R2 replacing coarse issue #4. source.rs gains the trait and one implementation here (fixture); the real taisan process source is the t1 item. Artifacts write temp, verify SHA-256, then rename into objects/sha256/. Target modules: src/source.rs (new), src/staging.rs (new).\n\n## Scope\n\n- trait EvidenceSource (export_page, fetch_artifact) per plan section 9 plus a fixture implementation replaying taisan-evidence-v1 documents.\n- Staging writer: every fetched page persists under staging/<sync-id>/ before validation; staging is cleaned on success and preserved for diagnosis on failure.\n- Artifact fetch: temporary file, SHA-256 verification, atomic rename into objects/sha256/<digest>; a digest mismatch leaves no completed object.\n\n## Out of scope\n\n- No sync orchestration (s4), no taisan process source (t1), no graph writes.\n\n## Acceptance criteria\n\n- [ ] The fixture source reproduces multi-page sequences including mid-sequence snapshot pinning from p3.\n- [ ] Artifact fetch distinguishes an absent descriptor, a valid artifact (digest match stored) and an invalid artifact (tampered digest rejected with no object file left).\n- [ ] Every staged page survives a simulated crash between fetch and validation.\n\n## Dependencies\n\n- Blocked by s1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=s2 -->"
+      },
+      {
+        "id": "s3",
+        "title": "R2: Relate-backed graph store and atomic commit",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nPersist the validated evidence batch into the embedded Relate store and commit records, source state and checkpoint in one transaction.\n\n## Context\n\nRefinement of R2 replacing coarse issue #4. Adds the pinned public git dependency Relate at revision 295cf6a9441f797783e3fe88b6206b8ad4016219 with default features disabled; record its license. Target modules: src/graph.rs (new), Cargo.toml.\n\n## Scope\n\n- Relate directory store under graph/ with schema for domain nodes/edges, source state, coverage and checkpoint.\n- Single-transaction commit of validated records, source state and checkpoint; any failure rolls everything back.\n- Reopen: a fresh process reads the committed graph and checkpoint exactly.\n- Revision retention: prior revisions preserved, current version selected by revision_seq, tombstones honored.\n\n## Out of scope\n\n- No query traversal (R3), no automatic GC, no sync orchestration (s4).\n\n## Acceptance criteria\n\n- [ ] Committing a fixture batch is visible after reopen with identical identities.\n- [ ] An injected failure inside the transaction leaves the prior graph and checkpoint byte-identical.\n- [ ] The same identity with a different digest is rejected; the same ID and revision_seq with a different revision is a conflict.\n- [ ] Valid batches commit, invalid batches roll back and absent endpoints stay out of the graph with declared gaps.\n\n## Dependencies\n\n- Blocked by s1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=s3 -->"
+      },
+      {
+        "id": "s4",
+        "title": "R2: Sync engine — paging, resume, conflicts and recovery",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement fn sync over EvidenceSource: page loop, limits enforcement, validation, atomic commit, checkpoint advance and idempotent resume.\n\n## Context\n\nRefinement of R2 replacing coarse issue #4. Implements the s0 recovery matrix using s2 staging and s3 commit; sync is an exclusive writer per s1. Target modules: src/sync.rs, tests/sync_recovery.rs.\n\n## Scope\n\n- Full-export then delta (--after checkpoint) page loop honoring next_cursor/checkpoint and all configured limits.\n- Validation of the staged batch then a single commit; the checkpoint advances only with the final page's checkpoint.\n- Idempotent re-sync; an epoch or installation change requires a fresh home, never silent reuse.\n- tests/sync_recovery.rs covering the matrix: second-page failure, wrong digest, conflict, pre-commit crash, post-commit loss, busy.\n\n## Out of scope\n\n- No query/read commands (R3), no real taisan source (t1).\n\n## Acceptance criteria\n\n- [ ] Re-running sync over the same fixture adds no records and reports unchanged state.\n- [ ] Every recovery-matrix row has a passing test producing the s0-specified observable outcome.\n- [ ] A declared retention or not_recorded gap stores coverage while a transport failure aborts the sync; the two are never conflated.\n- [ ] Published state after any failure equals the last committed checkpoint.\n- [ ] Validated records commit, invalid records fail the sync and records absent from a delta are never treated as deletions.\n\n## Dependencies\n\n- Blocked by s2\n- Blocked by s3\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=s4 -->"
+      },
+      {
+        "id": "s5",
+        "title": "R2: Expose sync and status commands",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nWire the sync engine into the CLI: rui sync and rui status produce the section-8 output contract.\n\n## Context\n\nRefinement of R2 replacing coarse issue #4. rui status is read-only and reports the registered source, last committed checkpoint/last_sync and coverage. Target modules: src/cli.rs, tests/cli_contract.rs.\n\n## Scope\n\n- rui sync --source ID runs the engine for the single registered source and emits the JSON report.\n- rui status --source ID prints home/source identity, last_sync, checkpoint presence and coverage without mutating state.\n- An unknown or unregistered --source is a usage error; sync while locked reports the busy exit class.\n\n## Out of scope\n\n- No query commands (R3), no second source, no automatic scheduling.\n\n## Acceptance criteria\n\n- [ ] sync and status outputs are one JSON document on stdout matching the e1 envelope.\n- [ ] status on a never-synced home answers with empty coverage rather than an error.\n- [ ] A fixture-backed end-to-end test runs init, source add, sync, status.\n\n## Dependencies\n\n- Blocked by s4\n- Blocked by e2\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=s5 -->"
+      },
+      {
+        "id": "q1",
+        "title": "R3: history — repair attempts for a finding with bound verifications",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement rui history returning one finding's ordered repair attempts, each with its bound verifications.\n\n## Context\n\nRefinement of R3 replacing coarse issue #5. history works without source classification, so it lands before recall. Failed and later-successful repairs are separate facts with no causality claim. Target modules: src/query.rs (new), tests/retrieval.rs.\n\n## Scope\n\n- rui history --source ID --finding KEY returns ordered attempts with bound verifications, heads and statuses.\n- Bundle output per section 8: provenance, source revision, assertion, and the tested_head versus resulting_head binding.\n- answer.status semantics: finding absent from records is unanswerable; insufficient coverage never claims absence; partial bundles are incomplete.\n\n## Out of scope\n\n- No recall, no explain, no compound-condition search.\n\n## Acceptance criteria\n\n- [ ] On the p3 fixture, the failed and later-successful repairs for one finding return as separate ordered facts.\n- [ ] A verification binds only when tested_head equals the remediation resulting_head; otherwise it is reported as unbound or gap, never silently attached.\n- [ ] Unknown finding versus insufficient coverage produce the specified distinct statuses.\n- [ ] Present valid records, absent records and partially evidenced records produce answered, unanswerable and incomplete statuses respectively.\n\n## Dependencies\n\n- Blocked by s4\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=q1 -->"
+      },
+      {
+        "id": "q2",
+        "title": "R3: recall — invariant/category matching",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement rui recall over the stored graph: exactly one of --invariant or --category, with ID matches and category matches distinguished.\n\n## Context\n\nRefinement of R3 replacing coarse issue #5. While the source lacks categories, recall answers abstained or incomplete honestly; no inferred classification. Target modules: src/query.rs, tests/retrieval.rs.\n\n## Scope\n\n- rui recall --source ID (--invariant ID | --category CATEGORY) with the two flags mutually exclusive and one required.\n- Match kinds distinguished (invariant ID versus category) and deterministic ordering by match kind, source sequence, stable ID.\n- Result limits: bundles default 5/max 20, path at most 4 hops, exploration at most 2,000 rows; truncation reported.\n- model_interpretation never grounds a match; human_inference surfaces as inference.\n\n## Out of scope\n\n- No auto-classification, no learned similarity, no user-supplied Cypher.\n\n## Acceptance criteria\n\n- [ ] Findings missing a category yield the specified coverage-aware status instead of a fabricated match.\n- [ ] Both flags together and neither flag are usage errors (exit 2).\n- [ ] Truncation and deterministic ordering are covered by fixture cases including dropped_bundles counts.\n\n## Dependencies\n\n- Blocked by q1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=q2 -->"
+      },
+      {
+        "id": "q3",
+        "title": "R3: explain — record detail with provenance",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement rui explain: expand one record into its typed view plus source provenance and incident edges.\n\n## Context\n\nRefinement of R3 replacing coarse issue #5. explain is the record-level inspection used by the R5 flow; it reuses the q1 bundle/provenance machinery. Target modules: src/query.rs, tests/retrieval.rs.\n\n## Scope\n\n- rui explain --source ID --record KEY: typed record view, assertions, source revision, artifact locators and incident edges.\n- Every cited provenance resolves to a stored artifact fragment consistent with the record.\n\n## Out of scope\n\n- No multi-record traversal beyond incident edges, no narrative generation.\n\n## Acceptance criteria\n\n- [ ] Explaining a fixture record returns its revision, assertion and resolvable artifact locators.\n- [ ] An unknown record key returns unanswerable with coverage, not an error or a fabricated record.\n- [ ] Absent artifacts, valid resolvable artifacts and invalid or tampered artifact references are distinguished in the explained output.\n\n## Dependencies\n\n- Blocked by q1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=q3 -->"
+      },
+      {
+        "id": "t1",
+        "title": "R4: taisan process EvidenceSource — argv spawn and envelope validation",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nImplement the real EvidenceSource that spawns the taisan CLI via argv and validates the outer envelope plus the inner rui-evidence/1 protocol.\n\n## Context\n\nRefinement of R4 replacing coarse issue #6. No shell interpolation; bounded stdout; the existing taisan outer envelope (schema_version, status, result, reason, sources, as_of) wraps the inner protocol. External context: the taisan evidence export is a proposal tracked in shimpeiws/taisan#228, so until it lands only the fake-executable path is exercised. Live acceptance is the t3 item. Target modules: src/source.rs, tests/source_process.rs.\n\n## Scope\n\n- Spawn taisan --config CONFIG evidence export/artifact via argv with bounded output and the s1 timeouts; pass --after/--cursor opaquely.\n- Validate the outer envelope then the inner protocol version; map non-zero exits and reason codes (snapshot_expired, checkpoint_expired, epoch_mismatch) to SourceError variants.\n- Artifact retrieval writes via the s2 temp/digest/rename path honoring the declared --sha256.\n\n## Out of scope\n\n- No changes to taisan, no HTTP transport, no internal-DB reads, no live acceptance (t3).\n\n## Acceptance criteria\n\n- [ ] A fake executable matrix covers invalid JSON, unknown version, non-zero exit, timeout, oversized output and installation change, each mapped to a distinct error.\n- [ ] Process spawn never invokes a shell and output bounds are enforced before parsing.\n- [ ] snapshot_expired, checkpoint_expired and epoch_mismatch map to the specified sync handling.\n- [ ] Artifact retrieval honors the declared digest: a valid artifact is stored, an invalid digest is rejected and an absent artifact is an explicit error.\n- [ ] Absent evidence payloads, valid evidence envelopes and invalid evidence envelopes are distinguished by the adapter.\n\n## Dependencies\n\n- Blocked by s4\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=t1 -->"
+      },
+      {
+        "id": "t2",
+        "title": "R4: Process-adapter contract matrix against fake executables",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nProve the adapter's failure handling with a dedicated fake-executable suite covering every distinguishable reason code.\n\n## Context\n\nRefinement of R4 replacing coarse issue #6. A dedicated verification item: the fake path is completable before taisan ships. Target modules: tests/source_process.rs, tests/fixtures/.\n\n## Scope\n\n- Fake executables for malformed outer JSON, valid outer with invalid inner, unknown protocol version, non-zero exits per reason code, slow or hanging output, oversized page, artifact digest mismatch, and changing installation_id/epoch mid-sequence.\n- Assert distinct structured failures per case and no partial commit.\n\n## Out of scope\n\n- No real taisan invocation (t3), no sync-engine changes.\n\n## Acceptance criteria\n\n- [ ] Every proposal reason code has at least one failing fake-executable case asserting its mapped error.\n- [ ] No fake run leaves staged state committed or the checkpoint advanced.\n- [ ] Absent artifacts, valid artifacts and invalid digests each produce their specified outcome.\n\n## Dependencies\n\n- Blocked by t1\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=t2 -->"
+      },
+      {
+        "id": "t3",
+        "title": "R4: Live taisan interop acceptance",
+        "labels": [
+          "enhancement"
+        ],
+        "body": "## Goal\n\nRun the real rui-taisan path against an isolated taisan installation and record the evidence separately from fixture results.\n\n## Context\n\nRefinement of R4 replacing coarse issue #6. External gate: taisan T1-T3 complete, tracked in shimpeiws/taisan#228; if the API is unfinished when this item is picked up, report live interop as blocked and leave it open. Target modules: docs/, tests/.\n\n## Scope\n\n- Initial sync, delta sync, mid-pagination update, correction and declared retention gap against a real taisan CLI, verifying finding, repair and check identities and heads resolve to evidence.\n- Verify zero write operations against taisan; only export and artifact retrieval run.\n- Record producer/consumer revisions and protocol version privately; publish only synthetic examples and aggregate outcomes.\n\n## Out of scope\n\n- No taisan changes, no production deployment; fixture success is never reported as live success.\n\n## Acceptance criteria\n\n- [ ] Repeated live sync adds no records and the checkpoint advances only after commit.\n- [ ] Finding, repair and check identities and heads resolve to their evidence end to end.\n- [ ] Unavailable history stays visible as gaps and the acceptance record names the tested revisions.\n- [ ] An audit trail shows zero write operations against taisan; only export and artifact retrieval run.\n- [ ] Artifact retrieval honors descriptors; an absent or invalid artifact is an explicit error, never substituted.\n- [ ] Valid live evidence is recorded separately from fixture evidence; absent live access is reported explicitly as unavailable, not as failure or success.\n\n## Dependencies\n\n- Blocked by t2\n- Blocked by s5\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=t3 -->"
+      },
+      {
+        "id": "d1",
+        "title": "R5: Usage, architecture and source-contract documentation",
+        "labels": [
+          "documentation"
+        ],
+        "body": "## Goal\n\nWrite docs/usage.md and bring docs/architecture.md and docs/source-contract.md in line with the implemented system.\n\n## Context\n\nRefinement of R5 replacing coarse issue #7. Docs must match the actual CLI with no aspirational commands. Include the converge call-site pattern (sync before deciding a repair policy, then recall/history) and search-failure handling. Target modules: docs/usage.md, docs/architecture.md, docs/source-contract.md, README.md.\n\n## Scope\n\n- usage.md: reproducible path on a new home — init, source add, sync, history, recall, explain, status.\n- architecture.md and source-contract.md updated to the implemented boundaries, no longer proposal-only.\n- Search-failure handling documented: exit classes, answer statuses and the stale-index rule (last_sync in every answer).\n\n## Out of scope\n\n- No features, no publish decision, no metrics.\n\n## Acceptance criteria\n\n- [ ] A reader following usage.md on a clean home reproduces every documented command verbatim.\n- [ ] Every documented command exists in --help; no document claims unimplemented behavior.\n- [ ] architecture.md and source-contract.md describe the implemented boundaries rather than proposal-only text.\n\n## Dependencies\n\n- Blocked by q1\n- Blocked by q2\n- Blocked by q3\n- Blocked by s5\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=d1 -->"
+      },
+      {
+        "id": "d2",
+        "title": "R5: Small production trial record and converge call-site example",
+        "labels": [
+          "documentation"
+        ],
+        "body": "## Goal\n\nRun the small trial from plan section 10 and record costs, referenced cases and unhelpful retrievals without post-hoc metrics.\n\n## Context\n\nRefinement of R5 replacing coarse issue #7. Records usage facts and cost only; fixture-derived and live-taisan results stay separate. Target modules: docs/usage.md trial appendix or a separate dated record.\n\n## Scope\n\n- Converge call-site example: the sync then recall/history invocation and how failures and answer statuses are handled.\n- Trial record: setup, correction and sync time; cases actually referenced; concrete reasons retrieved cases did not help.\n- Fixture evidence and live taisan evidence clearly separated in the record.\n\n## Out of scope\n\n- No numeric value thresholds, no auto-start hooks, no release decision.\n\n## Acceptance criteria\n\n- [ ] The record names the revision, home layout and scenarios actually run.\n- [ ] Each referenced case links its evidence bundle; unhelpful retrievals list the concrete reason.\n- [ ] The converge call-site example shows the sync then recall/history invocation and the handling of failure classes.\n- [ ] The record states which runs produced valid evidence and which produced absent or invalid results, keeping fixture and live evidence separate.\n\n## Dependencies\n\n- Blocked by d1\n- Blocked by t3\n\n## Decisions required\n\nNone\n\n<!-- devflow:plan=rui-initial-implementation-20261117 item=d2 -->"
+      }
+    ]
+  },
+  "fingerprint": "sha256:f31f4e5f04d0f1438df9157fb37ba8a627f2505b11940b8c1227af2b3c1baaae"
+}
