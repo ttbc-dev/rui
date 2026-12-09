@@ -850,11 +850,17 @@ fn sync_command(
     if let Some(secs) = source_call_timeout {
         limits.source_call_timeout = std::time::Duration::from_secs(secs);
     } else if let Ok(env_secs) = std::env::var("RUI_SOURCE_CALL_TIMEOUT") {
-        if let Ok(secs) = env_secs.parse::<u64>() {
-            if secs > 0 {
-                limits.source_call_timeout = std::time::Duration::from_secs(secs);
-            }
+        let secs: u64 = env_secs.parse().map_err(|_| {
+            RuiError::usage(format!(
+                "invalid RUI_SOURCE_CALL_TIMEOUT `{env_secs}`: expected a positive integer"
+            ))
+        })?;
+        if secs == 0 {
+            return Err(RuiError::usage(
+                "RUI_SOURCE_CALL_TIMEOUT must be a positive integer".to_string(),
+            ));
         }
+        limits.source_call_timeout = std::time::Duration::from_secs(secs);
     }
 
     query.insert("command".to_string(), "sync".into());
@@ -874,7 +880,7 @@ fn sync_command(
         registered.bin.clone(),
         registered.config.clone(),
         db,
-        config.limits.export_json_bytes,
+        limits.export_json_bytes,
     );
     let report = sync::sync(home, &mut process, &limits)?;
 

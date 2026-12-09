@@ -844,17 +844,10 @@ fn source_call_timeout_flag_on_sync_overrides_config() {
         ],
     );
 
-    // Set source_call_timeout_secs = 10 in config.toml.
-    std::fs::write(
-        home.join("config.toml"),
-        "schema_version = \"rui-config/1\"\n\n[source]\nkind = \"taisan\"\nid = \"x\"\nbin = \"b\"\nconfig = \"",
-    )
-    .unwrap();
-    // Re-read the canonical config path we just wrote.
     let canonical_config = taisan_config.to_str().expect("UTF-8 path");
     std::fs::write(
         home.join("config.toml"),
-        &format!(
+        format!(
             "schema_version = \"rui-config/1\"\n\n[source]\nkind = \"taisan\"\nid = \"x\"\nbin = \"b\"\nconfig = \"{canonical_config}\"\ndb = \"{canonical_config}\"\n\n[limits]\nsource_call_timeout_secs = 10\n"
         ),
     )
@@ -871,6 +864,80 @@ fn source_call_timeout_flag_on_sync_overrides_config() {
 }
 
 #[test]
+fn source_call_timeout_env_var_zero_is_rejected() {
+    let (dir, home) = initialized_home();
+    let taisan_config = dir.path().join("taisan.toml");
+    std::fs::write(&taisan_config, "kind = \"taisan\"\n").unwrap();
+    let canonical_config = taisan_config.to_str().expect("UTF-8 path");
+
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "schema_version = \"rui-config/1\"\n\n[source]\nkind = \"taisan\"\nid = \"x\"\nbin = \"b\"\nconfig = \"{canonical_config}\"\ndb = \"{canonical_config}\"\n\n[limits]\nsource_call_timeout_secs = 10\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rui"));
+    cmd.args([
+        "--home",
+        home.to_str().expect("UTF-8"),
+        "sync",
+        "--source",
+        "x",
+    ])
+    .env_clear()
+    .env("RUI_SOURCE_CALL_TIMEOUT", "0");
+    let output = cmd.output().expect("failed to run rui binary");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let diag = String::from_utf8_lossy(&output.stderr);
+    assert!(diag.contains("RUI_SOURCE_CALL_TIMEOUT"), "{diag}");
+    assert!(diag.contains("positive integer"), "{diag}");
+}
+
+#[test]
+fn source_call_timeout_env_var_non_integer_is_rejected() {
+    let (dir, home) = initialized_home();
+    let taisan_config = dir.path().join("taisan.toml");
+    std::fs::write(&taisan_config, "kind = \"taisan\"\n").unwrap();
+    let canonical_config = taisan_config.to_str().expect("UTF-8 path");
+
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "schema_version = \"rui-config/1\"\n\n[source]\nkind = \"taisan\"\nid = \"x\"\nbin = \"b\"\nconfig = \"{canonical_config}\"\ndb = \"{canonical_config}\"\n\n[limits]\nsource_call_timeout_secs = 10\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rui"));
+    cmd.args([
+        "--home",
+        home.to_str().expect("UTF-8"),
+        "sync",
+        "--source",
+        "x",
+    ])
+    .env_clear()
+    .env("RUI_SOURCE_CALL_TIMEOUT", "wat");
+    let output = cmd.output().expect("failed to run rui binary");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let diag = String::from_utf8_lossy(&output.stderr);
+    assert!(diag.contains("RUI_SOURCE_CALL_TIMEOUT"), "{diag}");
+    assert!(diag.contains("positive integer"), "{diag}");
+}
+
+#[test]
 fn source_call_timeout_env_var_is_accepted() {
     let (dir, home) = initialized_home();
     let taisan_config = dir.path().join("taisan.toml");
@@ -879,7 +946,7 @@ fn source_call_timeout_env_var_is_accepted() {
 
     std::fs::write(
         home.join("config.toml"),
-        &format!(
+        format!(
             "schema_version = \"rui-config/1\"\n\n[source]\nkind = \"taisan\"\nid = \"x\"\nbin = \"b\"\nconfig = \"{canonical_config}\"\ndb = \"{canonical_config}\"\n\n[limits]\nsource_call_timeout_secs = 10\n"
         ),
     )
