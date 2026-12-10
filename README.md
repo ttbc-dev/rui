@@ -7,7 +7,7 @@
 Turning execution history into reusable, evidence-backed knowledge.
 
 **Status: v0.1.0 — fixture-verified and exercised against a live taisan pilot.**
-Four successful syncs accumulated real execution evidence across a producer
+Five successful syncs accumulated real execution evidence across a producer
 upgrade in December 2026. This is early operational evidence, not production
 certification or proof of improved agent performance. See
 [Live evidence](#live-evidence) and [What is verified](#what-is-verified--and-what-is-not).
@@ -88,47 +88,78 @@ Cypher as a bound parameter.
 ## Live evidence
 
 In December 2026, rui ingested execution history from a live taisan pilot
-over four successful syncs. The cumulative index grew as follows:
+over five successful syncs. The cumulative index grew as follows:
 
-| Metric | Initial sync | Fourth sync |
-| --- | ---: | ---: |
-| Evidence records | 595 | 1,586 |
-| Graph nodes (including ledger and revision nodes) | 870 | 2,328 |
-| Graph edges | 29 | 825 |
-| Distinct artifact bodies | 450 | 1,030 |
+| Metric | First sync | Third sync | Fifth sync |
+| --- | ---: | ---: | ---: |
+| Evidence records | 595 | 1,586 | 5,492 |
+| Graph nodes (including ledger and revision nodes) | 870 | 2,328 | 8,508 |
+| Graph edges | 29 | 825 | 3,897 |
+| Distinct artifact bodies | 450 | 1,030 | 2,690 |
 
-The observed snapshot contained 55 works and 66 executions. No duplicate
-wire records across syncs or missing referenced artifact bodies were found.
-The producer was upgraded from v0.4.0 to v0.4.1 during the observation period.
-These are cumulative snapshot counts, not per-sync output counts or a
-benchmark of retrieval quality.
+The final snapshot (sequence 46,801) contained 69 works and 708 executions —
+642 of those executions are automatic retries from three works that kept
+re-enqueueing after their time budgets expired, so node growth overstates
+knowledge gain. No duplicate wire records across syncs or missing referenced
+artifact bodies were found. The producer was upgraded from v0.4.0 to v0.4.1
+during the observation period. These are cumulative snapshot counts, not
+per-sync output counts or a benchmark of retrieval quality.
 
 ### What the evidence reveals
 
-In one anonymized example, four attempts at the same task across two works
-produced the following recorded check results:
+In one anonymized acceptance-test run — a defect **intentionally seeded** on
+the producer's smoke-test repository, not a natural product bug — the full
+convergence lifecycle was recorded, and its relations exist as real graph
+edges: review detected the defect (category `bug`), the judgment chose
+`fix`, the repair produced head `3532438a`, two verifications passed
+against exactly that head, a re-review's findings were dismissed as
+by-design, and the run settled as `succeeded`:
 
-| Check | Attempt 1 | Attempt 2 | Attempt 3 | Attempt 4 |
-| --- | --- | --- | --- | --- |
-| `npm run lint` | Fail | Pass | Pass | Pass |
-| `npm test` | Fail | Fail | Fail | Fail |
+```mermaid
+graph LR
+  E[execution] -->|HAS_REMEDIATION| R[repair — produced head]
+  R -->|ADDRESSES| F[finding — category bug]
+  V1[verification — pass] -->|VALIDATES| R
+  V2[verification — pass] -->|VALIDATES| R
+  E -->|HAS_VERIFICATION| V1
+  E -->|HAS_VERIFICATION| V2
+  E -->|HAS_FINDING| F2[re-review findings — dismissed]
+  E -->|RESULTED_IN| O[outcome — succeeded]
+```
 
-Lint began passing while tests remained unresolved. Each result refers to
-its own produced head. Individual verification records and their artifact
-citations were retrievable with `rui explain`. The comparison above was
-assembled through additional analysis of recorded evidence and producer
-records; it is not the output of a single rui query.
+This diagram is a selected subgraph of the stored experience graph; the
+lifecycle's temporal order (review → judgment → repair → verification →
+re-review → dismissal → outcome) is not itself an edge. Verification nodes
+bind the exact `tested_head` they checked, and the repair is bound to its
+produced artifact. These edges exist in the stored graph — see
+[Current limits](#current-limits) for the retrieval caveat.
+
+Newer exports also classify findings (`bug` / `data` categories) that
+earlier data left null, and the newest repair-bound verifications now
+materialize `VALIDATES`/`HAS_VERIFICATION` edges that earlier rounds
+lacked entirely.
 
 ### Current limits
 
-- Verification records are present, but explicit relations to their checked
-  attempts were absent in the observed export. See
+- **Graph persistence** — confirmed on the live pilot: five append-only
+  delta syncs, atomic commits, resumable checkpoints.
+- **Graph relationships** — confirmed on real data, partially: edges for
+  repair-bound verifications now materialize, but 72 of 84 verification
+  vertices still have no edges (non-repair checks stay unbound), and
+  71 declared coverage rows remain. See
   [taisan#680](https://github.com/ttbc-dev/taisan/issues/680) and
   [rui#84](https://github.com/ttbc-dev/rui/issues/84).
-- Missing finding classification and invariant bindings limit exact recall.
-  See [taisan#682](https://github.com/ttbc-dev/taisan/issues/682).
-- Incident-edge retrieval can hit its scan bound as the index grows.
-  See [rui#83](https://github.com/ttbc-dev/rui/issues/83).
+- **Retrieval scalability** — needs work: at 5,492 ledger records,
+  `explain`/`history`/`recall` hit the `MAX_ROWS_SCANNED` bound and return
+  `truncated` before incident edges resolve. The subgraph above was
+  verified in the stored graph, not via CLI traversal. See
+  [rui#83](https://github.com/ttbc-dev/rui/issues/83).
+- **Sync cost** — the producer export rebuilds full history per page; the
+  last sync needed ~63 minutes and an explicit `sync_deadline_secs` raise.
+  See [taisan#679](https://github.com/ttbc-dev/taisan/issues/679).
+- **Agent integration** — future work: nothing feeds retrieved experience
+  back to agents yet, and no improvement in agent performance has been
+  measured.
 
 The live dataset is not distributed. The synthetic quickstart below creates
 a real persistent Relate store without requiring access to any live factory.
@@ -345,7 +376,7 @@ Three observed evidence tiers, kept separate on purpose:
   [`docs/taisan-live-interop-acceptance.md`](docs/taisan-live-interop-acceptance.md)
   (issue #26). It exercised real process boundaries once; it is not a
   reproducible CI gate and not certification of any installed producer.
-- **Live pilot ingestion and exploration.** Four successful syncs against
+- **Live pilot ingestion and exploration.** Five successful syncs against
   a real taisan pilot accumulated execution evidence, as summarized in
   [Live evidence](#live-evidence). This establishes observed incremental
   ingestion and selected retrieval behavior, not general production
