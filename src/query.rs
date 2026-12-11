@@ -1349,14 +1349,26 @@ pub fn explain_bounded(
     inspected = inspected.saturating_add(coverage.len() as u64);
 
     // ---- resolve the record in the ledger -------------------------------
-    // incident_edges scans the link ledger again for edge selection —
-    // both passes are counted honestly rather than deduplicated.
-    let rows = store.ledger_rows()?;
-    inspected = inspected.saturating_add(rows.len() as u64);
-    let latest = rows
-        .iter()
-        .filter(|r| r.source_id == query.record)
-        .max_by_key(|r| r.revision_seq);
+    // The requested record is a targeted lookup. Unrelated ledger rows
+    // must not consume explain's bounded scan budget.
+    if inspected >= max_rows {
+        missing.push("scan limit reached while resolving the requested record".to_string());
+        return Ok(HistoryReport {
+            status: AnswerStatus::Incomplete,
+            bundles: Vec::new(),
+            last_sync,
+            coverage,
+            missing_conditions: missing,
+            warnings,
+            truncated: true,
+            dropped_bundles: 0,
+            rows_inspected: inspected,
+        });
+    }
+    let latest = store.latest_record(query.record)?;
+    if latest.is_some() {
+        inspected = inspected.saturating_add(1);
+    }
 
     let Some(latest) = latest else {
         // Same absent convention as history: record-scope gaps mean the
@@ -1414,15 +1426,23 @@ pub fn explain_bounded(
     // refs live only inside the record body the ledger does not store,
     // so they cannot be resolved independently).
     let node = if latest.role == "node" {
-        let n = store.latest_node(query.record)?;
-        inspected = inspected.saturating_add(1);
-        if n.is_none() {
-            missing.push(format!(
-                "record `{}` is stored as a node but has no vertex — store inconsistency",
-                query.record
-            ));
+        if inspected >= max_rows {
+            truncated = true;
+            missing.push("scan limit reached while resolving the record vertex".to_string());
+            None
+        } else {
+            let n = store.latest_node(query.record)?;
+            if n.is_some() {
+                inspected = inspected.saturating_add(1);
+            }
+            if n.is_none() {
+                missing.push(format!(
+                    "record `{}` is stored as a node but has no vertex — store inconsistency",
+                    query.record
+                ));
+            }
+            n
         }
-        n
     } else {
         warnings.push(format!(
             "record `{}` is stored as a `{}` record with no standalone vertex; its citations are not independently resolvable",
@@ -1482,31 +1502,32 @@ pub fn explain_bounded(
     }
 
     // ---- incident edges --------------------------------------------------
-    // ledger_scanned already counts both the link-ledger pass and every
-    // edge row the endpoint predicate read — the kept edges are a subset
-    // of those rows, so they are not added again here.
-    let (edges, ledger_scanned) = store.incident_edges(query.record)?;
-    inspected = inspected.saturating_add(ledger_scanned);
+    // Candidate edge rows, targeted current-revision lookups, and exact
+    // endpoint resolution share one budget. The store returns only fully
+    // resolved edges, so a high-fan-out cut cannot silently become an
+    // empty-but-complete edge list.
+    let remaining = max_rows.saturating_sub(inspected);
+    let (edges, edge_rows, edges_truncated) =
+        store.resolved_incident_edges_bounded(query.record, remaining)?;
+    inspected = inspected.saturating_add(edge_rows);
+    if edges_truncated {
+        truncated = true;
+        missing.push("scan limit reached while resolving incident edges".to_string());
+    }
     let mut edge_reports: Vec<serde_json::Value> = Vec::new();
-    for e in &edges {
-        if inspected >= max_rows {
-            truncated = true;
-            missing.push("scan limit reached while resolving incident edges".to_string());
-            break;
-        }
-        let from = store.node_at(&e.from)?;
-        let to = store.node_at(&e.to)?;
-        inspected = inspected.saturating_add(2);
-        if from.is_none() || to.is_none() {
+    for resolved in edges {
+        if resolved.from.is_none() || resolved.to.is_none() {
             missing.push(format!(
                 "edge {} has an endpoint missing from the store",
-                e.id.as_str()
+                resolved.edge.id.as_str()
             ));
         }
+        let from = endpoint(&resolved.edge.from, resolved.from.as_ref());
+        let to = endpoint(&resolved.edge.to, resolved.to.as_ref());
         edge_reports.push(serde_json::json!({
-            "edge": e,
-            "from": endpoint(&e.from, from.as_ref()),
-            "to": endpoint(&e.to, to.as_ref()),
+            "edge": resolved.edge,
+            "from": from,
+            "to": to,
         }));
     }
 
@@ -1526,11 +1547,24 @@ pub fn explain_bounded(
                 // or a revision that never committed (possibly newer).
                 // A gap naming a committed older revision does not
                 // threaten the current view — warn like history does.
-                let committed_older = rows.iter().any(|r| {
-                    r.source_id == query.record
-                        && r.revision.as_str() == revision.as_str()
-                        && r.revision != latest.revision
-                });
+                let committed_older = if revision.as_str() != latest.revision.as_str() {
+                    if inspected >= max_rows {
+                        truncated = true;
+                        missing.push(
+                            "scan limit reached while classifying record coverage".to_string(),
+                        );
+                        false
+                    } else {
+                        let exists =
+                            store.record_revision_exists(query.record, revision.as_str())?;
+                        if exists {
+                            inspected = inspected.saturating_add(1);
+                        }
+                        exists
+                    }
+                } else {
+                    false
+                };
                 if committed_older {
                     warnings.push(describe_coverage(cov));
                 } else {
