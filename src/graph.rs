@@ -179,6 +179,20 @@ impl GraphStore {
                 RuiError::store(format!("open graph store: {e}"))
             }
         })?;
+        // Targeted `source_id`/`id` lookups bill a bounded row count, but
+        // without an index the engine still scans the whole label — the
+        // billed budget stays constant while real query time grows with
+        // unrelated ledger history. The index keeps the physical seek
+        // proportional to the billed rows. Read-only opens cannot run
+        // DDL; the writer open declares it once, and `IF NOT EXISTS`
+        // keeps every later open idempotent.
+        let mut conn = db.connect().map_err(store_err)?;
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS rui_record_source_id FOR (r:Record) ON (r.source_id)",
+            "CREATE INDEX IF NOT EXISTS rui_node_id FOR (n:Node) ON (n.id)",
+        ] {
+            conn.query(ddl).map_err(store_err)?;
+        }
         Ok(Self { db })
     }
 

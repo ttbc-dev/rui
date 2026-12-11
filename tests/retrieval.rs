@@ -136,7 +136,7 @@ fn explain_high_fanout_source(edge_count: usize) -> FixtureSource {
         if first {
             page_entities.extend(entities.by_ref());
         }
-        let remaining = 500 - page_entities.len();
+        let remaining = 500usize.saturating_sub(page_entities.len());
         page_links.extend(links.by_ref().take(remaining));
         if page_entities.is_empty() && page_links.is_empty() {
             break;
