@@ -2016,6 +2016,35 @@ fn explain_exact_fit_budget_is_not_truncated() {
         assert_eq!(fit.status, rui::output::AnswerStatus::Answered, "{record}");
         assert_eq!(fit.bundles, full.bundles, "{record}");
     }
+
+    // An edgeless record: its edge scan costs zero billed rows, so the
+    // exact-fit cap reaches the scan with `remaining == 0`. Even then a
+    // sentinel probe must distinguish "no incident edges" from a real
+    // cut — the record keeps its (gap-explained) incomplete status but
+    // must not gain a truncation it does not have.
+    let (_dir2, home2) = synced_home(&mut explain_source());
+    let store2 = reader(&home2);
+    let full = query::explain_bounded(
+        &store2,
+        &home2.path().join("objects/sha256"),
+        &query::ExplainQuery { record: "f-plain" },
+        u64::MAX,
+    )
+    .unwrap();
+    assert!(!full.truncated);
+    let fit = query::explain_bounded(
+        &store2,
+        &home2.path().join("objects/sha256"),
+        &query::ExplainQuery { record: "f-plain" },
+        full.rows_inspected,
+    )
+    .unwrap();
+    assert!(
+        !fit.truncated,
+        "edgeless record: exact fit reported truncated"
+    );
+    assert_eq!(fit.status, full.status);
+    assert_eq!(fit.bundles, full.bundles);
 }
 
 #[test]

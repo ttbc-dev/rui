@@ -189,6 +189,7 @@ impl GraphStore {
         let mut conn = db.connect().map_err(store_err)?;
         for ddl in [
             "CREATE INDEX IF NOT EXISTS rui_record_source_id FOR (r:Record) ON (r.source_id)",
+            "CREATE INDEX IF NOT EXISTS rui_node_source_id FOR (n:Node) ON (n.source_id)",
             "CREATE INDEX IF NOT EXISTS rui_node_id FOR (n:Node) ON (n.id)",
         ] {
             conn.query(ddl).map_err(store_err)?;
@@ -991,15 +992,9 @@ impl GraphStore {
         max_rows: u64,
     ) -> Result<ResolvedIncidentScan, RuiError> {
         const PAGE_SIZE: u64 = 64;
-        if max_rows == 0 {
-            return Ok(ResolvedIncidentScan {
-                edges: Vec::new(),
-                rows_inspected: 0,
-                truncated: true,
-                link_revisions: BTreeMap::new(),
-            });
-        }
-
+        // No special-casing `max_rows == 0`: the loop's `remaining == 0`
+        // probe still distinguishes "no incident edges" (complete) from
+        // "edges exist but the budget never let us look" (cut).
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));

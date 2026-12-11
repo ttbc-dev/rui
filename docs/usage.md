@@ -202,9 +202,9 @@ revision_seq DESC, edge ID)` order and resolves their endpoints within the
 same 2,000-row budget. `rows_inspected` counts coverage rows, candidate
 edge rows, and every issued targeted lookup — the record and its vertex,
 link revisions, edge endpoints, artifact citation reads, and revision-gap
-checks — at one row per lookup, hit or miss. Indexes on record source IDs
-and node IDs keep these lookups' physical cost proportional to the billed
-rows. Unrelated ledger history does not consume this budget.
+checks — at one row per lookup, hit or miss. Indexes on record source IDs,
+node source IDs, and node IDs keep these lookups' physical cost
+proportional to the billed rows. Unrelated ledger history does not consume this budget.
 
 If high fan-out exceeds the budget, `explain` keeps a resolved prefix, sets
 `truncated: true`, reports `incomplete`, and adds a scan-limit condition.
