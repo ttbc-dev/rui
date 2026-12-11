@@ -1931,6 +1931,67 @@ fn explain_high_fanout_is_bounded_and_explicit() {
     assert_eq!(again.rows_inspected, report.rows_inspected);
 }
 
+/// Commit extra coverage rows into an already-synced home.
+fn commit_coverage(home: &Home, coverage: Vec<rui::model::Coverage>) {
+    let mut store = GraphStore::open(&home.path().join("graph")).unwrap();
+    let state = store.source_state().unwrap().unwrap();
+    let batch = EvidenceBatch {
+        installation: InstallationId(state.installation_id.clone()),
+        epoch: StoreEpoch(state.store_epoch.clone()),
+        snapshot_seq: state.snapshot_seq,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        coverage,
+    };
+    let mut ss = state.clone();
+    ss.record_count = 0;
+    store
+        .commit(&CommitInput {
+            batch: &batch,
+            records: &[],
+            source_state: &ss,
+        })
+        .unwrap();
+}
+
+#[test]
+fn explain_coverage_over_cap_is_bounded_and_named() {
+    // The coverage read shares the bounded scan: more coverage rows than
+    // the whole budget must cut the coverage scan at the cap, report
+    // rows within it, and name coverage — not the record — as the cause.
+    let (_dir, home) = synced_home(&mut populated_source());
+    commit_coverage(
+        &home,
+        (0..2001)
+            .map(|i| rui::model::Coverage {
+                class: rui::model::EvidenceClass::History,
+                code: CoverageCode::RetentionExpired,
+                scope: CoverageScope::History {
+                    before_seq: 10_000 + i,
+                },
+                reason: format!("synthetic gap {i}"),
+            })
+            .collect(),
+    );
+
+    let report = explain_report(&home, "repair-a");
+    assert!(report.truncated);
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report.rows_inspected <= query::MAX_ROWS_SCANNED,
+        "rows_inspected {} exceeded the cap",
+        report.rows_inspected
+    );
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached while scanning coverage")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
 #[test]
 fn explain_unresolvable_artifact_is_distinguished() {
     let (_dir, home) = synced_home(&mut populated_source());

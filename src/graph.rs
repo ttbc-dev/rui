@@ -685,7 +685,7 @@ impl GraphStore {
         }
         let mut cypher = "MATCH (c:Coverage) RETURN c.payload ORDER BY c.key".to_string();
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -752,7 +752,7 @@ impl GraphStore {
             node_label(kind)
         );
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -870,7 +870,7 @@ impl GraphStore {
             rel_type(kind)
         );
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -1111,7 +1111,7 @@ impl GraphStore {
              ORDER BY r.source_id, r.revision_seq DESC"
         );
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -1809,6 +1809,13 @@ fn latest_link_seq(conn: &mut Connection, source_id: &str) -> Result<Option<u64>
         .first()
         .map(|row| prop_u64(&row[0], "record.revision_seq"))
         .transpose()
+}
+
+/// The `LIMIT` a bounded scan emits: `max_rows + 1` sentinel rows so a
+/// real cut is distinguishable from an exact fit, clamped to the signed
+/// integer range relate's Cypher parser accepts.
+fn sentinel_limit(max_rows: u64) -> u64 {
+    max_rows.saturating_add(1).min(i64::MAX as u64)
 }
 
 fn rel_type(kind: EdgeKind) -> &'static str {

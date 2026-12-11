@@ -1345,14 +1345,17 @@ pub fn explain_bounded(
 
     let state = store.source_state()?;
     let last_sync = state.as_ref().map(|s| s.checkpoint.clone());
-    let coverage = store.coverage()?;
-    inspected = inspected.saturating_add(coverage.len() as u64);
+    // Coverage shares the bounded scan: an over-cap coverage set is cut
+    // by the query's `LIMIT max+1` sentinel, never read whole and charged
+    // row by row.
+    let (coverage, coverage_inspected, coverage_truncated) = store.coverage_bounded(max_rows)?;
+    inspected = inspected.saturating_add(coverage_inspected);
 
     // ---- resolve the record in the ledger -------------------------------
     // The requested record is a targeted lookup. Unrelated ledger rows
     // must not consume explain's bounded scan budget.
-    if inspected >= max_rows {
-        missing.push("scan limit reached while resolving the requested record".to_string());
+    if coverage_truncated || inspected >= max_rows {
+        missing.push("scan limit reached while scanning coverage".to_string());
         return Ok(HistoryReport {
             status: AnswerStatus::Incomplete,
             bundles: Vec::new(),
