@@ -1369,9 +1369,9 @@ pub fn explain_bounded(
         });
     }
     let latest = store.latest_record(query.record)?;
-    if latest.is_some() {
-        inspected = inspected.saturating_add(1);
-    }
+    // A targeted lookup bills one row whether it hits or misses — the
+    // issued query is the spent work, not only the row it returned.
+    inspected = inspected.saturating_add(1);
 
     let Some(latest) = latest else {
         // Same absent convention as history: record-scope gaps mean the
@@ -1435,9 +1435,7 @@ pub fn explain_bounded(
             None
         } else {
             let n = store.latest_node(query.record)?;
-            if n.is_some() {
-                inspected = inspected.saturating_add(1);
-            }
+            inspected = inspected.saturating_add(1);
             if n.is_none() {
                 missing.push(format!(
                     "record `{}` is stored as a node but has no vertex — store inconsistency",
@@ -1510,12 +1508,23 @@ pub fn explain_bounded(
     // resolved edges, so a high-fan-out cut cannot silently become an
     // empty-but-complete edge list.
     let remaining = max_rows.saturating_sub(inspected);
-    let (edges, edge_rows, edges_truncated) =
-        store.resolved_incident_edges_bounded(query.record, remaining)?;
-    inspected = inspected.saturating_add(edge_rows);
-    if edges_truncated {
+    let edge_scan = store.resolved_incident_edges_bounded(query.record, remaining)?;
+    inspected = inspected.saturating_add(edge_scan.rows_inspected);
+    let edges = edge_scan.edges;
+    let link_revisions = edge_scan.link_revisions;
+    if edge_scan.truncated {
         truncated = true;
         missing.push("scan limit reached while resolving incident edges".to_string());
+    }
+    // An edge row whose link record is absent from the ledger is a store
+    // inconsistency, not a stale edge — it drops from the answer as an
+    // explicit condition, never silently.
+    for (sid, revision) in &link_revisions {
+        if revision.is_none() {
+            missing.push(format!(
+                "link record `{sid}` produced edges but has no ledger row — store inconsistency"
+            ));
+        }
     }
     let mut edge_reports: Vec<serde_json::Value> = Vec::new();
     for resolved in edges {

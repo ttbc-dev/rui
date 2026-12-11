@@ -134,6 +134,22 @@ pub struct ResolvedIncidentEdge {
     pub to: Option<Node>,
 }
 
+/// Outcome of [`GraphStore::resolved_incident_edges_bounded`].
+#[derive(Debug)]
+pub struct ResolvedIncidentScan {
+    /// Fully resolved asserted incident edges — a prefix when cut.
+    pub edges: Vec<ResolvedIncidentEdge>,
+    /// Rows billed against the caller's scan budget.
+    pub rows_inspected: u64,
+    /// `true` when the budget cut the scan.
+    pub truncated: bool,
+    /// Latest committed `link` revision per consulted edge source id —
+    /// `None` when the edge's `link` ledger row is absent entirely (a
+    /// store inconsistency the caller must surface, not a stale edge to
+    /// silently drop).
+    pub link_revisions: BTreeMap<String, Option<String>>,
+}
+
 /// The graph store rooted at `graph/` under RUI_HOME.
 pub struct GraphStore {
     db: Database,
@@ -866,7 +882,7 @@ impl GraphStore {
         }
         let mut cypher = format!(
             "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq \
-             ORDER BY e.source_id, e.revision_seq DESC",
+             ORDER BY e.source_id, e.revision_seq DESC, e.id",
             rel_type(kind)
         );
         if let Some(max_rows) = max_rows {
@@ -943,24 +959,38 @@ impl GraphStore {
     /// Candidate edges are paged deterministically by
     /// `(edge.source_id, edge.revision_seq DESC, edge.id)`. Each distinct
     /// link source id is checked against its latest ledger revision with a
-    /// targeted lookup. Candidate rows, ledger rows returned by those
-    /// lookups, and two endpoint rows per kept edge all consume the budget.
-    /// Unrelated ledger records consume nothing. When the budget cuts the
-    /// scan, the returned prefix is incomplete and `truncated` is `true`.
+    /// targeted lookup; every issued lookup bills one row whether it hits
+    /// or not. Endpoint revisions are memoized for the call, so a shared
+    /// endpoint costs one lookup no matter the fan-out. Candidate rows and
+    /// targeted lookups consume the budget; unrelated ledger records
+    /// consume nothing. When the budget cuts the scan, the returned prefix
+    /// is incomplete and `truncated` is `true`.
+    ///
+    /// `link_revisions` reports, for each candidate link source id
+    /// consulted, its latest committed ledger revision — or `None` when
+    /// the edge's `link` record row is absent entirely (a store
+    /// inconsistency the caller must surface, not a stale edge to
+    /// silently drop).
     pub fn resolved_incident_edges_bounded(
         &self,
         source_id: &str,
         max_rows: u64,
-    ) -> Result<(Vec<ResolvedIncidentEdge>, u64, bool), RuiError> {
+    ) -> Result<ResolvedIncidentScan, RuiError> {
         const PAGE_SIZE: u64 = 64;
         if max_rows == 0 {
-            return Ok((Vec::new(), 0, true));
+            return Ok(ResolvedIncidentScan {
+                edges: Vec::new(),
+                rows_inspected: 0,
+                truncated: true,
+                link_revisions: BTreeMap::new(),
+            });
         }
 
         let mut conn = self.connect()?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));
-        let mut latest: HashMap<String, Option<u64>> = HashMap::new();
+        let mut latest: HashMap<String, Option<(u64, String)>> = HashMap::new();
+        let mut endpoints: HashMap<NodeId, Option<Node>> = HashMap::new();
         let mut edges = Vec::new();
         let mut inspected = 0u64;
         let mut truncated = false;
@@ -969,7 +999,20 @@ impl GraphStore {
         loop {
             let remaining = max_rows.saturating_sub(inspected);
             if remaining == 0 {
-                truncated = true;
+                // An exact budget fit is not proof of truncation: probe
+                // for one candidate past the consumed prefix, the same
+                // `LIMIT max+1` sentinel the sibling scans use.
+                let probe = conn
+                    .query_with_params(
+                        &format!(
+                            "MATCH (a)-[e]->(b) \
+                             WHERE a.source_id = $sid OR b.source_id = $sid OR e.source_id = $sid \
+                             RETURN e.id SKIP {offset} LIMIT 1"
+                        ),
+                        params.clone(),
+                    )
+                    .map_err(store_err)?;
+                truncated = !probe.rows.is_empty();
                 break;
             }
             // Reserve the worst case for one candidate row, one targeted
@@ -994,6 +1037,7 @@ impl GraphStore {
                 break;
             }
             let page_len = result.rows.len() as u64;
+            let mut processed = 0u64;
 
             for row in &result.rows {
                 if inspected >= max_rows {
@@ -1001,39 +1045,60 @@ impl GraphStore {
                     break;
                 }
                 inspected = inspected.saturating_add(1);
+                processed += 1;
                 let sid = prop_str(&row[1], "edge.source_id")?;
                 let seq = prop_u64(&row[2], "edge.revision_seq")?;
                 let current = if let Some(current) = latest.get(&sid) {
-                    *current
+                    current.clone()
                 } else {
                     if inspected >= max_rows {
                         truncated = true;
                         break;
                     }
-                    let current = latest_link_seq(&mut conn, &sid)?;
-                    if current.is_some() {
-                        inspected = inspected.saturating_add(1);
-                    }
-                    latest.insert(sid, current);
+                    let current = latest_link_revision(&mut conn, &sid)?;
+                    inspected = inspected.saturating_add(1);
+                    latest.insert(sid, current.clone());
                     current
                 };
-                if current != Some(seq) {
-                    continue;
+                match current {
+                    Some((latest_seq, _)) if latest_seq == seq => {}
+                    // Stale edge or edge whose link record row is absent;
+                    // both drop from the answer, and the map entry
+                    // distinguishes them for the caller.
+                    _ => continue,
                 }
                 let edge: Edge = read_payload(&row[0])?;
                 if !matches!(edge.state, EdgeState::Asserted) {
                     continue;
                 }
-                if max_rows.saturating_sub(inspected) < 2 {
+                // Endpoint rows bill per lookup issued; memoized hits
+                // cost nothing, so an edge binding already-resolved
+                // vertices survives a tight budget.
+                let needed = (!endpoints.contains_key(&edge.from)) as u64
+                    + (!endpoints.contains_key(&edge.to)) as u64;
+                if max_rows.saturating_sub(inspected) < needed {
                     truncated = true;
                     break;
                 }
-                let from = Self::node_at_with_conn(&mut conn, &edge.from)?;
-                let to = Self::node_at_with_conn(&mut conn, &edge.to)?;
-                inspected = inspected.saturating_add(2);
+                for id in [&edge.from, &edge.to] {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        endpoints.entry(id.clone())
+                    {
+                        let node = Self::node_at_with_conn(&mut conn, id)?;
+                        inspected = inspected.saturating_add(1);
+                        entry.insert(node);
+                    }
+                }
+                let from = endpoints[&edge.from].clone();
+                let to = endpoints[&edge.to].clone();
                 edges.push(ResolvedIncidentEdge { edge, from, to });
             }
 
+            // Fetched rows the budget left unprocessed were still read
+            // from the store — they count against the observed total.
+            if truncated {
+                inspected = inspected.saturating_add(page_len - processed);
+            }
             offset = offset.saturating_add(page_len);
             if truncated || page_len < page_size {
                 break;
@@ -1041,7 +1106,16 @@ impl GraphStore {
         }
 
         edges.sort_by(|a, b| a.edge.id.as_str().cmp(b.edge.id.as_str()));
-        Ok((edges, inspected, truncated))
+        let link_revisions = latest
+            .into_iter()
+            .map(|(sid, current)| (sid, current.map(|(_, revision)| revision)))
+            .collect();
+        Ok(ResolvedIncidentScan {
+            edges,
+            rows_inspected: inspected,
+            truncated,
+            link_revisions,
+        })
     }
 
     /// The node revision stored at a specific vertex id — edges carry
@@ -1791,23 +1865,31 @@ fn node_label(kind: NodeKind) -> &'static str {
     }
 }
 
-/// Latest `revision_seq` for one link-record source id. The record's
-/// current revision decides its edge set, not the greatest edge revision.
-/// This targeted lookup returns at most one ledger row.
-fn latest_link_seq(conn: &mut Connection, source_id: &str) -> Result<Option<u64>, RuiError> {
+/// Latest `(revision_seq, revision)` for one link-record source id. The
+/// record's current revision decides its edge set, not the greatest edge
+/// revision. This targeted lookup returns at most one ledger row.
+fn latest_link_revision(
+    conn: &mut Connection,
+    source_id: &str,
+) -> Result<Option<(u64, String)>, RuiError> {
     let mut params = BTreeMap::new();
     params.insert("sid".to_string(), v_str(source_id));
     let ledger = conn
         .query_with_params(
             "MATCH (r:Record {role: \"link\", source_id: $sid}) \
-             RETURN r.revision_seq ORDER BY r.revision_seq DESC LIMIT 1",
+             RETURN r.revision_seq, r.revision ORDER BY r.revision_seq DESC LIMIT 1",
             params,
         )
         .map_err(store_err)?;
     ledger
         .rows
         .first()
-        .map(|row| prop_u64(&row[0], "record.revision_seq"))
+        .map(|row| {
+            Ok((
+                prop_u64(&row[0], "record.revision_seq")?,
+                prop_str(&row[1], "record.revision")?,
+            ))
+        })
         .transpose()
 }
 

@@ -1993,6 +1993,32 @@ fn explain_coverage_over_cap_is_bounded_and_named() {
 }
 
 #[test]
+fn explain_exact_fit_budget_is_not_truncated() {
+    // A cap exactly equal to the full scan cost is a complete scan, not
+    // a cut one — the sentinel probe must distinguish it from a real
+    // truncation instead of reporting `truncated` unconditionally.
+    let (_dir, home) = synced_home(&mut populated_source());
+    let store = reader(&home);
+    let run = |record: &str, cap: u64| {
+        query::explain_bounded(
+            &store,
+            &home.path().join("objects/sha256"),
+            &query::ExplainQuery { record },
+            cap,
+        )
+        .unwrap()
+    };
+    for record in ["repair-a", "repair-b"] {
+        let full = run(record, u64::MAX);
+        assert!(!full.truncated, "{record}");
+        let fit = run(record, full.rows_inspected);
+        assert!(!fit.truncated, "{record}: exact fit reported truncated");
+        assert_eq!(fit.status, rui::output::AnswerStatus::Answered, "{record}");
+        assert_eq!(fit.bundles, full.bundles, "{record}");
+    }
+}
+
+#[test]
 fn explain_unresolvable_artifact_is_distinguished() {
     let (_dir, home) = synced_home(&mut populated_source());
     // Replace the cited object file with a directory — the read fails
