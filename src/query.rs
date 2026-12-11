@@ -1553,13 +1553,24 @@ pub fn explain_bounded(
             CoverageScope::Revision {
                 source_id,
                 revision,
-            } if source_id.as_str() == query.record => {
+            } if source_id.as_str() == query.record
+                || link_revisions.contains_key(source_id.as_str()) =>
+            {
                 // Only a gap that can hide evidence this answer uses is
-                // a missing condition: the presented `latest` revision,
-                // or a revision that never committed (possibly newer).
-                // A gap naming a committed older revision does not
-                // threaten the current view — warn like history does.
-                let committed_older = if revision.as_str() != latest.revision.as_str() {
+                // a missing condition: for the queried record, the
+                // presented `latest` revision or a revision that never
+                // committed (possibly newer); for a link record the edge
+                // scan consulted, the committed revision the presented
+                // edges were read against or a never-committed one — a
+                // withheld newer link revision would leave stale edges
+                // presented as current. A gap naming a committed older
+                // revision does not threaten the view — warn.
+                let presented = if source_id.as_str() == query.record {
+                    Some(latest.revision.as_str())
+                } else {
+                    link_revisions[source_id.as_str()].as_deref()
+                };
+                let committed_older = if presented.is_some_and(|p| revision.as_str() != p) {
                     if inspected >= max_rows {
                         truncated = true;
                         missing.push(
@@ -1567,12 +1578,8 @@ pub fn explain_bounded(
                         );
                         false
                     } else {
-                        let exists =
-                            store.record_revision_exists(query.record, revision.as_str())?;
-                        if exists {
-                            inspected = inspected.saturating_add(1);
-                        }
-                        exists
+                        inspected = inspected.saturating_add(1);
+                        store.record_revision_exists(source_id.as_str(), revision.as_str())?
                     }
                 } else {
                     false

@@ -2019,6 +2019,47 @@ fn explain_exact_fit_budget_is_not_truncated() {
 }
 
 #[test]
+fn explain_link_revision_gap_is_missing_not_a_warning() {
+    // A revision gap on a link record whose edges the answer presents
+    // can hide a newer revision those edges were read against — the
+    // presented set may be stale, so the gap is a missing condition, not
+    // an unrelated-record warning.
+    let (_dir, home) = synced_home(&mut populated_source());
+    let full = explain_report(&home, "repair-a");
+    assert_eq!(full.status, rui::output::AnswerStatus::Answered);
+    let link_sid = full.bundles[0]["edges"][0]["edge"]["provenance"]["identity"]["source_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    commit_coverage(
+        &home,
+        vec![rui::model::Coverage {
+            class: rui::model::EvidenceClass::Relation,
+            code: CoverageCode::SourceUnavailable,
+            scope: CoverageScope::Revision {
+                source_id: rui::model::SourceId(link_sid.clone()),
+                // Names a revision that never committed — possibly newer
+                // than the one the presented edges were read against.
+                revision: rui::model::Revision("r999".to_string()),
+            },
+            reason: "link revision withheld".to_string(),
+        }],
+    );
+
+    let report = explain_report(&home, "repair-a");
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains(&link_sid)),
+        "missing: {:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
 fn explain_unresolvable_artifact_is_distinguished() {
     let (_dir, home) = synced_home(&mut populated_source());
     // Replace the cited object file with a directory — the read fails
