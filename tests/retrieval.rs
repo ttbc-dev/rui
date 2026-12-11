@@ -61,6 +61,142 @@ fn explain_source() -> FixtureSource {
     source
 }
 
+/// A deterministic synthetic export with `edge_count` distinct asserted
+/// links from `f-plain` to `inv-1`. It starts from the committed explain
+/// fixture and pages the generated records at the contractual hard maximum.
+/// The high-fan-out regression uses more links than `MAX_ROWS_SCANNED`.
+fn explain_high_fanout_source(edge_count: usize) -> FixtureSource {
+    let mut source = FixtureSource::new();
+    source.push_artifact(
+        "observations",
+        doc("artifacts/fetch-observations.json"),
+        fs::read(fixture_dir().join("artifacts/observations.json")).unwrap(),
+    );
+
+    let mut base: Value = serde_json::from_slice(&doc("retrieval/explain.json")).unwrap();
+    let populated: Value = serde_json::from_slice(&doc("populated/export-page-01.json")).unwrap();
+    let invariant = populated["envelope"]["result"]["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["source_id"] == "inv-1")
+        .unwrap()
+        .clone();
+    let artifact_sha = base["envelope"]["result"]["artifacts"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    base["envelope"]["result"]["entities"]
+        .as_array_mut()
+        .unwrap()
+        .push(invariant);
+
+    let mut links = Vec::with_capacity(edge_count);
+    for i in 0..edge_count {
+        let source_id = format!("fanout-link-{i:04}");
+        let body = serde_json::json!({
+            "record_kind": "link",
+            "source_id": source_id,
+            "revision": "r1",
+            "revision_seq": 1,
+            "work_id": "work-ledger-check",
+            "assertion": {"kind": "observed"},
+            "source_refs": [{
+                "artifact_id": "observations",
+                "sha256": artifact_sha,
+                "locator": {"kind": "json_pointer", "pointer": format!("/{source_id}/r1")}
+            }],
+            "operation": "link",
+            "relation": "finding_violates_invariant",
+            "from": {"source_id": "f-plain", "revision": "r1"},
+            "to": {"source_id": "inv-1", "revision": "r1"}
+        });
+        let body_json = format!("{}\n", serde_json::to_string(&body).unwrap());
+        links.push(serde_json::json!({
+            "source_id": source_id,
+            "revision": "r1",
+            "revision_seq": 1,
+            "change_seq": 100 + i as u64,
+            "body_json": body_json,
+            "body_sha256": rui::protocol::sha256(body_json.as_bytes())
+        }));
+    }
+
+    let result = &base["envelope"]["result"];
+    let entities = result["entities"].as_array().unwrap().clone();
+    let artifacts = result["artifacts"].as_array().unwrap().clone();
+    let gaps = result["gaps"].as_array().unwrap().clone();
+    let mut pages = Vec::new();
+    let mut entities = entities.into_iter();
+    let mut links = links.into_iter();
+    let mut first = true;
+    loop {
+        let mut page_entities = Vec::new();
+        let mut page_links = Vec::new();
+        if first {
+            page_entities.extend(entities.by_ref());
+        }
+        let remaining = 500usize.saturating_sub(page_entities.len());
+        page_links.extend(links.by_ref().take(remaining));
+        if page_entities.is_empty() && page_links.is_empty() {
+            break;
+        }
+        let record_key = |record: &Value| {
+            (
+                record["change_seq"].as_u64().unwrap(),
+                record["source_id"].as_str().unwrap().to_owned(),
+                record["revision"].as_str().unwrap().to_owned(),
+            )
+        };
+        page_entities.sort_by_key(|record| record_key(record));
+        page_links.sort_by_key(|record| record_key(record));
+        pages.push((page_entities, page_links, first));
+        first = false;
+    }
+
+    let page_count = pages.len();
+    for (index, (entities, links, first)) in pages.into_iter().enumerate() {
+        let mut page = base.clone();
+        let last = index + 1 == page_count;
+        page["request"] = serde_json::json!({
+            "protocol_version": "rui-evidence/1",
+            "after": null,
+            "cursor": if index == 0 { None } else { Some(format!("fanout-page-{index}")) },
+            "limit": 500
+        });
+        page["envelope"]["as_of"] = serde_json::json!(10_000);
+        let result = &mut page["envelope"]["result"];
+        result["snapshot_id"] = serde_json::json!("snapshot-explain-fanout");
+        result["snapshot_seq"] = serde_json::json!(10_000);
+        result["retained_from_seq"] = serde_json::json!(1);
+        result["after_seq"] = serde_json::Value::Null;
+        result["entities"] = serde_json::json!(entities);
+        result["links"] = serde_json::json!(links);
+        result["artifacts"] = if first {
+            serde_json::json!(artifacts.clone())
+        } else {
+            serde_json::json!([])
+        };
+        result["gaps"] = if first {
+            serde_json::json!(gaps.clone())
+        } else {
+            serde_json::json!([])
+        };
+        result["next_cursor"] = if last {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(format!("fanout-page-{}", index + 1))
+        };
+        result["checkpoint"] = if last {
+            serde_json::json!("checkpoint-explain-fanout")
+        } else {
+            serde_json::Value::Null
+        };
+        source.push_export_doc(serde_json::to_vec(&page).unwrap());
+    }
+    source
+}
+
 fn init_home() -> (tempfile::TempDir, Home) {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::resolve(Some(dir.path().join("rui-home")), None, None, None).unwrap();
@@ -1696,6 +1832,259 @@ fn explain_scan_cap_truncates_endpoint_resolution() {
             .missing_conditions
             .iter()
             .any(|m| m.contains("scan limit"))
+    );
+}
+
+#[test]
+fn explain_unrelated_ledger_growth_does_not_consume_scan_budget() {
+    let (_dir, home) = synced_home(&mut populated_source());
+    let small = explain_report(&home, "repair-a");
+    assert!(!small.truncated);
+
+    // More unrelated link revisions than the entire explain scan budget.
+    // The old path charged them once through ledger_rows and again through
+    // latest_link_seqs, truncating before endpoint resolution.
+    let mut store = GraphStore::open(&home.path().join("graph")).unwrap();
+    let state = store.source_state().unwrap().unwrap();
+    let records: Vec<RecordRevision> = (0..2001)
+        .map(|i| RecordRevision {
+            source_id: format!("unrelated-link-{i:04}"),
+            revision: "r1".to_string(),
+            revision_seq: 1000 + i as u64,
+            body_sha256: format!("{i:064x}"),
+            link: Some(RecordLink {
+                relation: "round_has_repair".to_string(),
+                from_source_id: "unrelated-round".to_string(),
+                from_revision: "r1".to_string(),
+                to_source_id: format!("unrelated-repair-{i:04}"),
+                to_revision: "r1".to_string(),
+                tombstone: false,
+            }),
+        })
+        .collect();
+    let batch = EvidenceBatch {
+        installation: InstallationId(state.installation_id.clone()),
+        epoch: StoreEpoch(state.store_epoch.clone()),
+        snapshot_seq: state.snapshot_seq,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        coverage: Vec::new(),
+    };
+    let mut source_state = state.clone();
+    source_state.record_count = records.len() as u64;
+    store
+        .commit(&CommitInput {
+            batch: &batch,
+            records: &records,
+            source_state: &source_state,
+        })
+        .unwrap();
+    drop(store);
+
+    let large = explain_report(&home, "repair-a");
+    assert_eq!(large.bundles, small.bundles);
+    assert_eq!(large.status, small.status);
+    assert_eq!(large.rows_inspected, small.rows_inspected);
+    assert!(!large.truncated);
+    assert!(large.rows_inspected < query::MAX_ROWS_SCANNED);
+}
+
+#[test]
+fn explain_high_fanout_is_bounded_and_explicit() {
+    let edge_count = query::MAX_ROWS_SCANNED as usize + 100;
+    let (_dir, home) = init_home();
+    let limits = Limits {
+        records_per_page: 500,
+        ..Limits::default()
+    };
+    sync::sync(&home, &mut explain_high_fanout_source(edge_count), &limits).unwrap();
+
+    let report = explain_report(&home, "f-plain");
+    assert!(report.truncated);
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(report.rows_inspected <= query::MAX_ROWS_SCANNED);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached while resolving incident edges")),
+        "{:?}",
+        report.missing_conditions
+    );
+    let edges = report.bundles[0]["edges"].as_array().unwrap();
+    assert!(
+        !edges.is_empty(),
+        "high fan-out must retain a resolved prefix"
+    );
+    assert!(edges.len() < edge_count);
+    for edge in edges {
+        assert_eq!(edge["edge"]["provenance"]["identity"]["revision"], "r1");
+        assert_eq!(edge["edge"]["provenance"]["identity"]["revision_seq"], 1);
+        assert_eq!(edge["from"]["source_id"], "f-plain");
+        assert_eq!(edge["from"]["revision"], "r1");
+        assert_eq!(edge["to"]["source_id"], "inv-1");
+        assert_eq!(edge["to"]["revision"], "r1");
+    }
+
+    let again = explain_report(&home, "f-plain");
+    assert_eq!(again.bundles, report.bundles);
+    assert_eq!(again.rows_inspected, report.rows_inspected);
+}
+
+/// Commit extra coverage rows into an already-synced home.
+fn commit_coverage(home: &Home, coverage: Vec<rui::model::Coverage>) {
+    let mut store = GraphStore::open(&home.path().join("graph")).unwrap();
+    let state = store.source_state().unwrap().unwrap();
+    let batch = EvidenceBatch {
+        installation: InstallationId(state.installation_id.clone()),
+        epoch: StoreEpoch(state.store_epoch.clone()),
+        snapshot_seq: state.snapshot_seq,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        coverage,
+    };
+    let mut ss = state.clone();
+    ss.record_count = 0;
+    store
+        .commit(&CommitInput {
+            batch: &batch,
+            records: &[],
+            source_state: &ss,
+        })
+        .unwrap();
+}
+
+#[test]
+fn explain_coverage_over_cap_is_bounded_and_named() {
+    // The coverage read shares the bounded scan: more coverage rows than
+    // the whole budget must cut the coverage scan at the cap, report
+    // rows within it, and name coverage — not the record — as the cause.
+    let (_dir, home) = synced_home(&mut populated_source());
+    commit_coverage(
+        &home,
+        (0..2001)
+            .map(|i| rui::model::Coverage {
+                class: rui::model::EvidenceClass::History,
+                code: CoverageCode::RetentionExpired,
+                scope: CoverageScope::History {
+                    before_seq: 10_000 + i,
+                },
+                reason: format!("synthetic gap {i}"),
+            })
+            .collect(),
+    );
+
+    let report = explain_report(&home, "repair-a");
+    assert!(report.truncated);
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report.rows_inspected <= query::MAX_ROWS_SCANNED,
+        "rows_inspected {} exceeded the cap",
+        report.rows_inspected
+    );
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains("scan limit reached while scanning coverage")),
+        "{:?}",
+        report.missing_conditions
+    );
+}
+
+#[test]
+fn explain_exact_fit_budget_is_not_truncated() {
+    // A cap exactly equal to the full scan cost is a complete scan, not
+    // a cut one — the sentinel probe must distinguish it from a real
+    // truncation instead of reporting `truncated` unconditionally.
+    let (_dir, home) = synced_home(&mut populated_source());
+    let store = reader(&home);
+    let run = |record: &str, cap: u64| {
+        query::explain_bounded(
+            &store,
+            &home.path().join("objects/sha256"),
+            &query::ExplainQuery { record },
+            cap,
+        )
+        .unwrap()
+    };
+    for record in ["repair-a", "repair-b"] {
+        let full = run(record, u64::MAX);
+        assert!(!full.truncated, "{record}");
+        let fit = run(record, full.rows_inspected);
+        assert!(!fit.truncated, "{record}: exact fit reported truncated");
+        assert_eq!(fit.status, rui::output::AnswerStatus::Answered, "{record}");
+        assert_eq!(fit.bundles, full.bundles, "{record}");
+    }
+
+    // An edgeless record: its edge scan costs zero billed rows, so the
+    // exact-fit cap reaches the scan with `remaining == 0`. Even then a
+    // sentinel probe must distinguish "no incident edges" from a real
+    // cut — the record keeps its (gap-explained) incomplete status but
+    // must not gain a truncation it does not have.
+    let (_dir2, home2) = synced_home(&mut explain_source());
+    let store2 = reader(&home2);
+    let full = query::explain_bounded(
+        &store2,
+        &home2.path().join("objects/sha256"),
+        &query::ExplainQuery { record: "f-plain" },
+        u64::MAX,
+    )
+    .unwrap();
+    assert!(!full.truncated);
+    let fit = query::explain_bounded(
+        &store2,
+        &home2.path().join("objects/sha256"),
+        &query::ExplainQuery { record: "f-plain" },
+        full.rows_inspected,
+    )
+    .unwrap();
+    assert!(
+        !fit.truncated,
+        "edgeless record: exact fit reported truncated"
+    );
+    assert_eq!(fit.status, full.status);
+    assert_eq!(fit.bundles, full.bundles);
+}
+
+#[test]
+fn explain_link_revision_gap_is_missing_not_a_warning() {
+    // A revision gap on a link record whose edges the answer presents
+    // can hide a newer revision those edges were read against — the
+    // presented set may be stale, so the gap is a missing condition, not
+    // an unrelated-record warning.
+    let (_dir, home) = synced_home(&mut populated_source());
+    let full = explain_report(&home, "repair-a");
+    assert_eq!(full.status, rui::output::AnswerStatus::Answered);
+    let link_sid = full.bundles[0]["edges"][0]["edge"]["provenance"]["identity"]["source_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    commit_coverage(
+        &home,
+        vec![rui::model::Coverage {
+            class: rui::model::EvidenceClass::Relation,
+            code: CoverageCode::SourceUnavailable,
+            scope: CoverageScope::Revision {
+                source_id: rui::model::SourceId(link_sid.clone()),
+                // Names a revision that never committed — possibly newer
+                // than the one the presented edges were read against.
+                revision: rui::model::Revision("r999".to_string()),
+            },
+            reason: "link revision withheld".to_string(),
+        }],
+    );
+
+    let report = explain_report(&home, "repair-a");
+    assert_eq!(report.status, rui::output::AnswerStatus::Incomplete);
+    assert!(
+        report
+            .missing_conditions
+            .iter()
+            .any(|m| m.contains(&link_sid)),
+        "missing: {:?}",
+        report.missing_conditions
     );
 }
 

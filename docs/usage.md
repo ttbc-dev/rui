@@ -196,6 +196,26 @@ incident edges. `repair-b` answers `answered` with its `observations`
 artifact citation resolved and its incident edges — `HasRemediation`
 from its run, `Addresses` onto the finding, `Validates` from the check.
 
+`explain` looks up the requested ledger record and each candidate edge's
+link revision by source ID. It pages candidate edges in `(link source_id,
+revision_seq DESC, edge ID)` order and resolves their endpoints within the
+same 2,000-row budget. `rows_inspected` counts coverage rows, candidate
+edge rows, and every issued targeted lookup — the record and its vertex,
+link revisions, edge endpoints, artifact citation reads, and revision-gap
+checks — at one row per lookup, hit or miss. Indexes on record source IDs,
+node source IDs, and node IDs keep these lookups' physical cost
+proportional to the billed rows. Unrelated ledger history does not consume this budget.
+
+If high fan-out exceeds the budget, `explain` keeps a resolved prefix, sets
+`truncated: true`, reports `incomplete`, and adds a scan-limit condition.
+The prefix is not the complete incident set. Revision selection is
+unchanged: only asserted edges from each link's latest ledger revision are
+shown, and endpoints keep their bound revisions.
+
+The regression test `explain_high_fanout_is_bounded_and_explicit` builds a
+synthetic export with 2,100 links from `retrieval/explain.json`. Reproduce
+it with `cargo test --locked explain_high_fanout_is_bounded_and_explicit`.
+
 `--limit N` (history, recall) bounds answer bundles to 1–20, default 5;
 truncated answers set `truncated: true` and report `dropped_bundles`.
 
