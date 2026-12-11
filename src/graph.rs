@@ -187,6 +187,10 @@ impl GraphStore {
         // DDL; the writer open declares it once, and `IF NOT EXISTS`
         // keeps every later open idempotent.
         let mut conn = db.connect().map_err(store_err)?;
+        // The DDL below mutates the store, so the version gate runs first:
+        // a store written by a newer schema must be refused here — before
+        // open touches it — not after indexes have been written into it.
+        check_schema_version(&mut conn)?;
         for ddl in [
             "CREATE INDEX IF NOT EXISTS rui_record_source_id FOR (r:Record) ON (r.source_id)",
             "CREATE INDEX IF NOT EXISTS rui_node_source_id FOR (n:Node) ON (n.source_id)",
@@ -2036,7 +2040,9 @@ mod tests {
 
     /// A store written by a newer schema must be refused on every read
     /// path: `connect` is the funnel, so the version gate cannot be
-    /// bypassed by a read that never asks `source_state` first.
+    /// bypassed by a read that never asks `source_state` first. The
+    /// writer `open` additionally refuses up front, before its index DDL
+    /// could mutate a store this build must not touch.
     #[test]
     fn newer_schema_version_is_refused_on_every_read_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2047,7 +2053,8 @@ mod tests {
             conn.query("CREATE (s:SourceState {id: 'source', schema_version: 2})")
                 .unwrap();
         }
-        let store = GraphStore::open(&graph_dir).unwrap();
+        assert!(GraphStore::open(&graph_dir).is_err());
+        let store = GraphStore::open_read_only(&graph_dir).unwrap();
         assert!(store.source_state().is_err());
         assert!(store.ledger_rows().is_err());
         assert!(store.stored_index().is_err());
