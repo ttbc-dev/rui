@@ -149,10 +149,11 @@ lacked entirely.
   71 declared coverage rows remain. See
   [taisan#680](https://github.com/ttbc-dev/taisan/issues/680) and
   [rui#84](https://github.com/ttbc-dev/rui/issues/84).
-- **Retrieval scalability** — needs work: at 5,492 ledger records,
-  `explain`/`history`/`recall` hit the `MAX_ROWS_SCANNED` bound and return
-  `truncated` before incident edges resolve. The subgraph above was
-  verified in the stored graph, not via CLI traversal. See
+- **Retrieval scalability** — `explain` now uses targeted record and
+  link-revision lookups plus bounded incident-edge pages, so unrelated
+  ledger growth does not spend its scan budget. High fan-out still returns
+  a deterministic prefix with `truncated: true`. `history` and `recall`
+  were not changed by this fix. See
   [rui#83](https://github.com/ttbc-dev/rui/issues/83).
 - **Sync cost** — the producer export rebuilds full history per page; the
   last sync needed ~63 minutes and an explicit `sync_deadline_secs` raise.

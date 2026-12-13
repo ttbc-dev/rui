@@ -125,6 +125,31 @@ pub struct LinkRow {
     pub tombstone: bool,
 }
 
+/// One currently asserted incident edge together with the exact endpoint
+/// revisions it binds. Missing endpoints remain explicit `None` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIncidentEdge {
+    pub edge: Edge,
+    pub from: Option<Node>,
+    pub to: Option<Node>,
+}
+
+/// Outcome of [`GraphStore::resolved_incident_edges_bounded`].
+#[derive(Debug)]
+pub struct ResolvedIncidentScan {
+    /// Fully resolved asserted incident edges — a prefix when cut.
+    pub edges: Vec<ResolvedIncidentEdge>,
+    /// Rows billed against the caller's scan budget.
+    pub rows_inspected: u64,
+    /// `true` when the budget cut the scan.
+    pub truncated: bool,
+    /// Latest committed `link` revision per consulted edge source id —
+    /// `None` when the edge's `link` ledger row is absent entirely (a
+    /// store inconsistency the caller must surface, not a stale edge to
+    /// silently drop).
+    pub link_revisions: BTreeMap<String, Option<String>>,
+}
+
 /// The graph store rooted at `graph/` under RUI_HOME.
 pub struct GraphStore {
     db: Database,
@@ -154,6 +179,25 @@ impl GraphStore {
                 RuiError::store(format!("open graph store: {e}"))
             }
         })?;
+        // Targeted `source_id`/`id` lookups bill a bounded row count, but
+        // without an index the engine still scans the whole label — the
+        // billed budget stays constant while real query time grows with
+        // unrelated ledger history. The index keeps the physical seek
+        // proportional to the billed rows. Read-only opens cannot run
+        // DDL; the writer open declares it once, and `IF NOT EXISTS`
+        // keeps every later open idempotent.
+        let mut conn = db.connect().map_err(store_err)?;
+        // The DDL below mutates the store, so the version gate runs first:
+        // a store written by a newer schema must be refused here — before
+        // open touches it — not after indexes have been written into it.
+        check_schema_version(&mut conn)?;
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS rui_record_source_id FOR (r:Record) ON (r.source_id)",
+            "CREATE INDEX IF NOT EXISTS rui_node_source_id FOR (n:Node) ON (n.source_id)",
+            "CREATE INDEX IF NOT EXISTS rui_node_id FOR (n:Node) ON (n.id)",
+        ] {
+            conn.query(ddl).map_err(store_err)?;
+        }
         Ok(Self { db })
     }
 
@@ -339,20 +383,50 @@ impl GraphStore {
         let result = conn
             .query("MATCH (r:Record) RETURN r.source_id, r.revision, r.revision_seq, r.body_sha256, r.role, r.local_id")
             .map_err(store_err)?;
+        result.rows.iter().map(|row| read_ledger_row(row)).collect()
+    }
+
+    /// The greatest stored revision of one record. The source-id lookup is
+    /// targeted, so unrelated ledger growth does not enter an `explain`
+    /// scan budget.
+    pub fn latest_record(&self, source_id: &str) -> Result<Option<LedgerRow>, RuiError> {
+        let mut conn = self.connect()?;
+        let mut params = BTreeMap::new();
+        params.insert("sid".to_string(), v_str(source_id));
+        let result = conn
+            .query_with_params(
+                "MATCH (r:Record {source_id: $sid}) \
+                 RETURN r.source_id, r.revision, r.revision_seq, r.body_sha256, r.role, r.local_id \
+                 ORDER BY r.revision_seq DESC LIMIT 1",
+                params,
+            )
+            .map_err(store_err)?;
         result
             .rows
-            .iter()
-            .map(|row| {
-                Ok(LedgerRow {
-                    source_id: prop_str(&row[0], "record.source_id")?,
-                    revision: prop_str(&row[1], "record.revision")?,
-                    revision_seq: prop_u64(&row[2], "record.revision_seq")?,
-                    body_sha256: prop_str(&row[3], "record.body_sha256")?,
-                    role: prop_str(&row[4], "record.role")?,
-                    local_id: prop_opt_str(&row[5], "record.local_id")?,
-                })
-            })
-            .collect()
+            .first()
+            .map(|row| read_ledger_row(row))
+            .transpose()
+    }
+
+    /// Whether one exact record revision is committed. `explain` uses this
+    /// to distinguish an older committed revision gap from a gap that can
+    /// still hide the current answer, without loading the whole ledger.
+    pub fn record_revision_exists(
+        &self,
+        source_id: &str,
+        revision: &str,
+    ) -> Result<bool, RuiError> {
+        let mut conn = self.connect()?;
+        let mut params = BTreeMap::new();
+        params.insert("sid".to_string(), v_str(source_id));
+        params.insert("rev".to_string(), v_str(revision));
+        let result = conn
+            .query_with_params(
+                "MATCH (r:Record {source_id: $sid, revision: $rev}) RETURN r.revision_seq LIMIT 1",
+                params,
+            )
+            .map_err(store_err)?;
+        Ok(!result.rows.is_empty())
     }
 
     /// The `StoredIndex` normalize consumes in P4: node identities mapped
@@ -646,7 +720,7 @@ impl GraphStore {
         }
         let mut cypher = "MATCH (c:Coverage) RETURN c.payload ORDER BY c.key".to_string();
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -713,7 +787,7 @@ impl GraphStore {
             node_label(kind)
         );
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -827,11 +901,11 @@ impl GraphStore {
         }
         let mut cypher = format!(
             "MATCH ()-[e:{}]->() RETURN e.payload, e.source_id, e.revision_seq \
-             ORDER BY e.source_id, e.revision_seq DESC",
+             ORDER BY e.source_id, e.revision_seq DESC, e.id",
             rel_type(kind)
         );
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -898,36 +972,163 @@ impl GraphStore {
         Ok((edges, inspected, truncated))
     }
 
-    /// Every currently-asserted edge incident to a record: edges whose
-    /// `from` or `to` endpoint is any revision of the record (endpoints
-    /// bind specific revisions; the record is the logical identity), or
-    /// whose own provenance `source_id` is the record (a binding record
-    /// explains through the edges it produced). Selected by the same
-    /// latest-ledger-revision rule as [`Self::asserted_edges`], so
-    /// tombstoned and superseded edges are excluded.
+    /// Currently asserted edges incident to a record, resolved together
+    /// with their exact endpoint revisions under one row budget.
     ///
-    /// The returned row count covers every row this call read — the
-    /// link-ledger pass plus all edge rows the endpoint predicate
-    /// scanned. That differs from [`Self::asserted_edges`], whose count
-    /// covers only the ledger pass and leaves kept-edge accounting to
-    /// its callers.
-    pub fn incident_edges(&self, source_id: &str) -> Result<(Vec<Edge>, u64), RuiError> {
+    /// Candidate edges are paged deterministically by
+    /// `(edge.source_id, edge.revision_seq DESC, edge.id)`. Each distinct
+    /// link source id is checked against its latest ledger revision with a
+    /// targeted lookup; every issued lookup bills one row whether it hits
+    /// or not. Endpoint revisions are memoized for the call, so a shared
+    /// endpoint costs one lookup no matter the fan-out. Candidate rows and
+    /// targeted lookups consume the budget; unrelated ledger records
+    /// consume nothing. When the budget cuts the scan, the returned prefix
+    /// is incomplete and `truncated` is `true`.
+    ///
+    /// `link_revisions` reports, for each candidate link source id
+    /// consulted, its latest committed ledger revision — or `None` when
+    /// the edge's `link` record row is absent entirely (a store
+    /// inconsistency the caller must surface, not a stale edge to
+    /// silently drop).
+    pub fn resolved_incident_edges_bounded(
+        &self,
+        source_id: &str,
+        max_rows: u64,
+    ) -> Result<ResolvedIncidentScan, RuiError> {
+        const PAGE_SIZE: u64 = 64;
+        // No special-casing `max_rows == 0`: the loop's `remaining == 0`
+        // probe still distinguishes "no incident edges" (complete) from
+        // "edges exist but the budget never let us look" (cut).
         let mut conn = self.connect()?;
-        let (latest, scanned) = latest_link_seqs(&mut conn)?;
         let mut params = BTreeMap::new();
         params.insert("sid".to_string(), v_str(source_id));
-        let result = conn
-            .query_with_params(
-                "MATCH (a)-[e]->(b) WHERE a.source_id = $sid OR b.source_id = $sid \
-                 OR e.source_id = $sid RETURN e.payload, e.source_id, e.revision_seq",
-                params,
-            )
-            .map_err(store_err)?;
-        let mut edges = select_current_edges(&latest, &result.rows)?;
-        edges.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
-        // Honest scan accounting: the link-ledger pass plus every edge
-        // row the predicate read.
-        Ok((edges, scanned + result.rows.len() as u64))
+        let mut latest: HashMap<String, Option<(u64, String)>> = HashMap::new();
+        let mut endpoints: HashMap<NodeId, Option<Node>> = HashMap::new();
+        let mut edges = Vec::new();
+        let mut inspected = 0u64;
+        let mut truncated = false;
+        let mut offset = 0u64;
+
+        loop {
+            let remaining = max_rows.saturating_sub(inspected);
+            if remaining == 0 {
+                // An exact budget fit is not proof of truncation: probe
+                // for one candidate past the consumed prefix, the same
+                // `LIMIT max+1` sentinel the sibling scans use.
+                let probe = conn
+                    .query_with_params(
+                        &format!(
+                            "MATCH (a)-[e]->(b) \
+                             WHERE a.source_id = $sid OR b.source_id = $sid OR e.source_id = $sid \
+                             RETURN e.id SKIP {offset} LIMIT 1"
+                        ),
+                        params.clone(),
+                    )
+                    .map_err(store_err)?;
+                truncated = !probe.rows.is_empty();
+                break;
+            }
+            // Reserve the worst case for one candidate row, one targeted
+            // ledger row, and two endpoint rows. Small tails still probe
+            // one candidate so an exact end-of-scan is not guessed.
+            let page_size = if remaining >= 4 {
+                PAGE_SIZE.min(remaining / 4)
+            } else {
+                1
+            };
+            let cypher = format!(
+                "MATCH (a)-[e]->(b) \
+                 WHERE a.source_id = $sid OR b.source_id = $sid OR e.source_id = $sid \
+                 RETURN e.payload, e.source_id, e.revision_seq \
+                 ORDER BY e.source_id, e.revision_seq DESC, e.id \
+                 SKIP {offset} LIMIT {page_size}"
+            );
+            let result = conn
+                .query_with_params(&cypher, params.clone())
+                .map_err(store_err)?;
+            if result.rows.is_empty() {
+                break;
+            }
+            let page_len = result.rows.len() as u64;
+            let mut processed = 0u64;
+
+            for row in &result.rows {
+                if inspected >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                inspected = inspected.saturating_add(1);
+                processed += 1;
+                let sid = prop_str(&row[1], "edge.source_id")?;
+                let seq = prop_u64(&row[2], "edge.revision_seq")?;
+                let current = if let Some(current) = latest.get(&sid) {
+                    current.clone()
+                } else {
+                    if inspected >= max_rows {
+                        truncated = true;
+                        break;
+                    }
+                    let current = latest_link_revision(&mut conn, &sid)?;
+                    inspected = inspected.saturating_add(1);
+                    latest.insert(sid, current.clone());
+                    current
+                };
+                match current {
+                    Some((latest_seq, _)) if latest_seq == seq => {}
+                    // Stale edge or edge whose link record row is absent;
+                    // both drop from the answer, and the map entry
+                    // distinguishes them for the caller.
+                    _ => continue,
+                }
+                let edge: Edge = read_payload(&row[0])?;
+                if !matches!(edge.state, EdgeState::Asserted) {
+                    continue;
+                }
+                // Endpoint rows bill per lookup issued; memoized hits
+                // cost nothing, so an edge binding already-resolved
+                // vertices survives a tight budget.
+                let needed = (!endpoints.contains_key(&edge.from)) as u64
+                    + (!endpoints.contains_key(&edge.to)) as u64;
+                if max_rows.saturating_sub(inspected) < needed {
+                    truncated = true;
+                    break;
+                }
+                for id in [&edge.from, &edge.to] {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        endpoints.entry(id.clone())
+                    {
+                        let node = Self::node_at_with_conn(&mut conn, id)?;
+                        inspected = inspected.saturating_add(1);
+                        entry.insert(node);
+                    }
+                }
+                let from = endpoints[&edge.from].clone();
+                let to = endpoints[&edge.to].clone();
+                edges.push(ResolvedIncidentEdge { edge, from, to });
+            }
+
+            // Fetched rows the budget left unprocessed were still read
+            // from the store — they count against the observed total.
+            if truncated {
+                inspected = inspected.saturating_add(page_len - processed);
+            }
+            offset = offset.saturating_add(page_len);
+            if truncated || page_len < page_size {
+                break;
+            }
+        }
+
+        edges.sort_by(|a, b| a.edge.id.as_str().cmp(b.edge.id.as_str()));
+        let link_revisions = latest
+            .into_iter()
+            .map(|(sid, current)| (sid, current.map(|(_, revision)| revision)))
+            .collect();
+        Ok(ResolvedIncidentScan {
+            edges,
+            rows_inspected: inspected,
+            truncated,
+            link_revisions,
+        })
     }
 
     /// The node revision stored at a specific vertex id — edges carry
@@ -936,6 +1137,10 @@ impl GraphStore {
     /// record's current revision).
     pub fn node_at(&self, id: &NodeId) -> Result<Option<Node>, RuiError> {
         let mut conn = self.connect()?;
+        Self::node_at_with_conn(&mut conn, id)
+    }
+
+    fn node_at_with_conn(conn: &mut Connection, id: &NodeId) -> Result<Option<Node>, RuiError> {
         let mut params = BTreeMap::new();
         params.insert("id".to_string(), v_str(id.as_str()));
         let result = conn
@@ -993,7 +1198,7 @@ impl GraphStore {
              ORDER BY r.source_id, r.revision_seq DESC"
         );
         if let Some(max_rows) = max_rows {
-            cypher.push_str(&format!(" LIMIT {}", max_rows.saturating_add(1)));
+            cypher.push_str(&format!(" LIMIT {}", sentinel_limit(max_rows)));
         }
         let mut conn = self.connect()?;
         let result = conn.query(&cypher).map_err(store_err)?;
@@ -1027,6 +1232,17 @@ impl GraphStore {
         check_schema_version(&mut conn)?;
         Ok(conn)
     }
+}
+
+fn read_ledger_row(row: &[Value]) -> Result<LedgerRow, RuiError> {
+    Ok(LedgerRow {
+        source_id: prop_str(&row[0], "record.source_id")?,
+        revision: prop_str(&row[1], "record.revision")?,
+        revision_seq: prop_u64(&row[2], "record.revision_seq")?,
+        body_sha256: prop_str(&row[3], "record.body_sha256")?,
+        role: prop_str(&row[4], "record.role")?,
+        local_id: prop_opt_str(&row[5], "record.local_id")?,
+    })
 }
 
 /// The persisted schema version gates every call, not only
@@ -1662,51 +1878,39 @@ fn node_label(kind: NodeKind) -> &'static str {
     }
 }
 
-/// Latest `revision_seq` per link-record source id — the record's
-/// current revision decides its edge set, not the greatest edge
-/// revision (which would keep a stale asserted edge alive when a newer
-/// revision emitted none). The second tuple element counts ledger rows
-/// scanned.
-fn latest_link_seqs(conn: &mut Connection) -> Result<(HashMap<String, u64>, u64), RuiError> {
+/// Latest `(revision_seq, revision)` for one link-record source id. The
+/// record's current revision decides its edge set, not the greatest edge
+/// revision. This targeted lookup returns at most one ledger row.
+fn latest_link_revision(
+    conn: &mut Connection,
+    source_id: &str,
+) -> Result<Option<(u64, String)>, RuiError> {
+    let mut params = BTreeMap::new();
+    params.insert("sid".to_string(), v_str(source_id));
     let ledger = conn
-        .query("MATCH (r:Record {role: \"link\"}) RETURN r.source_id, r.revision_seq")
+        .query_with_params(
+            "MATCH (r:Record {role: \"link\", source_id: $sid}) \
+             RETURN r.revision_seq, r.revision ORDER BY r.revision_seq DESC LIMIT 1",
+            params,
+        )
         .map_err(store_err)?;
-    let scanned = ledger.rows.len() as u64;
-    let mut latest: HashMap<String, u64> = HashMap::new();
-    for row in &ledger.rows {
-        let sid = prop_str(&row[0], "record.source_id")?;
-        let seq = prop_u64(&row[1], "record.revision_seq")?;
-        latest
-            .entry(sid)
-            .and_modify(|e| {
-                if seq > *e {
-                    *e = seq;
-                }
-            })
-            .or_insert(seq);
-    }
-    Ok((latest, scanned))
+    ledger
+        .rows
+        .first()
+        .map(|row| {
+            Ok((
+                prop_u64(&row[0], "record.revision_seq")?,
+                prop_str(&row[1], "record.revision")?,
+            ))
+        })
+        .transpose()
 }
 
-/// From raw edge rows (`e.payload, e.source_id, e.revision_seq`), the
-/// edges asserted by each link record's current ledger revision.
-fn select_current_edges(
-    latest: &HashMap<String, u64>,
-    rows: &[Vec<Value>],
-) -> Result<Vec<Edge>, RuiError> {
-    let mut edges = Vec::new();
-    for row in rows {
-        let sid = prop_str(&row[1], "edge.source_id")?;
-        let seq = prop_u64(&row[2], "edge.revision_seq")?;
-        if latest.get(sid.as_str()) != Some(&seq) {
-            continue;
-        }
-        let edge: Edge = read_payload(&row[0])?;
-        if matches!(edge.state, EdgeState::Asserted) {
-            edges.push(edge);
-        }
-    }
-    Ok(edges)
+/// The `LIMIT` a bounded scan emits: `max_rows + 1` sentinel rows so a
+/// real cut is distinguishable from an exact fit, clamped to the signed
+/// integer range relate's Cypher parser accepts.
+fn sentinel_limit(max_rows: u64) -> u64 {
+    max_rows.saturating_add(1).min(i64::MAX as u64)
 }
 
 fn rel_type(kind: EdgeKind) -> &'static str {
@@ -1836,7 +2040,9 @@ mod tests {
 
     /// A store written by a newer schema must be refused on every read
     /// path: `connect` is the funnel, so the version gate cannot be
-    /// bypassed by a read that never asks `source_state` first.
+    /// bypassed by a read that never asks `source_state` first. The
+    /// writer `open` additionally refuses up front, before its index DDL
+    /// could mutate a store this build must not touch.
     #[test]
     fn newer_schema_version_is_refused_on_every_read_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -1847,7 +2053,8 @@ mod tests {
             conn.query("CREATE (s:SourceState {id: 'source', schema_version: 2})")
                 .unwrap();
         }
-        let store = GraphStore::open(&graph_dir).unwrap();
+        assert!(GraphStore::open(&graph_dir).is_err());
+        let store = GraphStore::open_read_only(&graph_dir).unwrap();
         assert!(store.source_state().is_err());
         assert!(store.ledger_rows().is_err());
         assert!(store.stored_index().is_err());
